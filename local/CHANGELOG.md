@@ -11,7 +11,7 @@
 
 ### Deprecated
 
-- Older CPU reranker settings from 5.0.x are no longer supported. The runtime starts without a reranker and explains how to switch; upgrade notes cover the change.
+- Older 5.0.x CPU reranker settings are deprecated. LedgerMind starts without a reranker and explains how to switch; upgrade notes cover the change.
 
 ### Fixed
 
