@@ -1,118 +1,23 @@
 # Changelog
 
-## Unreleased
+## 5.1.0 - 2026-11-28
 
 ### Added
 
-- Local GPU reranker managed by the installer: Qwen3 Reranker 0.6B runs on an
-  NVIDIA (CUDA) or AMD (ROCm) GPU.  The model is downloaded from Hugging Face
-  at the pinned revision and verified file by file (size and SHA-256); the GPU
-  PyTorch runtime is installed from the official PyTorch/PyPI files listed with
-  their SHA-256 in the signed release, offline-installed with
-  `pip --no-index --no-deps --require-hashes`, and smoke-tested on the GPU.
-  Local GPU embeddings and the local reranker share one runtime.
-- API reranker default for OpenRouter: `nvidia/nemotron-3.5-rerank-8b:free` at
-  `https://openrouter.ai/api/v1/rerank`, reusing the generation token; the
-  reranker credential is carried by `export-config --include-secrets` and stored
-  in the secret store by `import-config`, while a plain export keeps only its
-  `secret_ref`.
-- The browser installer has a Reranker step (disabled / API / local GPU), shows
-  which local devices this machine supports, checks the reranker API with one
-  request, and validates the whole configuration before anything is downloaded.
-- `ledgermind update` in a terminal offers a menu (Local GPU, API, No reranker,
-  Cancel) that replaces a 5.0.x CPU reranker; the replacement is applied only
-  after the user picks an option.  The details are in the upgrade notes.
-- Failed installer operations with `--json` carry a top-level `remediation`
-  string when the error has a fix hint, for example `LEGACY_CPU_RERANKER`.
+- Added a local GPU reranker for NVIDIA and AMD graphics cards. The installer sets it up, checks the model and runtime before downloading, and verifies the GPU; local embeddings and the reranker share one installation.
+- Added an API reranker by default through OpenRouter, reusing your existing generation credentials. Reranker credentials now travel with configuration exports and imports.
+- Added a Reranker step to the installer: off, API, or local GPU. It shows the devices this machine supports and checks the whole configuration before downloading anything.
+- `ledgermind update` in a terminal now offers a menu to replace an older CPU reranker with a local GPU reranker, the API reranker, or no reranker. Nothing changes until you pick an option.
+
+### Deprecated
+
+- Older CPU reranker settings from 5.0.x are no longer supported. The runtime starts without a reranker and explains how to switch; upgrade notes cover the change.
 
 ### Fixed
 
-
-- Local embeddings failed to start on every machine except the one that built
-  the release: the CPU runtime is a virtualenv whose `pyvenv.cfg` pointed at the
-  build host.  Local models now always run on the interpreter shipped in the
-  release with the runtime's packages on the import path.
-- `ledgermind configure`/reconfigure and `repair` now install missing local
-  models and runtimes instead of writing a configuration that points at files
-  that do not exist.
-- Large downloads (models, GPU runtime) resume after a dropped connection and
-  retry transient errors instead of failing the whole installation.
-- The release metadata now declares the real glibc floor (2.34); the build
-  audits every bundled binary against it.
-- Restarting the runtime right after it stopped no longer moves the Local API
-  to a fallback port because of TIME_WAIT connections left by the previous
-  instance.
-
-### Changed
-
-- Embeddings and the reranker are independent.  Embeddings are required and run
-  through the API, on local CPU or on a local GPU; the reranker is optional:
-  disabled, through the API, or on a local GPU.  The local reranker never runs
-  on CPU.  The only constraint between the two local models: local GPU
-  embeddings and a local GPU reranker use the same device; mixed CUDA/ROCm
-  devices are rejected with a code (`MIXED_GPU_DEVICES`), and a local reranker
-  without a GPU is rejected with `NO_GPU`.  `install` checks them after fetching
-  the signed manifest, before any model, runtime or bundle download.  `update`
-  rejects invalid configurations before any download.  After reading the target
-  release's signed manifest, and before the bundle download or the runtime stop,
-  it checks that the release supports the configured local reranker
-  (`UNSUPPORTED_RELEASE_RERANKER`), that a GPU is present for it (`NO_GPU`), that
-  the configured local embedding device is available and supported, and that the
-  host meets the release's minimum glibc.  A legacy CPU reranker configuration
-  (`LEGACY_CPU_RERANKER`) is not supported; see the upgrade notes.
-- The reranker API check sends two documents and requires both scores, exactly
-  like retrieval, so providers that cap `top_n` are caught at install time.
-- Rolling back to a release without the local GPU reranker is blocked with
-  `ROLLBACK_GPU_BLOCKED` while `reranker.mode` is `local` (whatever the device,
-  including a legacy CPU reranker) or while `embedding.local.device` is `cuda` or
-  `rocm`.  Rolling back to a release with a GPU reranker is refused with
-  `LEGACY_CPU_RERANKER` while the configuration is a legacy CPU reranker.  Both
-  refusals happen before any change, including `--dry-run`.
-
-### Upgrade notes
-
-- A 5.0.x local CPU reranker (`device: "cpu"`, or `auto` without `catalog_id`)
-  is not supported, and no config is migrated automatically.  The 5.0.x updater
-  still installs this release, because it does not know the new rules.  The new
-  runtime then starts without a reranker: embeddings and the Core formula order
-  are the same as with `reranker.mode=disabled`, and the CPU reranker never runs.
-  The runtime log, `ledgermind doctor` and `ledgermind status` report
-  `LEGACY_CPU_RERANKER` with the fix (text and JSON; `ledgermind doctor --json`
-  carries the code in `reranker.code`).
-- Fix it with the next `ledgermind update`, which runs the new updater.  In a
-  terminal it shows a menu: Local GPU, API, No reranker, and Cancel.  Local GPU
-  is listed when a supported GPU and the GPU reranker in the release are found.
-  If both CUDA and ROCm are found, the device is `auto` and the installer picks
-  CUDA first.  With local GPU embeddings the GPU reranker uses their device.  No
-  reranker is always listed.  The API option asks for the endpoint and model;
-  for OpenRouter they default to `https://openrouter.ai/api/v1/rerank` and
-  `nvidia/nemotron-3.5-rerank-8b:free`, and the generation token is reused by
-  default.  The replacement is applied only after you pick an option; Cancel
-  changes nothing and the command stops with `LEGACY_CPU_RERANKER`.
-- When an update installs a release, the choice is written inside the update
-  transaction and rolled back if the update fails.  When nothing needs updating,
-  `ledgermind configure` applies it: the model and the GPU runtime are installed
-  and pass the smoke check before the configuration is written, so a failure
-  leaves the configuration unchanged.  The runtime is stopped for this step and
-  starts again on the next use.  With `--dry-run` in a terminal the menu is still
-  shown, but nothing is written.  `ledgermind install --existing-mode reconfigure`
-  still opens the wizard.
-- Without a terminal, or with `--json` or `--non-interactive`,
-  `ledgermind update` stops before any change with `LEGACY_CPU_RERANKER` and the
-  fix; the JSON error carries the fix in the `remediation` key.
-- Running the installer again (`install.sh`) on a 5.0.x machine runs the new
-  installer.  It performs the same checks and offers the same choice before any
-  change.
-- Reconfiguring before the update is still the recommended path for 5.0.x, but
-  it is no longer required:
-  1. `ledgermind export-config --out <file>` (secrets are excluded unless
-     `--include-secrets` is given; the file is written with mode `0600`);
-  2. in the copy, replace the `reranker` block with `{"mode": "disabled"}`, or
-     with an API reranker:
-     `{"mode": "api", "api": {"endpoint": "...", "model": "...", "token_env": "<ENV>"}}`.
-  3. `ledgermind configure --config <file>`;
-  4. `ledgermind doctor`;
-  5. `ledgermind update`.
+- Missing models and runtimes are installed automatically during setup and repair instead of leaving a configuration that points at files that are not there.
+- Interrupted downloads now resume and retry, the installer checks the real minimum system requirements, the Local API keeps its port after a restart, and JSON errors include a hint when a fix is known.
+- Improved the reliability of search and knowledge processing, including cleanup of outdated information and more consistent handling of results.
 
 ## 5.0.5 - 2026-11-27
 
