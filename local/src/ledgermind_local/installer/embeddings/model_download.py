@@ -11,15 +11,17 @@ from ..errors import ConfigurationError
 from ..paths import InstallerPaths
 
 
-def _relative_model_path(value: object) -> Path:
+def _relative_model_path(value: object, label: str = "embedding") -> Path:
     name = str(value or "").strip().replace("\\", "/")
     path = Path(name)
     if not name or path.is_absolute() or ".." in path.parts or path == Path("."):
-        raise ConfigurationError("embedding model file path is invalid")
+        raise ConfigurationError(f"{label} model file path is invalid")
     return path
 
 
-def _file_records(entry: dict[str, Any]) -> list[dict[str, Any]]:
+def _file_records(
+    entry: dict[str, Any], label: str = "embedding"
+) -> list[dict[str, Any]]:
     records = entry.get("files", [])
     if isinstance(records, dict):
         return [
@@ -27,7 +29,7 @@ def _file_records(entry: dict[str, Any]) -> list[dict[str, Any]]:
             for name, url in records.items()
         ]
     if not isinstance(records, list):
-        raise ConfigurationError("embedding catalog files must be a list")
+        raise ConfigurationError(f"{label} catalog files must be a list")
     result: list[dict[str, Any]] = []
     for record in records:
         if isinstance(record, str):
@@ -35,9 +37,7 @@ def _file_records(entry: dict[str, Any]) -> list[dict[str, Any]]:
         elif isinstance(record, dict):
             result.append(dict(record))
         else:
-            raise ConfigurationError(
-                "embedding catalog contains an invalid file record"
-            )
+            raise ConfigurationError(f"{label} catalog contains an invalid file record")
     hashes = entry.get("sha256", {})
     for record in result:
         record.setdefault("sha256", hashes.get(record.get("name")))
@@ -49,23 +49,24 @@ def download_model(
     paths: InstallerPaths,
     *,
     progress: Callable[[int, int], None] | None = None,
+    label: str = "embedding",
 ) -> Path:
     model_id = str(entry.get("id", "")).strip()
     if not model_id:
-        raise ConfigurationError("embedding catalog entry has no id")
+        raise ConfigurationError(f"{label} catalog entry has no id")
     target_dir = paths.models_dir / model_id
     target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    records = _file_records(entry)
+    records = _file_records(entry, label)
     total_size = sum(int(record.get("size") or 0) for record in records)
     completed_size = 0
     for record in records:
-        relative = _relative_model_path(record.get("name"))
+        relative = _relative_model_path(record.get("name"), label)
         url = str(record.get("url", "")).strip()
         if not url:
-            raise ConfigurationError("embedding model file URL is invalid")
+            raise ConfigurationError(f"{label} model file URL is invalid")
         if record.get("size") is None or not record.get("sha256"):
             raise ConfigurationError(
-                "signed embedding catalog requires size and SHA-256 for every file"
+                f"signed {label} catalog requires size and SHA-256 for every file"
             )
         destination = target_dir / relative
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -75,11 +76,11 @@ def download_model(
             expected_size=int(record["size"]),
             expected_sha256=str(record["sha256"]),
             progress=(
-                lambda transferred, _total, base=completed_size: progress(
-                    base + transferred, total_size
+                lambda transferred, _total, base=completed_size: (
+                    progress(base + transferred, total_size)
+                    if progress is not None
+                    else None
                 )
-                if progress is not None
-                else None
             ),
         )
         completed_size += int(record["size"])

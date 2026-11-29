@@ -234,7 +234,10 @@ def resolve_provider_tokens(
 
 
 def resolve_reranker_token(
-    config: InstallerConfig, paths: InstallerPaths
+    config: InstallerConfig,
+    paths: InstallerPaths,
+    *,
+    reranker_stdin: str | None = None,
 ) -> str | None:
     """Resolve the API reranker credential without exposing it in config files."""
 
@@ -245,11 +248,26 @@ def resolve_reranker_token(
     token = (
         api.token
         or (os.environ.get(api.token_env, "") if api.token_env else None)
+        or (reranker_stdin if api.token_stdin else None)
         or _stored_secret_value(backend, api.secret_ref, RERANKER_SECRET_REF)
+        or (
+            _stored_secret_value(backend, GENERATION_SECRET_REF)
+            if _uses_openrouter_endpoint(api.endpoint)
+            else None
+        )
     )
     if not token:
         raise ValueError("a reranker provider token could not be resolved")
     return token
+
+
+def _uses_openrouter_endpoint(endpoint: str) -> bool:
+    """Reuse the generation credential only for OpenRouter rerank URLs."""
+
+    openrouter_base = load_model_defaults().reranker_api_endpoint.rsplit("/rerank", 1)[
+        0
+    ]
+    return endpoint.rstrip("/").startswith(openrouter_base.rstrip("/"))
 
 
 def _safe_config_payload(config: InstallerConfig) -> dict[str, Any]:
@@ -282,6 +300,7 @@ def _safe_config_payload(config: InstallerConfig) -> dict[str, Any]:
         api = dict(api)
         api.pop("token", None)
         api.pop("token_env", None)
+        api.pop("token_stdin", None)
         api["secret_ref"] = RERANKER_SECRET_REF
         reranker["api"] = api
     payload["reranker"] = reranker
@@ -294,6 +313,7 @@ def write_installer_config(
     *,
     generation_stdin: str | None = None,
     embedding_stdin: str | None = None,
+    reranker_stdin: str | None = None,
     preserve_provider_credentials: bool = False,
 ) -> dict[str, Any]:
     """Write secret-free config and profile bindings; return safe metadata."""
@@ -344,13 +364,10 @@ def write_installer_config(
                 backend.put(DECISION_SECRET_REF, decision_token)
         profiles.append(decision_profile)
     if config.reranker.mode == "api" and config.reranker.api is not None:
-        reranker_token = _secret_value(
-            config.reranker.api.token,
-            config.reranker.api.token_env,
-            None,
-            secret_ref=config.reranker.api.secret_ref,
-            backend=backend,
+        reranker_token = resolve_reranker_token(
+            config, paths, reranker_stdin=reranker_stdin
         )
+        assert reranker_token is not None
         backend.put(RERANKER_SECRET_REF, reranker_token)
     if config.embedding.mode == "local" or config.reranker.mode == "local":
         local_embedding_token = backend.get(LOCAL_EMBEDDING_SECRET_REF)
@@ -517,7 +534,12 @@ def build_local_config(
             mode=("api" if config.reranker.mode == "local" else config.reranker.mode),
             model_path=config.reranker.model_path,
             runtime_path=config.reranker.runtime_path,
-            device=config.reranker.device,
+            device=(
+                config.reranker.device
+                if config.reranker.mode == "local"
+                and config.reranker.device in {"cuda", "rocm"}
+                else None
+            ),
             endpoint=(
                 LOCAL_RERANKER_ENDPOINT
                 if config.reranker.mode == "local"

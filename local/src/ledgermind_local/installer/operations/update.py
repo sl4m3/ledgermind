@@ -18,11 +18,13 @@ from ...inference.profiles import generation_profile_fingerprint
 from ...persistence import open_sqlite_connection
 from ...runtime.supervisor import RuntimeSupervisor
 from ..config_writer import load_installer_config, write_local_config
-from ..errors import ConfigurationError
+from ..errors import ConfigurationError, InstallerError
 from ..lock import InstallerLock
+from ..manifest import InstallManifest, load_manifest
 from ..models import InstallerConfig
 from ..paths import InstallerPaths
 from ..preflight import platform_id
+from ..reranker.validation import check_release_capabilities, validate_static
 from ..transaction import FileBackup, _atomic_symlink
 from ..verify import public_key_from_environment, verify_bundle_tree
 from .common import (
@@ -35,6 +37,7 @@ from .common import (
     installed_release_version,
     layered_patch_record,
     prune_old_releases,
+    verify_manifest_signature,
     write_install_history,
     write_update_check_cache,
 )
@@ -192,6 +195,27 @@ def check_update(
     return payload
 
 
+def _verified_offline_manifest(
+    *,
+    manifest_path: str | Path,
+    manifest_signature: str | Path | None,
+    public_key: bytes | str | None,
+) -> InstallManifest:
+    """Read an offline manifest and verify its signature the way install() does."""
+
+    manifest_file = Path(manifest_path).expanduser()
+    signature_file = (
+        Path(manifest_signature).expanduser()
+        if manifest_signature
+        else manifest_file.with_suffix(".sig")
+    )
+    manifest = load_manifest(manifest_file)
+    if not signature_file.is_file():
+        raise ConfigurationError("manifest signature is required")
+    verify_manifest_signature(manifest_file, signature_file, public_key)
+    return manifest
+
+
 def _update_transaction(
     *,
     config: InstallerConfig,
@@ -256,6 +280,9 @@ def _update_transaction(
                     "release_version": manifest.release_version,
                     "delivery_mode": "up-to-date",
                 }
+            # The signed target must be runnable on this host before any patch,
+            # bundle download, or runtime stop.
+            check_release_capabilities(config, manifest, platform=platform_id())
             if previous_release_path is not None:
                 report("download", "Checking fast layered update availability")
                 assembled_dir = assemble_layered_bundle(
@@ -284,6 +311,17 @@ def _update_transaction(
                     ),
                 )
                 delivery_mode = "full-bundle"
+        elif manifest_path is not None:
+            # Offline manifests get the same target check, before the runtime stops.
+            check_release_capabilities(
+                config,
+                _verified_offline_manifest(
+                    manifest_path=manifest_path,
+                    manifest_signature=manifest_signature,
+                    public_key=key,
+                ),
+                platform=platform_id(),
+            )
 
         RuntimeSupervisor(paths).stop(force=True)
         backups = _backup_files(
@@ -406,6 +444,9 @@ def _update_transaction(
                         and new_release != Path(previous_target)
                     ):
                         shutil.rmtree(new_release, ignore_errors=True)
+                if isinstance(exc, InstallerError):
+                    # Typed failures keep their stable code and remediation for the CLI.
+                    raise
                 raise RuntimeError(
                     f"update failed and previous release was retained: {exc}"
                 ) from exc
@@ -433,6 +474,9 @@ def update(
 ) -> dict[str, Any]:
     """Run one update while preventing hooks from restarting the old runtime."""
 
+    # An invalid local reranker configuration is refused before any fetch, runtime
+    # stop, or file change, including for dry runs.
+    validate_static(config)
     if (manifest_path is None) != (bundle is None):
         raise ConfigurationError("--manifest and --bundle must be provided together")
     if dry_run:
@@ -500,6 +544,32 @@ def _select_rollback_candidate(
     return candidates[0][1]
 
 
+def _assert_rollback_supports_local_models(
+    config: InstallerConfig, candidate: Path
+) -> None:
+    """Refuse a rollback that would strand local reranker or GPU models.
+
+    Any ``reranker.mode="local"`` configuration is refused, including a legacy
+    ``device="cpu"`` one, when the candidate has no GPU reranker worker.  Releases
+    before the GPU-only local reranker cannot read its configuration (new fields
+    under ``extra="forbid"``) and cannot launch provisioned GPU runtimes.  Such a
+    rollback is blocked *before* any file changes.
+    """
+
+    from ..reranker.validation import ROLLBACK_GPU_BLOCKED, LocalModelPolicyError
+
+    uses_gpu_runtime = config.reranker.mode == "local" or (
+        config.embedding.mode == "local"
+        and config.embedding.local is not None
+        and config.embedding.local.device in {"cuda", "rocm"}
+    )
+    supports = (
+        candidate / "python" / "local" / "ledgermind_local" / "inference" / "reranker_worker.py"
+    ).is_file()
+    if uses_gpu_runtime and not supports:
+        raise LocalModelPolicyError(ROLLBACK_GPU_BLOCKED)
+
+
 def rollback(
     *,
     paths: InstallerPaths,
@@ -524,6 +594,10 @@ def rollback(
         candidate_version = str(manifest_payload.get("release_version") or candidate.name)
     except (OSError, ValueError):
         candidate_version = candidate.name
+    _assert_rollback_supports_local_models(config, candidate)
+    # An invalid local reranker configuration is refused before any file change,
+    # dry runs included, as in update().
+    validate_static(config)
 
     if dry_run:
         return {
@@ -563,6 +637,9 @@ def rollback(
             _restore_files(backups)
             with suppress(Exception):
                 install_bin_link(paths)
+            if isinstance(exc, InstallerError):
+                # Typed failures keep their stable code and remediation for the CLI.
+                raise
             raise RuntimeError(
                 f"rollback failed and active release was restored: {exc}"
             ) from exc

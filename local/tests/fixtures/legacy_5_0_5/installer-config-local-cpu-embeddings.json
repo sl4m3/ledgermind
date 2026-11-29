@@ -1,0 +1,48 @@
+{
+  "advanced": {
+    "allow_custom_model": false,
+    "retry_attempts": 5
+  },
+  "embedding": {
+    "local": {
+      "auto_start": true,
+      "batch_size": 32,
+      "catalog_id": "nemotron-3-embed-1b-bf16",
+      "concurrency": 1,
+      "device": "cpu",
+      "dimensions": 2048,
+      "gpu_allocation": "balanced",
+      "threads": 0
+    },
+    "mode": "local"
+  },
+  "generation": {
+    "endpoint": "https://provider.example/v1",
+    "fallback_routes": [],
+    "max_concurrency": 2,
+    "model": "fixture-generation-model",
+    "provider_profile": "openai_compatible",
+    "secret_ref": "generation-api",
+    "structured_json_support": true,
+    "timeout_seconds": 180.0
+  },
+  "integrations": [],
+  "memory_mode": "shared",
+  "reranker": {
+    "local": {
+      "device": "cpu",
+      "model_path": "/fixture-home/models/qwen3-reranker-0.6b",
+      "runtime_path": "/fixture-home/runtime/reranker-cpu"
+    },
+    "mode": "local"
+  },
+  "runtime": {
+    "heartbeat_seconds": 10.0,
+    "idle_timeout_seconds": 900.0,
+    "lease_ttl_seconds": 30.0,
+    "residency_mode": "session",
+    "session_safety_ttl_seconds": 3600.0
+  },
+  "schema_version": 2,
+  "semantic_language": "en"
+}

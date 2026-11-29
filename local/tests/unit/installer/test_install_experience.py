@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _signed_release import raw_public_key, target_release, write_signed_manifest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ledgermind_local.installer import cli, wizard
 from ledgermind_local.installer.config_writer import (
@@ -62,6 +64,52 @@ def _config() -> InstallerConfig:
     )
 
 
+def test_terminal_wizard_accepts_disabled_reranker_with_gpu_embeddings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _cuda_host(monkeypatch)
+    monkeypatch.setattr(registry, "target_ids", lambda: ())
+    answers = iter(
+        (
+            "",  # English
+            "",  # shared workspace memory (default)
+            "3",  # custom generation endpoint
+            "https://provider.example/v1",
+            "generation-model",
+            "2",  # local embeddings
+            "",  # automatic device -> CUDA on this host
+            "",  # reranker disabled: allowed with local GPU embeddings
+            "",  # session model residency
+            "",  # install
+        )
+    )
+    output = io.StringIO()
+    config = wizard.build_interactive_config(
+        input_fn=lambda _prompt: next(answers),
+        secret_fn=lambda _prompt: "secret",
+        output=output,
+        embedding_catalog=(
+            {
+                "id": wizard.REFERENCE_LOCAL_EMBEDDING_CATALOG_ID,
+                "devices": ["cpu"],
+                "gpu_devices": ["cuda", "rocm"],
+                "gpu_runtime_id": "torch-gpu",
+            },
+        ),
+        reranker_catalog=(
+            {
+                "id": wizard.REFERENCE_RERANKER_LOCAL_CATALOG_ID,
+                "devices": ["cuda", "rocm"],
+                "runtime_id": "torch-gpu",
+            },
+        ),
+        gpu_runtime_catalog=({"runtime_id": "torch-gpu", "device": "cuda"},),
+    )
+    assert config.embedding.mode == "local"
+    assert config.reranker.mode == "disabled"
+    assert config.reranker.local is None
+
+
 def test_installer_projects_explicit_local_reranker_without_enabling_legacy_installs(
     tmp_path: Path,
 ) -> None:
@@ -76,7 +124,7 @@ def test_installer_projects_explicit_local_reranker_without_enabling_legacy_inst
                 enabled=True,
                 model_path="/models/pinned/snapshots/revision",
                 runtime_path="/runtime/pinned",
-                device="cpu",
+                device="cuda",
             )
         }
     )
@@ -86,7 +134,7 @@ def test_installer_projects_explicit_local_reranker_without_enabling_legacy_inst
     assert local.reranker.endpoint == "http://127.0.0.1:8767/rerank"
     assert local.reranker.model == "Qwen/Qwen3-Reranker-0.6B"
     assert local.reranker.secret_ref == "embedding-local"
-    assert local.reranker.device == "cpu"
+    assert local.reranker.device == "cuda"
     assert local.reranker.model_path == "/models/pinned/snapshots/revision"
     assert local.reranker.runtime_path == "/runtime/pinned"
     assert local.reranker.soft_budget == 4096
@@ -304,6 +352,103 @@ def test_terminal_wizard_uses_reference_openrouter_configuration(
     assert "provider-a/fp8 → provider-b/fp8 (restricted)" in output.getvalue()
 
 
+def test_terminal_wizard_prefills_openrouter_reranker_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DetectedAdapter:
+        label = "Codex CLI"
+
+        @staticmethod
+        def discover() -> TargetDiscovery:
+            return TargetDiscovery("codex", "Codex CLI", True, home=Path("/tmp/codex"))
+
+    monkeypatch.setattr(registry, "target_ids", lambda: ("codex",))
+    monkeypatch.setattr(
+        registry, "get_target_adapter", lambda _target: _DetectedAdapter()
+    )
+    answers = iter(
+        (
+            "",  # English
+            "",  # all detected agents
+            "2",  # shared memory
+            "",  # OpenRouter
+            "",  # reference generation model
+            "",  # choose discovered routes
+            "1",  # primary route only
+            "",  # Baidu primary
+            "",  # API embeddings
+            "",  # same API base
+            "",  # reuse token
+            "",  # reference embedding model
+            "2",  # API reranker
+            "",  # default OpenRouter rerank operation URL
+            "",  # reuse the generation token
+            "",  # default reranker model
+            "",  # session residency
+            "",  # install
+        )
+    )
+    output = io.StringIO()
+
+    config = wizard.build_interactive_config(
+        input_fn=lambda _prompt: next(answers),
+        secret_fn=lambda _prompt: "secret",
+        output=output,
+        openrouter_endpoint_loader=lambda _model, _token: (
+            wizard.OpenRouterEndpoint(
+                route="provider-a/fp8",
+                provider="Baidu",
+                quantization="FP8",
+                context_length=163840,
+                prompt_price=None,
+                completion_price=None,
+                supported_parameters=("response_format", "structured_outputs"),
+            ),
+        ),
+        embedding_dimension_loader=lambda _config, _token: 2048,
+    )
+
+    assert config.reranker.mode == "api"
+    assert config.reranker.api is not None
+    assert config.reranker.api.endpoint == wizard.REFERENCE_RERANKER_API_ENDPOINT
+    assert config.reranker.api.model == wizard.REFERENCE_RERANKER_API_MODEL
+    assert config.reranker.api.token == "secret"
+    assert "Reranker:    API" in output.getvalue()
+    assert "secret" not in output.getvalue()
+
+
+def test_non_interactive_reranker_prefill_keeps_disabled_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer.non_interactive import (
+        load_non_interactive_config,
+    )
+
+    payload = _config().model_dump(mode="json")
+    payload["reranker"]["api"] = {
+        "endpoint": "https://openrouter.ai/api/v1/rerank",
+        "token_env": "TEST_RERANKER_KEY",
+    }
+    payload["reranker"]["mode"] = "api"
+    config_file = tmp_path / "install.json"
+    config_file.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(config_file, 0o600)
+    monkeypatch.setenv("TEST_RERANKER_KEY", "reranker-key")
+
+    config, generation_stdin, embedding_stdin, reranker_stdin = (
+        load_non_interactive_config(config_file)
+    )
+
+    assert config.reranker.api is not None
+    assert config.reranker.api.model == wizard.REFERENCE_RERANKER_API_MODEL
+    assert config.reranker.api.endpoint == wizard.REFERENCE_RERANKER_API_ENDPOINT
+    assert (generation_stdin, embedding_stdin, reranker_stdin) == (None, None, None)
+
+    disabled = _config()
+    assert disabled.reranker.mode == "disabled"
+    assert disabled.reranker.api is None
+
+
 def test_navigation_menu_keeps_rows_aligned_and_q_cancels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -391,9 +536,33 @@ def test_bootstrap_reports_large_installer_download_progress() -> None:
     assert "--progress-bar" not in bootstrap
 
 
+def _cpu_only_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ledgermind_local.installer import hardware
+
+    monkeypatch.setattr(
+        hardware,
+        "detect_devices",
+        lambda: (hardware.Device("cpu", True, "test cpu"),),
+    )
+
+
+def _cuda_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ledgermind_local.installer import hardware
+
+    monkeypatch.setattr(
+        hardware,
+        "detect_devices",
+        lambda: (
+            hardware.Device("cpu", True, "test cpu"),
+            hardware.Device("cuda", True, "Test RTX"),
+        ),
+    )
+
+
 def test_terminal_wizard_offers_local_embedding_only_from_signed_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _cpu_only_host(monkeypatch)
     monkeypatch.setattr(registry, "target_ids", lambda: ())
     answers = iter(
         (
@@ -653,6 +822,16 @@ def test_update_uses_installed_provider_configuration(
     assert captured["embedding_stdin"] is None
 
 
+def _offline_release(tmp_path: Path) -> tuple[Path, bytes]:
+    """Signed release for this platform, passed to update as an offline manifest."""
+
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "release", target_release(gpu_reranker=False), key
+    )
+    return manifest, raw_public_key(key)
+
+
 def test_failed_update_restores_local_database_and_skips_duplicate_provider_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -678,12 +857,14 @@ def test_failed_update_restores_local_database_and_skips_duplicate_provider_prob
     monkeypatch.setattr(update_module, "install", fake_install)
     monkeypatch.setattr(update_module, "doctor", failing_doctor)
 
+    manifest, public_key = _offline_release(tmp_path)
     with pytest.raises(RuntimeError, match="previous release was retained"):
         update_module.update(
             config=_config(),
             paths=paths,
-            manifest_path=tmp_path / "manifest.json",
+            manifest_path=manifest,
             bundle=tmp_path / "bundle.tar.zst",
+            public_key=public_key,
             skip_provider_probe=True,
         )
 
@@ -720,11 +901,13 @@ def test_update_never_authorizes_install_to_rewrite_provider_credentials(
         lambda _database: None,
     )
 
+    manifest, public_key = _offline_release(tmp_path)
     result = update_module.update(
         config=_config(),
         paths=paths,
-        manifest_path=tmp_path / "manifest.json",
+        manifest_path=manifest,
         bundle=tmp_path / "bundle.tar.zst",
+        public_key=public_key,
         skip_provider_probe=True,
     )
 
@@ -758,12 +941,14 @@ def test_update_rolls_back_when_skipped_probe_left_generation_unverified(
         update_module, "_assert_generation_capabilities_ready", reject_unverified
     )
 
+    manifest, public_key = _offline_release(tmp_path)
     with pytest.raises(RuntimeError, match="previous release was retained"):
         update_module.update(
             config=_config(),
             paths=paths,
-            manifest_path=tmp_path / "manifest.json",
+            manifest_path=manifest,
             bundle=tmp_path / "bundle.tar.zst",
+            public_key=public_key,
             skip_provider_probe=True,
         )
 
@@ -993,7 +1178,9 @@ def test_build_local_config_propagates_concurrency_settings(tmp_path: Path) -> N
     paths = InstallerPaths(home_override=tmp_path)
     configured = _config().model_copy(
         update={
-            "generation": _config().generation.model_copy(update={"max_concurrency": 4}),
+            "generation": _config().generation.model_copy(
+                update={"max_concurrency": 4}
+            ),
             "embedding": EmbeddingConfig(
                 mode="api",
                 api=EmbeddingApiConfig(
@@ -1032,7 +1219,9 @@ def test_doctor_validates_local_config_and_profile_slots(
     configured = _config().model_copy(
         update={
             "memory_mode": "shared",
-            "resolution_decision": ResolutionDecisionConfig(backend="jev", token="jev-secret"),
+            "resolution_decision": ResolutionDecisionConfig(
+                backend="jev", token="jev-secret"
+            ),
         }
     )
     write_installer_config(configured, paths)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import getpass
 import importlib
 import json
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -130,9 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Run 'ledgermind <command> --help' for detailed options."
         ),
     )
-    subparsers = parser.add_subparsers(
-        dest="command", required=True, metavar="COMMAND"
-    )
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     install_parser = subparsers.add_parser(
         "install",
@@ -416,9 +416,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="connect the integration in disabled state initially",
     )
     integration_action_help = {
-        "enable": ("enable hooks for a connected agent", "Enable LedgerMind memory hooks for a connected agent."),
-        "disable": ("temporarily disable hooks for a connected agent", "Pause LedgerMind memory hooks without removing configuration."),
-        "disconnect": ("remove LedgerMind hooks from an agent", "Unregister LedgerMind hooks and integration state for an agent."),
+        "enable": (
+            "enable hooks for a connected agent",
+            "Enable LedgerMind memory hooks for a connected agent.",
+        ),
+        "disable": (
+            "temporarily disable hooks for a connected agent",
+            "Pause LedgerMind memory hooks without removing configuration.",
+        ),
+        "disconnect": (
+            "remove LedgerMind hooks from an agent",
+            "Unregister LedgerMind hooks and integration state for an agent.",
+        ),
     }
     for action in ("enable", "disable", "disconnect"):
         short_help, long_desc = integration_action_help[action]
@@ -602,7 +611,33 @@ def _paths(args: argparse.Namespace) -> InstallerPaths:
     return InstallerPaths(home_override=getattr(args, "home", None))
 
 
+def _warn_legacy_reranker_not_started() -> None:
+    from .reranker.validation import LEGACY_CPU_RERANKER, MESSAGES, remediation_for
+
+    print(
+        f"warning: {LEGACY_CPU_RERANKER}: {MESSAGES[LEGACY_CPU_RERANKER]}; "
+        "starting without the local reranker",
+        file=sys.stderr,
+    )
+    print(f"Remediation: {remediation_for(LEGACY_CPU_RERANKER)}", file=sys.stderr)
+
+
+def _legacy_reranker_is_skipped(paths: InstallerPaths) -> bool:
+    """Whether the installed configuration keeps a 5.0.x CPU reranker out of the runtime."""
+
+    from .config_writer import load_installer_config
+    from .reranker.validation import is_legacy_cpu_installer
+
+    try:
+        config = load_installer_config(paths.config_file)
+    except (OSError, ValueError):
+        return False
+    return is_legacy_cpu_installer(config)
+
+
 def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
+    from .reranker.validation import is_legacy_cpu_installer
+
     config: InstallerConfig | None = None
     settings: dict[str, float] = {
         "idle_shutdown_seconds": 60.0,
@@ -644,10 +679,14 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
             str(paths.data_dir / "local"),
             "serve",
         )
+    # The model service serves local embeddings and a local GPU reranker.  A 5.0.x
+    # CPU reranker is never run, so by itself it does not need the service.
     if config is not None and (
         (config.embedding.mode == "local" and config.embedding.local is not None)
-        or config.reranker.mode == "local"
+        or (config.reranker.mode == "local" and not is_legacy_cpu_installer(config))
     ):
+        from .embeddings.runtime_install import runtime_site_packages
+        from .gpu_runtime import current_python
         from .hardware import choose_device
 
         local_embedding_token_file = paths.data_dir / "embedding" / "server.token"
@@ -655,13 +694,14 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
             raise ConfigurationError(
                 "local embedding credential is missing; run ledgermind repair"
             )
-        module_bootstrap = (
-            "import runpy,sys;"
-            f"sys.path[:0]=[{str(paths.current_link / 'python' / 'local')!r},"
-            f"{str(paths.current_link / 'python' / 'site-packages')!r}];"
-            "runpy.run_module('ledgermind_local.installer.embeddings.serve',"
-            "run_name='__main__')"
-        )
+        # Always the interpreter shipped in the signed bundle.  Model runtimes
+        # contribute only their site-packages: a virtualenv bin/python3 would
+        # follow a pyvenv.cfg ``home`` that points at the build machine.
+        runtime_python = current_python(paths)
+        import_paths = [
+            str(paths.current_link / "python" / "local"),
+            str(paths.current_link / "python" / "site-packages"),
+        ]
         if config.embedding.mode == "local" and config.embedding.local is not None:
             local_config = config.embedding.local
             device: str = local_config.device
@@ -670,20 +710,17 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
             model_path = local_config.model_path or local_config.model_storage_path
             if model_path is None:
                 model_path = str(paths.models_dir / local_config.catalog_id)
-            runtime_path = (
-                Path(local_config.runtime_path).expanduser()
+            runtime_packages = (
+                runtime_site_packages(local_config.runtime_path)
                 if local_config.runtime_path
                 else None
             )
-            runtime_python = runtime_path / "bin" / "python3" if runtime_path else None
-            if runtime_python is None or not runtime_python.is_file():
+            if runtime_packages is None or not runtime_packages.is_dir():
                 raise ConfigurationError(
-                    "signed local embedding runtime is missing; run ledgermind repair"
+                    "local embedding runtime is missing; run ledgermind repair"
                 )
+            import_paths.append(str(runtime_packages))
             embedding_command = [
-                str(runtime_python),
-                "-c",
-                module_bootstrap,
                 "--model-path",
                 str(Path(model_path).expanduser()),
                 "--model",
@@ -706,23 +743,7 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
                 load_model_defaults().embedding_local_alias,
             ]
         else:
-            reranker_runtime = (
-                Path(config.reranker.runtime_path).expanduser()
-                if config.reranker.runtime_path
-                else None
-            )
-            candidate_python = (
-                reranker_runtime / "bin" / "python3" if reranker_runtime else None
-            )
-            runtime_python = (
-                candidate_python
-                if candidate_python is not None and candidate_python.is_file()
-                else Path(sys.executable)
-            )
             embedding_command = [
-                str(runtime_python),
-                "-c",
-                module_bootstrap,
                 "--port",
                 "8767",
                 "--lock-file",
@@ -730,23 +751,55 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
                 "--token-file",
                 str(local_embedding_token_file),
             ]
-        if config.reranker.mode == "local" and config.reranker.model_path:
+        local_reranker = config.reranker.local if config.reranker.mode == "local" else None
+        if local_reranker is not None and is_legacy_cpu_installer(config):
+            # A 5.0.x CPU reranker never runs: the services start without it.
+            local_reranker = None
+        if local_reranker is not None:
+            from .gpu_runtime import site_packages
+            from .reranker.validation import validate_static
+
+            validate_static(config)
+            reranker_device = local_reranker.device
+            if reranker_device not in {"cuda", "rocm"}:
+                raise ConfigurationError(
+                    "local reranker GPU device is not resolved; run ledgermind repair"
+                )
+            if (
+                not local_reranker.model_path
+                or not local_reranker.runtime_path
+                or not site_packages(local_reranker.runtime_path).is_dir()
+            ):
+                raise ConfigurationError(
+                    "local GPU reranker model or runtime is missing; run ledgermind repair"
+                )
             embedding_command.extend(
                 [
                     "--reranker-model-path",
-                    str(Path(config.reranker.model_path).expanduser()),
+                    str(Path(local_reranker.model_path).expanduser()),
                     "--reranker-device",
-                    config.reranker.device,
+                    reranker_device,
+                    "--reranker-runtime",
+                    str(Path(local_reranker.runtime_path).expanduser()),
+                    "--reranker-startup-timeout",
+                    str(local_reranker.startup_timeout_seconds),
+                    "--reranker-score-timeout",
+                    str(local_reranker.score_timeout_seconds),
                 ]
             )
-            if config.reranker.runtime_path:
-                embedding_command.extend(
-                    [
-                        "--reranker-runtime",
-                        str(Path(config.reranker.runtime_path).expanduser()),
-                    ]
-                )
-        commands["embedding"] = tuple(embedding_command)
+        module_bootstrap = (
+            "import runpy,sys;"
+            f"sys.path[:0]={import_paths!r};"
+            "runpy.run_module('ledgermind_local.installer.embeddings.serve',"
+            "run_name='__main__')"
+        )
+        commands["embedding"] = (
+            str(runtime_python),
+            "-s",
+            "-c",
+            module_bootstrap,
+            *embedding_command,
+        )
     return RuntimeSupervisor(
         paths,
         idle_shutdown_seconds=settings["idle_shutdown_seconds"],
@@ -796,24 +849,73 @@ def _normalize_argv(argv: Sequence[str]) -> list[str]:
 def _resolve_embedding_catalog(
     args: argparse.Namespace, paths: InstallerPaths
 ) -> Sequence[dict[str, object]]:
+    return _resolve_catalogs(args, paths)[0]
+
+
+def _resolve_reranker_catalog(
+    args: argparse.Namespace, paths: InstallerPaths
+) -> Sequence[dict[str, object]]:
+    """Read the reranker catalog from the same signed manifest as embeddings."""
+
+    return _resolve_catalogs(args, paths)[1]
+
+
+def _resolve_catalogs(
+    args: argparse.Namespace, paths: InstallerPaths
+) -> tuple[
+    Sequence[dict[str, object]],
+    Sequence[dict[str, object]],
+    Sequence[dict[str, object]],
+]:
+    """Signed embedding, reranker and GPU runtime catalogs for the wizards.
+
+    Local options are offered only from a manifest whose Ed25519 signature
+    verified, including an explicit ``--manifest`` path.
+    """
+
+    from .verify import public_key_from_environment
+
     if getattr(args, "manifest", None) is not None:
         from .manifest import load_manifest
+        from .operations.common import verify_manifest_signature
 
-        return load_manifest(args.manifest).embedding_catalog
+        manifest_path = Path(args.manifest).expanduser()
+        signature = getattr(args, "manifest_signature", None)
+        signature_path = (
+            Path(signature).expanduser()
+            if signature
+            else manifest_path.with_suffix(".sig")
+        )
+        manifest = load_manifest(manifest_path)
+        if signature_path.is_file():
+            verify_manifest_signature(
+                manifest_path, signature_path, public_key_from_environment()
+            )
+        else:
+            # install() refuses an unsigned manifest; never offer its catalogs.
+            return (), (), ()
+        return (
+            manifest.embedding_catalog,
+            manifest.reranker_catalog,
+            manifest.gpu_runtime_catalog,
+        )
     try:
         from .operations.common import fetch_manifest
-        from .verify import public_key_from_environment
 
         manifest_path, signature_path, manifest = fetch_manifest(
             paths, public_key=public_key_from_environment()
         )
         args.manifest = manifest_path
         args.manifest_signature = signature_path
-        return manifest.embedding_catalog
+        return (
+            manifest.embedding_catalog,
+            manifest.reranker_catalog,
+            manifest.gpu_runtime_catalog,
+        )
     except InstallerError:
-        # API embeddings remain available. A local option is never shown
+        # API providers remain available. Local options are never shown
         # without a verified signed catalog from this release.
-        return ()
+        return (), (), ()
 
 
 def _resolve_ui_mode(args: argparse.Namespace) -> str:
@@ -826,30 +928,115 @@ def _resolve_ui_mode(args: argparse.Namespace) -> str:
     return str(getattr(args, "ui", "auto") or "auto")
 
 
-def _config(args: argparse.Namespace) -> tuple[InstallerConfig, str | None, str | None]:
+def _config(
+    args: argparse.Namespace,
+) -> tuple[InstallerConfig, str | None, str | None, str | None]:
     if args.config is not None and args.non_interactive:
         return load_non_interactive_config(args.config)
     if args.config is not None:
         from .config_writer import load_installer_config
 
         try:
-            return load_installer_config(args.config), None, None
+            return load_installer_config(args.config), None, None, None
         except (OSError, UnicodeError, ValueError) as exc:
             raise ConfigurationError("install config is invalid") from exc
     if args.non_interactive:
         raise InstallerError("--config is required in non-interactive mode")
     from .wizard import build_interactive_config
 
-    embedding_catalog = _resolve_embedding_catalog(args, _paths(args))
+    embedding_catalog, reranker_catalog, gpu_runtime_catalog = _resolve_catalogs(
+        args, _paths(args)
+    )
 
     return (
         build_interactive_config(
             preflight_home=getattr(args, "home", None),
             embedding_catalog=embedding_catalog,
+            reranker_catalog=reranker_catalog,
+            gpu_runtime_catalog=gpu_runtime_catalog,
         ),
         None,
         None,
+        None,
     )
+
+
+def _resolve_legacy_reranker(
+    config: InstallerConfig, args: argparse.Namespace, paths: InstallerPaths
+) -> InstallerConfig:
+    """Replace a 5.0.x CPU reranker by an explicit choice before an update runs.
+
+    Only an interactive terminal may choose.  Anywhere else the operation is
+    refused before any change, with the stable code and its remediation.  The
+    returned configuration is held in memory only: update() or configure() writes
+    it, and only once their own steps have succeeded.
+    """
+
+    from .reranker.validation import (
+        LEGACY_CPU_RERANKER,
+        LocalModelPolicyError,
+        is_legacy_cpu_installer,
+        validate_static,
+    )
+    from .wizard import choose_legacy_reranker
+
+    if not is_legacy_cpu_installer(config):
+        return config
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if bool(args.non_interactive) or bool(args.json_output) or not interactive:
+        raise LocalModelPolicyError(LEGACY_CPU_RERANKER)
+    # A copy: _resolve_catalogs records a fetched manifest in args, and update()
+    # would then refuse a manifest without a bundle.
+    embedding_catalog, reranker_catalog, gpu_runtime_catalog = _resolve_catalogs(
+        copy.copy(args), paths
+    )
+    try:
+        reranker = choose_legacy_reranker(
+            config,
+            input_fn=input,
+            secret_fn=getpass.getpass,
+            output=sys.stderr,
+            embedding_catalog=embedding_catalog,
+            reranker_catalog=reranker_catalog,
+            gpu_runtime_catalog=gpu_runtime_catalog,
+        )
+    except UserCancelledError as exc:
+        raise LocalModelPolicyError(LEGACY_CPU_RERANKER) from exc
+    replaced = config.model_copy(update={"reranker": reranker})
+    validate_static(replaced)
+    if bool(args.dry_run):
+        print(
+            "Dry run: the reranker choice is not saved; "
+            "ledgermind update will ask again.",
+            file=sys.stderr,
+        )
+    return replaced
+
+
+def _apply_reranker_when_up_to_date(
+    payload: dict[str, Any],
+    *,
+    config: InstallerConfig,
+    paths: InstallerPaths,
+    skip_provider_probe: bool,
+    progress: Callable[[str, str], None] | None,
+) -> dict[str, Any]:
+    """Apply the chosen reranker when update found the release already installed.
+
+    update() writes the configuration only while it installs a release.  For the
+    current release the choice goes through configure(), which provisions local
+    models completely before it writes anything.
+    """
+
+    if payload.get("up_to_date") is not True:
+        return payload
+    configured = configure(
+        config=config,
+        paths=paths,
+        validate_providers=not skip_provider_probe,
+        progress=progress,
+    )
+    return {**payload, "reranker_configuration": configured}
 
 
 def _existing_install(
@@ -858,6 +1045,7 @@ def _existing_install(
     """Route a repeated install into one explicit, non-destructive operation."""
 
     from .config_writer import load_installer_config
+    from .reranker.validation import is_legacy_cpu_installer
     from .wizard import (
         build_interactive_config,
         choose_existing_install_action,
@@ -894,13 +1082,24 @@ def _existing_install(
         )
         if interactive_progress is not None:
             _terminal_progress.phase = None  # type: ignore[attr-defined]
-        return update(
-            config=existing,
+        legacy_reranker = is_legacy_cpu_installer(existing)
+        update_config = _resolve_legacy_reranker(existing, args, paths)
+        payload = update(
+            config=update_config,
             paths=paths,
             skip_provider_probe=bool(args.skip_provider_probe),
             dry_run=bool(args.dry_run),
             progress=interactive_progress,
         )
+        if legacy_reranker:
+            payload = _apply_reranker_when_up_to_date(
+                payload,
+                config=update_config,
+                paths=paths,
+                skip_provider_probe=bool(args.skip_provider_probe),
+                progress=interactive_progress,
+            )
+        return payload
     if mode == "repair":
         return repair(paths=paths, dry_run=bool(args.dry_run))
     if mode == "add-agent":
@@ -940,30 +1139,25 @@ def _existing_install(
             },
         }
     if args.config is not None:
-        candidate, generation_stdin, embedding_stdin = _config(args)
+        candidate, generation_stdin, embedding_stdin, reranker_stdin = _config(args)
     else:
         if args.non_interactive:
             raise ConfigurationError(
                 "--config is required with --existing-mode reconfigure"
             )
-        embedding_catalog: Sequence[dict[str, object]] = ()
-        try:
-            from .operations.common import fetch_manifest
-            from .verify import public_key_from_environment
-
-            _manifest_path, _signature_path, manifest = fetch_manifest(
-                paths, public_key=public_key_from_environment()
-            )
-            embedding_catalog = manifest.embedding_catalog
-        except InstallerError:
-            embedding_catalog = ()
+        embedding_catalog, reranker_catalog, gpu_runtime_catalog = _resolve_catalogs(
+            args, paths
+        )
         candidate = build_interactive_config(
             existing_config=existing,
             preflight_home=getattr(args, "home", None),
             embedding_catalog=embedding_catalog,
+            reranker_catalog=reranker_catalog,
+            gpu_runtime_catalog=gpu_runtime_catalog,
         )
         generation_stdin = None
         embedding_stdin = None
+        reranker_stdin = None
     # Reconfiguration owns provider identities only.  Agent selection, memory
     # topology, language, runtime settings, and storage paths remain stable.
     provider_config = existing.model_copy(
@@ -982,6 +1176,7 @@ def _existing_install(
         validate_providers=True,
         generation_stdin=generation_stdin,
         embedding_stdin=embedding_stdin,
+        reranker_stdin=reranker_stdin,
         dry_run=bool(args.dry_run),
     )
 
@@ -1120,6 +1315,27 @@ def _emit(result: InstallResult, *, json_output: bool) -> int:
     return int(result.exit_code)
 
 
+def _emit_reranker_problem(reranker: Any, *, label_width: int) -> None:
+    """Print code, message and remediation when the reranker is not ready."""
+
+    if not isinstance(reranker, dict):
+        return
+    state = str(reranker.get("status") or "")
+    if state not in {"invalid", "failed", "missing-artifacts"}:
+        return
+    code = reranker.get("code")
+    if code:
+        message = reranker.get("message")
+        reason = f"{code}: {message}" if message else str(code)
+    else:
+        reason = str(reranker.get("error") or reranker.get("readiness") or "")
+    value = f"{state} ({reason})" if reason else state
+    print(f"  {'Reranker:':<{label_width}}{value}")
+    remediation = reranker.get("remediation")
+    if remediation:
+        print(f"  {'Remediation:':<{label_width}}{remediation}")
+
+
 def _emit_status_details(result: InstallResult) -> None:
     if result.operation != "status" or not result.steps:
         return
@@ -1135,6 +1351,7 @@ def _emit_status_details(result: InstallResult) -> None:
     if data.get("config"):
         cfg_state = "present" if data.get("config_exists") else "missing"
         print(f"  Config:       {data['config']} ({cfg_state})")
+    _emit_reranker_problem(data.get("reranker"), label_width=14)
 
     runtime = data.get("runtime")
     if isinstance(runtime, dict):
@@ -1216,7 +1433,9 @@ def _emit_status_details(result: InstallResult) -> None:
             f"{summary.get('processed_batches', 0)} processed batch(es)"
         )
     if health.get("last_successful_pipeline_at"):
-        print(f"  Last success: {_format_timestamp(health['last_successful_pipeline_at'])}")
+        print(
+            f"  Last success: {_format_timestamp(health['last_successful_pipeline_at'])}"
+        )
     elif health.get("status") in {"healthy", "degraded"}:
         print("  Last success: none yet")
     if health.get("last_materialized_at"):
@@ -1287,9 +1506,7 @@ def _emit_doctor_details(result: InstallResult) -> None:
     config_info = (
         data.get("configuration") if isinstance(data.get("configuration"), dict) else {}
     )
-    providers = (
-        data.get("providers") if isinstance(data.get("providers"), dict) else {}
-    )
+    providers = data.get("providers") if isinstance(data.get("providers"), dict) else {}
     runtime = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
     smoke = data.get("smoke_test") if isinstance(data.get("smoke_test"), dict) else {}
     integrations = (
@@ -1329,6 +1546,7 @@ def _emit_doctor_details(result: InstallResult) -> None:
             f"gen_concurrency={core_cfg.get('generation_concurrency')}, "
             f"emb_concurrency={core_cfg.get('embedding_max_concurrency')}"
         )
+    _emit_reranker_problem(data.get("reranker"), label_width=15)
 
     print("\nProviders:")
     if "status" in providers and not any(
@@ -1342,7 +1560,9 @@ def _emit_doctor_details(result: InstallResult) -> None:
             ("Decision", "resolution_decision"),
         ):
             if key in providers:
-                print(f"  {label + ':':14} {_format_provider_probe(key, providers[key])}")
+                print(
+                    f"  {label + ':':14} {_format_provider_probe(key, providers[key])}"
+                )
 
     print("\nRuntime & sandbox:")
     if runtime:
@@ -1385,7 +1605,9 @@ def _emit_runtime_details(result: InstallResult) -> None:
         running = bool(data.get("running"))
         leases = data.get("active_leases")
         lease_list = leases if isinstance(leases, list) else []
-        processes = data.get("processes") if isinstance(data.get("processes"), dict) else {}
+        processes = (
+            data.get("processes") if isinstance(data.get("processes"), dict) else {}
+        )
         print("\nRuntime state:")
         print(f"  State:         {'running' if running else 'sleeping'}")
         if data.get("residency_mode"):
@@ -1418,11 +1640,15 @@ def _emit_runtime_details(result: InstallResult) -> None:
 
     if action == "stop":
         stopped = bool(data.get("stopped"))
-        processes = data.get("processes") if isinstance(data.get("processes"), dict) else {}
+        processes = (
+            data.get("processes") if isinstance(data.get("processes"), dict) else {}
+        )
         print("\nRuntime stop:")
         print(f"  Stopped:       {'yes' if stopped else 'no'}")
         if processes:
-            print(f"  Processes:     {', '.join(f'{k}={v}' for k, v in processes.items())}")
+            print(
+                f"  Processes:     {', '.join(f'{k}={v}' for k, v in processes.items())}"
+            )
         if data.get("reason"):
             print(f"  Reason:        {data['reason']}")
         return
@@ -1465,7 +1691,11 @@ def _emit_config_transfer_details(result: InstallResult) -> None:
         print(f"  Probes run:    {', '.join(probes.keys()) if probes else 'none'}")
         print(
             "  Target agents: "
-            + ("marked for registration" if data.get("target_registered") else "preserved")
+            + (
+                "marked for registration"
+                if data.get("target_registered")
+                else "preserved"
+            )
         )
         return
     if result.operation == "install plan":
@@ -1483,7 +1713,9 @@ def _emit_config_transfer_details(result: InstallResult) -> None:
                 for item in integrations
                 if isinstance(item, dict) and item.get("id")
             ]
-            print(f"  Agents:        {', '.join(agent_labels) if agent_labels else 'none'}")
+            print(
+                f"  Agents:        {', '.join(agent_labels) if agent_labels else 'none'}"
+            )
         profiles = data.get("profiles")
         if isinstance(profiles, list):
             print(f"  Profiles:      {len(profiles)} planned")
@@ -1497,7 +1729,10 @@ def _emit_config_transfer_details(result: InstallResult) -> None:
 
 
 def _emit_update_details(result: InstallResult) -> None:
-    if result.operation not in {"update", "update check", "rollback"} or not result.steps:
+    if (
+        result.operation not in {"update", "update check", "rollback"}
+        or not result.steps
+    ):
         return
     data = result.steps[-1].data
     if result.operation == "update check":
@@ -1527,6 +1762,8 @@ def _emit_update_details(result: InstallResult) -> None:
         if data.get("up_to_date"):
             print("\nUpdate:")
             print(f"  Status:       already up to date ({data.get('release_version')})")
+            if data.get("reranker_configuration"):
+                print("  Reranker:     chosen configuration applied")
             return
         print("\nUpdate summary:")
         previous = data.get("previous_version") or "unknown"
@@ -1781,7 +2018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _result("install schema", payload=schema(args.name))
             return _emit(result, json_output=bool(args.json_output))
         if operation == "install" and args.install_command == "plan":
-            config, _, _ = _config(args)
+            config, _, _, _ = _config(args)
             manifest = None
             if args.manifest:
                 from .manifest import load_manifest
@@ -1807,7 +2044,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json_output=bool(args.json_output),
                     non_interactive=bool(args.non_interactive),
                 ):
-                    embedding_catalog = _resolve_embedding_catalog(args, paths)
+                    embedding_catalog, reranker_catalog, gpu_runtime_catalog = (
+                        _resolve_catalogs(args, paths)
+                    )
                     payload = run_web_install(
                         install_callback=lambda cfg, progress: install(
                             config=cfg,
@@ -1823,10 +2062,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         open_browser=not bool(getattr(args, "no_browser", False)),
                         preflight_home=getattr(args, "home", None),
                         embedding_catalog=embedding_catalog,
+                        reranker_catalog=reranker_catalog,
+                        gpu_runtime_catalog=gpu_runtime_catalog,
                     )
                     result = _result("install", payload=payload, paths=paths)
                     return _emit(result, json_output=bool(args.json_output))
-            config, generation_stdin, embedding_stdin = _config(args)
+            config, generation_stdin, embedding_stdin, reranker_stdin = _config(args)
             interactive_progress = (
                 _terminal_progress
                 if not bool(args.non_interactive) and not bool(args.json_output)
@@ -1846,6 +2087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         skip_provider_probe=bool(args.skip_provider_probe),
                         generation_stdin=generation_stdin,
                         embedding_stdin=embedding_stdin,
+                        reranker_stdin=reranker_stdin,
                         progress=interactive_progress,
                     )
                     break
@@ -1859,29 +2101,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     from .wizard import build_interactive_config
 
-                    retry_catalog: Sequence[dict[str, object]] = ()
-                    if args.manifest is not None:
-                        from .manifest import load_manifest
-
-                        retry_catalog = load_manifest(args.manifest).embedding_catalog
+                    retry_catalog, retry_reranker_catalog, retry_gpu_catalog = (
+                        _resolve_catalogs(args, paths)
+                    )
 
                     config = build_interactive_config(
                         existing_config=config,
                         preflight_home=getattr(args, "home", None),
                         embedding_catalog=retry_catalog,
+                        reranker_catalog=retry_reranker_catalog,
+                        gpu_runtime_catalog=retry_gpu_catalog,
                     )
                     generation_stdin = None
                     embedding_stdin = None
+                    reranker_stdin = None
             result = _result("install", payload=payload, paths=paths)
             return _emit(result, json_output=bool(args.json_output))
         if operation == "configure":
-            config, generation_stdin, embedding_stdin = _config(args)
+            config, generation_stdin, embedding_stdin, reranker_stdin = _config(args)
             payload = configure(
                 config=config,
                 paths=paths,
                 validate_providers=bool(args.validate_providers),
                 generation_stdin=generation_stdin,
                 embedding_stdin=embedding_stdin,
+                reranker_stdin=reranker_stdin,
                 dry_run=bool(args.dry_run),
             )
             return _emit(
@@ -1921,8 +2165,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not paths.config_file.is_file():
                 raise ConfigurationError("LedgerMind must be installed before update")
             from .config_writer import load_installer_config
+            from .reranker.validation import is_legacy_cpu_installer
 
             config = load_installer_config(paths.config_file)
+            legacy_reranker = is_legacy_cpu_installer(config)
+            config = _resolve_legacy_reranker(config, args, paths)
             interactive_progress = (
                 _terminal_progress
                 if not bool(args.non_interactive) and not bool(args.json_output)
@@ -1949,6 +2196,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if interactive_progress is not None:
                 update_kwargs["progress"] = interactive_progress
             payload = update(**update_kwargs)
+            if legacy_reranker:
+                payload = _apply_reranker_when_up_to_date(
+                    payload,
+                    config=config,
+                    paths=paths,
+                    skip_provider_probe=bool(args.skip_provider_probe),
+                    progress=interactive_progress,
+                )
             return _emit(
                 _result("update", payload=payload, paths=paths),
                 json_output=bool(args.json_output),
@@ -2041,6 +2296,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     session_id=args.session_id,
                     ttl_seconds=args.ttl_seconds,
                 )
+                # Only a call that started the services announces the skipped reranker.
+                started = payload.get("started") is True
+                if started and _legacy_reranker_is_skipped(paths):
+                    _warn_legacy_reranker_not_started()
             elif args.runtime_command == "heartbeat":
                 payload = supervisor.heartbeat(args.lease_id)
             elif args.runtime_command == "release":
@@ -2070,7 +2329,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     except InstallerError as exc:
         result = InstallResult(operation, exit_code=exc.exit_code)
         result.fail(exc.exit_code, str(exc))
-        return _emit(result, json_output=bool(getattr(args, "json_output", False)))
+        json_output = bool(getattr(args, "json_output", False))
+        details = exc.details if isinstance(exc.details, dict) else {}
+        remediation = str(details.get("remediation") or "").strip()
+        if json_output and remediation:
+            # JSON results have no field for error details; add the hint as a key.
+            error_payload = result.as_dict()
+            error_payload["remediation"] = remediation
+            print(json.dumps(error_payload, ensure_ascii=False, sort_keys=True))
+            return int(result.exit_code)
+        code = _emit(result, json_output=json_output)
+        if remediation:
+            print(f"Remediation: {remediation}", file=sys.stderr)
+        return code
     except PermissionError:
         result = InstallResult(operation, exit_code=ExitCode.PERMISSION_ERROR)
         result.fail(result.exit_code, "permission denied")

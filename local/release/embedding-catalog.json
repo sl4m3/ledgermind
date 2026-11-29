@@ -7,7 +7,9 @@
       "upstream_revision": "9e0b24858b1195815ecb1188ffa1b73bcea7b30a",
       "license": "NVIDIA Open Model License",
       "dimensions": 2048,
-      "devices": ["cpu"],
+      "devices": [
+        "cpu"
+      ],
       "runtime_id": "sentence-transformers-nemotron",
       "runtime_compatibility": {
         "engine": "sentence-transformers",
@@ -69,7 +71,12 @@
           "size": 21139,
           "sha256": "7bbb77c55282bc679b86d21a1b3953ed8d5d63aaf75f10800c20596eab30b980"
         }
-      ]
+      ],
+      "gpu_devices": [
+        "cuda",
+        "rocm"
+      ],
+      "gpu_runtime_id": "torch-gpu"
     }
   ]
 }

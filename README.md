@@ -166,7 +166,7 @@ version.
 
 ### Requirements
 
-- Linux x86_64 with glibc 2.31 or newer;
+- Linux x86_64 with glibc 2.34 or newer;
 - `bubblewrap` (`bwrap`) available to the current user (Core startup fails
   closed if the isolation probe does not pass);
 - an installed supported agent;
@@ -189,11 +189,31 @@ Before installation, decide:
 2. the language in which LedgerMind should form semantic knowledge (English,
    Russian, Spanish, Portuguese, French, German, or Ukrainian);
 3. the OpenAI-compatible generation endpoint and model;
-4. whether embeddings should use an API or the signed local CPU runtime;
+4. whether embeddings should use an API or the signed local runtime (CPU,
+   NVIDIA CUDA, or AMD ROCm);
 5. whether retrieval reranking is disabled, provided by an API, or performed
-   by the separately installed local CPU runtime;
+   by the local reranker on a GPU (NVIDIA CUDA or AMD ROCm);
 6. how provider credentials will be supplied (`token_env`, `token_stdin`, or an
    existing `secret_ref`; never place a plaintext token in the config file).
+
+Embeddings and the reranker are configured independently. Embeddings are always
+required; the reranker is optional. The only constraint is that local GPU
+embeddings and a local GPU reranker must run on the same device. The local
+reranker runs only on a GPU (NVIDIA CUDA or AMD ROCm), never on CPU.
+
+| Embeddings | Reranker: disabled | Reranker: API | Reranker: local GPU |
+| --- | --- | --- | --- |
+| API (any provider) | yes | yes | yes |
+| Local CPU | yes | yes | yes |
+| Local GPU (CUDA or ROCm) | yes | yes | yes, same GPU device only |
+
+The installer downloads the Qwen3 reranker weights from Hugging Face, verifies
+the size and SHA-256 of each file, and installs one shared GPU runtime from the
+wheels pinned in the signed catalog.
+For the reranker, the platform bundle carries only two catalogs
+(`reranker-catalog.json` and `gpu-runtime-catalog.json`): no reranker runtime,
+no `gpu-runtimes/` directory and no weights. `embedding-runtimes/` stay in the
+bundle.
 
 ### 2. Run the interactive installer
 
@@ -253,6 +273,20 @@ re-verifies every file hash and Ed25519 signature in `bundle-manifest.json`,
 prunes older releases (keeping `--keep-releases 2` by default for rollback), and
 automatically rolls back if post-update `doctor` checks fail.
 
+Before it downloads the bundle or stops the runtime, `ledgermind update` reads
+the signed manifest of the target release and checks that the release supports
+the configured local reranker (`UNSUPPORTED_RELEASE_RERANKER`), that a GPU is
+present for it (`NO_GPU`), that the configured local embedding device is
+available and supported, and that the host meets the release's minimum glibc. A
+5.0.x CPU reranker configuration gets a menu in a terminal: Local GPU, API, No
+reranker, or Cancel. The replacement is applied only after you pick an option;
+Cancel changes nothing and stops the command with `LEGACY_CPU_RERANKER`. When an
+update installs a release, the choice is written inside the update transaction
+and rolled back if the update fails. When nothing needs updating,
+`ledgermind configure` applies it after the models are installed and checked.
+Without a terminal, or with `--json` or `--non-interactive`, the update stops
+before any change with `LEGACY_CPU_RERANKER` and the fix.
+
 - Override the release channel mirror via `LEDGERMIND_RELEASE_BASE_URL`.
 - `ledgermind status` displays cached update availability when known (disable
   via `LEDGERMIND_NO_UPDATE_CHECK=1`).
@@ -304,12 +338,23 @@ automatically rolls back if post-update `doctor` checks fail.
 - Remove `fallback_routes` to pin OpenRouter to the primary route only; the
   provider profile disables reasoning for LedgerMind's internal semantic calls
   without affecting your agent's own reasoning setting.
-- **Reranker modes:** `disabled` (deterministic Core ranking), `api`
-  (Cohere-compatible or NVIDIA NIM endpoint), or `local` (separately downloaded
-  signed Qwen3-Reranker-0.6B CPU runtime from the
-  [5.0.0 release](https://github.com/sl4m3/ledgermind/releases/tag/v5.0.0),
-  verified with `install-reranker-runtime.py`). Failures fail open to Core
-  order; knowledge items are never cut mid-item.
+- **Reranker modes:** `disabled` (the global default; deterministic Core
+  ranking), `api` (Cohere-compatible or NVIDIA NIM endpoint), or `local`. For
+  OpenRouter, the API mode defaults to `nvidia/nemotron-3.5-rerank-8b:free` at
+  `https://openrouter.ai/api/v1/rerank` and reuses the generation token. The
+  local mode is installer-managed and **GPU-only** (NVIDIA CUDA or AMD ROCm):
+  the installer downloads `Qwen/Qwen3-Reranker-0.6B` from Hugging Face at a
+  pinned revision, verifies each file by size and SHA-256, installs the shared
+  GPU runtime from hash-pinned wheels in the signed catalog, smoke-tests it on
+  the GPU, and writes the computed paths into the effective config. In `local`
+  mode, `device: "cpu"` (including legacy configs) is rejected with
+  `LEGACY_CPU_RERANKER`; explicit `model_path` and `runtime_path` remain valid
+  with a GPU device. A 5.0.x local CPU reranker is not supported: after an update
+  the runtime starts without a reranker and reports `LEGACY_CPU_RERANKER` with
+  the fix. The next `ledgermind update` in a terminal offers a GPU reranker (when
+  a supported GPU is found), the API reranker, or no reranker. See the upgrade
+  notes in `local/CHANGELOG.md`. Failures fail open to Core order; knowledge
+  items are never cut mid-item.
 - **Memory mode:** `"shared"` shares one knowledge space across connected
   agents; `"per_agent"` isolates each agent via `memory_space_id`.
 - **Residency modes:** `Session` (recommended, crash-safe TTL), `Idle timeout`,

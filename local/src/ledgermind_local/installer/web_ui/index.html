@@ -399,7 +399,7 @@
 
       <div class="card">
         <h2 class="card-title">Embeddings</h2>
-        <p class="card-desc">Choose an OpenAI-compatible embedding API or the signed local Nemotron CPU/GPU model.</p>
+        <p class="card-desc">Choose an OpenAI-compatible embedding API (for example OpenRouter) or compute embeddings locally with the signed Nemotron model on this machine's CPU or GPU.</p>
         <div class="choice-grid choice-grid-spaced" id="emb-mode-grid">
           <label class="choice-card selected" data-radio="emb_mode" data-val="api">
             <input type="radio" name="emb_mode" value="api" checked>
@@ -411,8 +411,8 @@
           <label class="choice-card" id="emb-local-card" data-radio="emb_mode" data-val="local">
             <input type="radio" name="emb_mode" value="local" id="emb-local-radio">
             <div>
-              <div class="choice-title">Local signed model</div>
-              <div class="choice-detail" id="emb-local-detail">Nemotron 3 Embed 1B · private &amp; offline.</div>
+              <div class="choice-title">Local model</div>
+              <div class="choice-detail" id="emb-local-detail">Nemotron 3 Embed 1B · private &amp; offline · CPU or GPU.</div>
             </div>
           </label>
         </div>
@@ -453,9 +453,78 @@
           <div class="field">
             <label class="lbl" for="emb-local-device">Compute device</label>
             <select id="emb-local-device">
-              <option value="auto">Automatic (prefer GPU, then CPU)</option>
+              <option value="auto">Automatic (GPU if available, otherwise CPU)</option>
               <option value="cpu">CPU</option>
             </select>
+            <div id="emb-local-hint" class="hint">The model is downloaded from Hugging Face and verified file by file.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title">Reranker</h2>
+        <p class="card-desc">Optional reranking improves the order of retrieved knowledge. Use a hosted reranker API, or run the Qwen3 reranker locally on your GPU (CUDA or ROCm).</p>
+        <div class="choice-grid choice-grid-spaced" id="reranker-mode-grid">
+          <label class="choice-card selected" data-radio="reranker_mode" data-val="disabled">
+            <input type="radio" name="reranker_mode" value="disabled" checked>
+            <div>
+              <div class="choice-title">Disabled</div>
+              <div class="choice-detail">Deterministic Core ranking only.</div>
+            </div>
+          </label>
+          <label class="choice-card" data-radio="reranker_mode" data-val="api">
+            <input type="radio" name="reranker_mode" value="api">
+            <div>
+              <div class="choice-title">API</div>
+              <div class="choice-detail">Hosted reranker, e.g. NVIDIA Nemotron rerank on OpenRouter.</div>
+            </div>
+          </label>
+          <label class="choice-card" id="reranker-local-card" data-radio="reranker_mode" data-val="local">
+            <input type="radio" name="reranker_mode" value="local" id="reranker-local-radio">
+            <div>
+              <div class="choice-title">Local GPU</div>
+              <div class="choice-detail" id="reranker-local-detail">Qwen3 Reranker 0.6B on your NVIDIA (CUDA) or AMD (ROCm) GPU.</div>
+            </div>
+          </label>
+        </div>
+
+        <div id="reranker-api-wrap" class="hidden">
+          <div class="grid-2">
+            <div class="field">
+              <label class="lbl" for="reranker-endpoint">Reranker operation URL</label>
+              <input type="url" id="reranker-endpoint" placeholder="https://openrouter.ai/api/v1/rerank">
+            </div>
+            <div class="field">
+              <label class="lbl" for="reranker-model">Reranker model</label>
+              <input type="text" id="reranker-model" placeholder="nvidia/nemotron-3.5-rerank-8b:free">
+            </div>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="reranker-reuse-token" checked>
+            <span>Reuse generation API token for the reranker</span>
+          </label>
+          <div class="field hidden" id="reranker-token-wrap">
+            <label class="lbl" for="reranker-token">Reranker API token</label>
+            <div class="input-row">
+              <input type="password" id="reranker-token" placeholder="Paste reranker API token" autocomplete="off">
+              <button type="button" data-toggle-vis="reranker-token">Show</button>
+            </div>
+          </div>
+          <div class="field field-spaced">
+            <div class="input-row">
+              <button type="button" id="btn-check-reranker">Check reranker</button>
+            </div>
+            <div id="reranker-msg" class="hint">Sends one two-document request, exactly like retrieval does.</div>
+          </div>
+        </div>
+
+        <div id="reranker-local-wrap" class="hidden">
+          <div class="field">
+            <label class="lbl" for="reranker-local-device">GPU</label>
+            <select id="reranker-local-device">
+              <option value="auto">Automatic</option>
+            </select>
+            <div id="reranker-local-hint" class="hint">The model is downloaded from Hugging Face and the GPU runtime (PyTorch) is installed from the official index, every file checked against the signed release.</div>
           </div>
         </div>
       </div>
@@ -477,17 +546,9 @@
       </div>
 
       <details class="advanced">
-        <summary>Advanced settings (reranker, residency, concurrency)</summary>
+        <summary>Advanced settings (residency, concurrency)</summary>
         <div class="adv-body">
           <div class="grid-2">
-            <div class="field">
-              <label class="lbl" for="reranker-mode">Retrieval reranker</label>
-              <select id="reranker-mode">
-                <option value="disabled">Disabled (deterministic Core ranking)</option>
-                <option value="api">API (Cohere-compatible endpoint)</option>
-                <option value="local">Local (separately installed Qwen3 0.6B runtime)</option>
-              </select>
-            </div>
             <div class="field">
               <label class="lbl" for="residency-mode">Runtime residency</label>
               <select id="residency-mode">
@@ -505,38 +566,6 @@
               <option value="15" selected>15 minutes</option>
               <option value="30">30 minutes</option>
             </select>
-          </div>
-          <div id="reranker-api-wrap" class="advanced-block hidden">
-            <div class="grid-2">
-              <div class="field">
-                <label class="lbl" for="reranker-endpoint">Reranker operation URL</label>
-                <input type="url" id="reranker-endpoint" placeholder="https://api.example/v1/rerank">
-              </div>
-              <div class="field">
-                <label class="lbl" for="reranker-model">Reranker model</label>
-                <input type="text" id="reranker-model" placeholder="rerank-multilingual">
-              </div>
-            </div>
-            <div class="field">
-              <label class="lbl" for="reranker-token">Reranker API token</label>
-              <input type="password" id="reranker-token" autocomplete="off">
-            </div>
-          </div>
-          <div id="reranker-local-wrap" class="advanced-block hidden">
-            <div class="grid-2">
-              <div class="field">
-                <label class="lbl" for="reranker-runtime-path">Installed reranker runtime directory</label>
-                <input type="text" id="reranker-runtime-path" placeholder="~/.local/share/ledgermind/reranker">
-              </div>
-              <div class="field">
-                <label class="lbl" for="reranker-device">Reranker device</label>
-                <select id="reranker-device">
-                  <option value="cpu">CPU</option>
-                  <option value="cuda">NVIDIA CUDA</option>
-                  <option value="rocm">AMD ROCm</option>
-                </select>
-              </div>
-            </div>
           </div>
           <div class="grid-2 grid-2-spaced">
             <div class="field">
@@ -736,6 +765,7 @@
             });
             if (name === "gen_provider") syncProviderFields(true);
             if (name === "emb_mode") syncEmbeddingFields();
+            if (name === "reranker_mode") syncRerankerFields();
           }
         });
       });
@@ -794,9 +824,34 @@
           embModel.value = defaults.embedding_api;
           document.getElementById("emb-dims").value = defaults.embedding_dimensions || 2048;
         }
+        const rerankerEp = document.getElementById("reranker-endpoint");
+        const rerankerModel = document.getElementById("reranker-model");
+        const rerankerReuse = document.getElementById("reranker-reuse-token");
+        if (provider === "openrouter") {
+          rerankerEp.value = defaults.reranker_api_endpoint || "https://openrouter.ai/api/v1/rerank";
+          rerankerModel.value = defaults.reranker_api || "nvidia/nemotron-3.5-rerank-8b:free";
+          rerankerReuse.checked = true;
+        } else {
+          rerankerEp.value = "";
+          rerankerModel.value = "";
+          rerankerReuse.checked = false;
+        }
       }
       syncJevTokenField();
       syncEmbeddingFields();
+      syncRerankerFields();
+    }
+
+    function syncRerankerFields() {
+      const mode = radioValue("reranker_mode");
+      document.getElementById("reranker-api-wrap").classList.toggle("hidden", mode !== "api");
+      document.getElementById("reranker-local-wrap").classList.toggle("hidden", mode !== "local");
+      const reuse = document.getElementById("reranker-reuse-token").checked;
+      document.getElementById("reranker-token-wrap").classList.toggle("hidden", reuse);
+    }
+
+    function gib(bytes) {
+      return (bytes / (1024 ** 3)).toFixed(1) + " GiB";
     }
 
     function syncEmbeddingFields() {
@@ -813,9 +868,6 @@
     }
 
     function syncAdvancedFields() {
-      const reranker = document.getElementById("reranker-mode").value;
-      document.getElementById("reranker-api-wrap").classList.toggle("hidden", reranker !== "api");
-      document.getElementById("reranker-local-wrap").classList.toggle("hidden", reranker !== "local");
       const residency = document.getElementById("residency-mode").value;
       document.getElementById("idle-minutes-wrap").classList.toggle("hidden", residency !== "idle");
     }
@@ -886,26 +938,24 @@
       const reuseJev = document.getElementById("jev-reuse-token").checked;
       const jevToken = reuseJev ? genToken : document.getElementById("jev-token").value.trim();
 
-      const rerankerMode = document.getElementById("reranker-mode").value;
+      const rerankerMode = radioValue("reranker_mode") || "disabled";
       let reranker = { mode: "disabled" };
       if (rerankerMode === "api") {
+        const reuseRr = document.getElementById("reranker-reuse-token").checked;
         reranker = {
           mode: "api",
           api: {
             endpoint: document.getElementById("reranker-endpoint").value.trim(),
             model: document.getElementById("reranker-model").value.trim(),
-            token: document.getElementById("reranker-token").value.trim(),
+            token: reuseRr ? genToken : document.getElementById("reranker-token").value.trim(),
           }
         };
       } else if (rerankerMode === "local") {
-        const rt = document.getElementById("reranker-runtime-path").value.trim();
-        const rev = (preflightData && preflightData.reranker_model_revision) || "e61197ed45024b0ed8a2d74b80b4d909f1255473";
         reranker = {
           mode: "local",
           local: {
-            runtime_path: rt,
-            model_path: rt.replace(/\/+$/, "") + "/model/snapshots/" + rev,
-            device: document.getElementById("reranker-device").value,
+            catalog_id: (preflightData && preflightData.reranker_local_catalog_id) || "qwen3-reranker-0.6b",
+            device: document.getElementById("reranker-local-device").value || "auto",
           }
         };
       }
@@ -960,7 +1010,29 @@
         }
       }
       if (!p.resolution_decision.token) return "OpenRouter decision API token is required.";
+      if (p.reranker.mode === "api") {
+        if (!p.reranker.api.endpoint) return "Reranker operation URL is required.";
+        if (!p.reranker.api.model) return "Reranker model is required.";
+        if (!p.reranker.api.token) return "Reranker API token is required.";
+      }
+      const caps = (preflightData && preflightData.local_capabilities) || {};
+      if (p.reranker.mode === "local" && !(caps.reranker_devices || []).length) {
+        return caps.reranker_local_reason === "no_gpu"
+          ? "The local reranker needs an NVIDIA (CUDA) or AMD (ROCm) GPU. Choose the API reranker or disable it."
+          : "This release has no local GPU reranker. Choose the API reranker or disable it.";
+      }
       return "";
+    }
+
+    let lastValidation = null;
+    function validateOnServer() {
+      return apiFetch("/api/validate", {
+        method: "POST",
+        body: JSON.stringify(buildPayload()),
+      }).then((res) => {
+        lastValidation = res;
+        return res;
+      });
     }
 
     function renderReview() {
@@ -976,13 +1048,22 @@
         const chain = [p.generation.route, ...(p.generation.fallback_routes || [])].join(" → ");
         rows.push(["OpenRouter routes", chain]);
       }
+      const resolvedDevices = (lastValidation && lastValidation.devices) || {};
       if (p.embedding.mode === "api") {
         rows.push(["Embeddings", `API · ${p.embedding.api.model} (${p.embedding.api.dimensions}d)`]);
       } else {
-        rows.push(["Embeddings", `Local · ${p.embedding.local.catalog_id} (${p.embedding.local.device})`]);
+        const dev = resolvedDevices.embedding || p.embedding.local.device;
+        rows.push(["Embeddings", `Local · ${p.embedding.local.catalog_id} on ${String(dev).toUpperCase()}`]);
       }
       rows.push(["Decision (Jev)", maskToken(p.resolution_decision.token)]);
-      rows.push(["Reranker", p.reranker.mode]);
+      if (p.reranker.mode === "api") {
+        rows.push(["Reranker", `API · ${p.reranker.api.model} (${maskToken(p.reranker.api.token)})`]);
+      } else if (p.reranker.mode === "local") {
+        const dev = resolvedDevices.reranker || p.reranker.local.device;
+        rows.push(["Reranker", `Local GPU · Qwen3 Reranker 0.6B on ${String(dev).toUpperCase()}`]);
+      } else {
+        rows.push(["Reranker", "Disabled (Core ranking)"]);
+      }
       rows.push(["Residency", p.runtime.residency_mode]);
       const table = document.getElementById("review-table");
       table.innerHTML = "";
@@ -1063,6 +1144,9 @@
         agentsGrid.appendChild(card);
       }
 
+      const caps = data.local_capabilities || {};
+      const names = caps.device_names || {};
+      const bytes = caps.download_bytes || {};
       const hasLocal = Boolean(data.local_embedding_entry);
       const localCard = document.getElementById("emb-local-card");
       const localRadio = document.getElementById("emb-local-radio");
@@ -1072,17 +1156,50 @@
         document.getElementById("emb-local-detail").textContent = "Unavailable without signed release catalog.";
       } else {
         const devSelect = document.getElementById("emb-local-device");
-        devSelect.innerHTML = '<option value="auto">Automatic (prefer GPU, then CPU)</option>';
-        const supported = new Set(data.local_embedding_entry.devices || ["cpu"]);
-        for (const dev of (data.devices || [])) {
-          if (dev.available && supported.has(dev.kind)) {
-            const opt = document.createElement("option");
-            opt.value = dev.kind;
-            opt.textContent = `${dev.kind.toUpperCase()} — ${dev.name}`;
-            devSelect.appendChild(opt);
-          }
+        devSelect.innerHTML = '<option value="auto">Automatic (GPU if available, otherwise CPU)</option>';
+        for (const kind of (caps.embedding_devices || ["cpu"])) {
+          const opt = document.createElement("option");
+          opt.value = kind;
+          opt.textContent = kind === "cpu" ? "CPU" : `${kind.toUpperCase()} — ${names[kind] || "GPU"}`;
+          devSelect.appendChild(opt);
         }
+        const gpuBytes = Object.values(bytes.gpu_runtime || {})[0] || 0;
+        document.getElementById("emb-local-hint").textContent =
+          `Model download about ${gib(bytes.embedding_model || 0)}` +
+          ((caps.embedding_devices || []).some((k) => k !== "cpu") && gpuBytes
+            ? `; a GPU additionally installs the PyTorch GPU runtime (about ${gib(gpuBytes)} download, shared with the local reranker).`
+            : ".");
       }
+
+      const rrDevices = caps.reranker_devices || [];
+      const rrCard = document.getElementById("reranker-local-card");
+      const rrRadio = document.getElementById("reranker-local-radio");
+      const rrAvailable = rrDevices.length > 0;
+      rrCard.classList.toggle("disabled", !rrAvailable);
+      rrRadio.disabled = !rrAvailable;
+      const rrDetail = document.getElementById("reranker-local-detail");
+      if (rrAvailable) {
+        rrDetail.textContent = `Qwen3 Reranker 0.6B on ${rrDevices.map((k) => `${k.toUpperCase()} (${names[k] || "GPU"})`).join(", ")}.`;
+        const rrSelect = document.getElementById("reranker-local-device");
+        rrSelect.innerHTML = '<option value="auto">Automatic (same GPU as local embeddings)</option>';
+        for (const kind of rrDevices) {
+          const opt = document.createElement("option");
+          opt.value = kind;
+          opt.textContent = `${kind.toUpperCase()} — ${names[kind] || "GPU"}`;
+          rrSelect.appendChild(opt);
+        }
+        const runtimeBytes = (bytes.gpu_runtime || {})[rrDevices[0]] || 0;
+        document.getElementById("reranker-local-hint").textContent =
+          `Downloads the model (about ${gib(bytes.reranker_model || 0)}) from Hugging Face and the PyTorch GPU runtime (about ${gib(runtimeBytes)}) from the official index; every file is checked against the signed release.`;
+      } else {
+        rrDetail.textContent = caps.reranker_local_reason === "no_gpu"
+          ? "Requires an NVIDIA (CUDA) or AMD (ROCm) GPU — none detected."
+          : "Not available in this release.";
+        if (radioValue("reranker_mode") === "local") selectRadio("reranker_mode", "disabled");
+      }
+      syncRerankerFields();
+      syncAdvancedFields();
+
       if (data.defaults && data.defaults.resolution_decision) {
         document.getElementById("jev-model-label").textContent = data.defaults.resolution_decision;
       }
@@ -1116,21 +1233,41 @@
           document.getElementById("emb-endpoint").value = cfg.embedding.api.endpoint || "";
           document.getElementById("emb-model").value = cfg.embedding.api.model || "";
           document.getElementById("emb-dims").value = cfg.embedding.api.dimensions || 2048;
+        } else if (cfg.embedding && cfg.embedding.mode === "local" && cfg.embedding.local && hasLocal) {
+          selectRadio("emb_mode", "local");
+          const sel = document.getElementById("emb-local-device");
+          if (Array.from(sel.options).some((o) => o.value === cfg.embedding.local.device)) {
+            sel.value = cfg.embedding.local.device;
+          }
         }
+        if (cfg.reranker && cfg.reranker.mode === "api" && cfg.reranker.api) {
+          selectRadio("reranker_mode", "api");
+          document.getElementById("reranker-endpoint").value = cfg.reranker.api.endpoint || "";
+          document.getElementById("reranker-model").value = cfg.reranker.api.model || "";
+        } else if (cfg.reranker && cfg.reranker.mode === "local" && rrAvailable) {
+          selectRadio("reranker_mode", "local");
+          const sel = document.getElementById("reranker-local-device");
+          const device = cfg.reranker.local && cfg.reranker.local.device;
+          if (Array.from(sel.options).some((o) => o.value === device)) sel.value = device;
+        }
+        syncEmbeddingFields();
+        syncRerankerFields();
       } else {
         syncProviderFields(true);
       }
     }
 
     const PHASE_PCT = {
-      starting: 10,
-      providers: 24,
-      reranker: 30,
-      download: 48,
-      verify: 62,
-      embeddings: 72,
-      install: 84,
-      agents: 93,
+      starting: 8,
+      preflight: 14,
+      providers: 22,
+      download: 40,
+      verify: 52,
+      embeddings: 60,
+      "gpu-runtime": 70,
+      reranker: 80,
+      install: 88,
+      agents: 94,
       complete: 100,
     };
 
@@ -1213,7 +1350,7 @@
       });
       document.getElementById("emb-reuse-token").addEventListener("change", syncEmbeddingFields);
       document.getElementById("jev-reuse-token").addEventListener("change", syncJevTokenField);
-      document.getElementById("reranker-mode").addEventListener("change", syncAdvancedFields);
+      document.getElementById("reranker-reuse-token").addEventListener("change", syncRerankerFields);
       document.getElementById("residency-mode").addEventListener("change", syncAdvancedFields);
 
       document.querySelectorAll("button[data-toggle-vis]").forEach((btn) => {
@@ -1230,7 +1367,35 @@
       document.getElementById("btn-to-3").addEventListener("click", () => {
         const err = validateStep2();
         if (err) { showError(err); return; }
-        setStep(3);
+        const btn = document.getElementById("btn-to-3");
+        btn.disabled = true;
+        validateOnServer().then(() => {
+          setStep(3);
+        }).catch((e) => {
+          showError(e.message);
+        }).finally(() => {
+          btn.disabled = false;
+        });
+      });
+
+      document.getElementById("btn-check-reranker").addEventListener("click", () => {
+        showError("");
+        const p = buildPayload();
+        const msg = document.getElementById("reranker-msg");
+        if (p.reranker.mode !== "api" || !p.reranker.api.endpoint || !p.reranker.api.model || !p.reranker.api.token) {
+          showError("Enter the reranker URL, model and token (or reuse the generation token) first.");
+          return;
+        }
+        msg.textContent = "Checking the reranker…";
+        apiFetch("/api/reranker/check", {
+          method: "POST",
+          body: JSON.stringify(p.reranker.api),
+        }).then(() => {
+          msg.textContent = "Reranker answered with a score for every document.";
+        }).catch((e) => {
+          msg.textContent = "Reranker check failed.";
+          showError("Reranker check failed: " + e.message);
+        });
       });
       document.getElementById("btn-back-2").addEventListener("click", () => {
         document.getElementById("progress-card").classList.add("hidden");

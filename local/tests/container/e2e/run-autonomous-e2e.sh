@@ -19,6 +19,7 @@ done
 docker build -t ledgermind-e2e -f "${SCRIPT_DIR}/Dockerfile" "${SCRIPT_DIR}"
 
 docker run --rm \
+    -e E2E_LOCAL_EMBEDDINGS="${E2E_LOCAL_EMBEDDINGS:-0}" \
     --security-opt seccomp=unconfined \
     --security-opt apparmor=unconfined \
     -v "${REPO_ROOT}:/workspace:ro" \
@@ -31,7 +32,7 @@ cp -r /workspace/protocol/python /tmp/proto
 cp -r /workspace/integrations /tmp/integ
 cp -r /workspace/local /tmp/local_pkg
 pip install -q --no-deps /tmp/proto /artifacts/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl /tmp/integ /tmp/local_pkg
-(cd /tmp/local_pkg && pytest tests/unit/installer/ -q)
+(cd /tmp/local_pkg && pytest tests/unit/installer/)
 (cd /tmp/local_pkg && ruff check src/ledgermind_local/bootstrap.py src/ledgermind_local/installer/web_wizard.py src/ledgermind_local/installer/cli.py src/ledgermind_local/installer/config_writer.py src/ledgermind_local/installer/models.py src/ledgermind_local/installer/openrouter.py src/ledgermind_local/installer/provider_profiles.py src/ledgermind_local/installer/profiles/generation.py src/ledgermind_local/installer/profiles/probes.py src/ledgermind_local/installer/operations/common.py src/ledgermind_local/installer/operations/configure.py src/ledgermind_local/installer/operations/doctor.py src/ledgermind_local/installer/operations/import_config.py src/ledgermind_local/installer/operations/install.py src/ledgermind_local/installer/operations/repair.py tests/unit/installer/test_web_wizard.py tests/unit/installer/test_install_experience.py tests/unit/installer/test_provider_probes.py tests/unit/installer/test_openrouter_discovery.py tests/unit/installer/test_embedding_identity.py tests/unit/installer/test_model_defaults.py)
 cmp -s /workspace/local/scripts/install.sh /workspace/local/install.sh
 
@@ -106,6 +107,15 @@ DIMS=\$(curl -fsS -X POST -H \"X-LedgerMind-Setup-Token: \$TOKEN\" -H \"Content-
     \"\$BASE/api/embedding/dimensions\" | jq -r .dimensions)
 test \"\$DIMS\" -eq 64
 
+echo \"=== 4a. Local model capabilities, reranker API check, early validation ===\"
+curl -fsS -H \"X-LedgerMind-Setup-Token: \$TOKEN\" \"\$BASE/api/preflight\" > /tmp/preflight.json
+# No GPU in this container: the local GPU reranker is unavailable with a reason,
+# local embeddings remain available on CPU.
+jq -e \".local_capabilities.reranker_local_reason == \\\"no_gpu\\\" and .local_capabilities.reranker_devices == [] and (.local_capabilities.embedding_devices | index(\\\"cpu\\\")) != null\" /tmp/preflight.json >/dev/null
+curl -fsS -X POST -H \"X-LedgerMind-Setup-Token: \$TOKEN\" -H \"Content-Type: application/json\" \
+    -d \"{\\\"endpoint\\\":\\\"\$MOCK_ENDPOINT/rerank\\\",\\\"model\\\":\\\"mock-reranker\\\",\\\"token\\\":\\\"mock-rr-key\\\"}\" \
+    \"\$BASE/api/reranker/check\" | jq -e \".status == \\\"passed\\\" and .top_n == 2\" >/dev/null
+
 cat > /tmp/web-payload.json <<\"JSON\"
 {
   \"schema_version\": 2,
@@ -136,10 +146,27 @@ cat > /tmp/web-payload.json <<\"JSON\"
       \"concurrency\": 3
     }
   },
-  \"reranker\": {\"mode\": \"disabled\"},
+  \"reranker\": {
+    \"mode\": \"api\",
+    \"api\": {
+      \"endpoint\": \"http://127.0.0.1:18080/v1/rerank\",
+      \"model\": \"mock-reranker\",
+      \"token\": \"mock-rr-key\"
+    }
+  },
   \"runtime\": {\"residency_mode\": \"session\"}
 }
 JSON
+
+# The same payload with the local GPU reranker is refused before install.
+jq \".reranker = {\\\"mode\\\": \\\"local\\\", \\\"local\\\": {\\\"catalog_id\\\": \\\"qwen3-reranker-0.6b\\\", \\\"device\\\": \\\"auto\\\"}}\" \
+    /tmp/web-payload.json > /tmp/web-payload-local.json
+CODE=\$(curl -s -o /tmp/validate-local.json -w \"%{http_code}\" -X POST -H \"X-LedgerMind-Setup-Token: \$TOKEN\" \
+    -H \"Content-Type: application/json\" -d @/tmp/web-payload-local.json \"\$BASE/api/validate\")
+test \"\$CODE\" = \"400\"
+jq -e \".code == \\\"NO_GPU\\\"\" /tmp/validate-local.json >/dev/null
+curl -fsS -X POST -H \"X-LedgerMind-Setup-Token: \$TOKEN\" -H \"Content-Type: application/json\" \
+    -d @/tmp/web-payload.json \"\$BASE/api/validate\" | jq -e \".status == \\\"valid\\\"\" >/dev/null
 
 curl -fsS -X POST -H \"X-LedgerMind-Setup-Token: \$TOKEN\" -H \"Content-Type: application/json\" \
     -d @/tmp/web-payload.json \"\$BASE/api/install\" >/dev/null
@@ -186,6 +213,21 @@ EOF
 test -f /tmp/cli-home/.config/ledgermind/local-config.json
 test -f /tmp/cli-home/.local/share/ledgermind/local/config.json
 
+if [[ \"${E2E_LOCAL_EMBEDDINGS:-0}\" == \"1\" ]]; then
+    echo \"=== 5c. Local CPU embeddings on a clean machine (real Hugging Face download) ===\"
+    jq \".embedding = {\\\"mode\\\": \\\"local\\\", \\\"local\\\": {\\\"catalog_id\\\": \\\"nemotron-3-embed-1b-bf16\\\", \\\"device\\\": \\\"cpu\\\"}} | .reranker = {\\\"mode\\\": \\\"disabled\\\"} | .integrations = []\" \
+        /tmp/web-payload.json > /tmp/local-embedding-config.json
+    chmod 600 /tmp/local-embedding-config.json
+    ~/.local/bin/ledgermind install --non-interactive --home /tmp/local-emb-home \
+        --config /tmp/local-embedding-config.json \
+        --manifest /tmp/test-release/install-manifest.json \
+        --manifest-signature /tmp/test-release/install-manifest.sig \
+        --bundle /tmp/test-release/ledgermind-linux-x86_64.tar.zst --json > /tmp/local-emb-install.json || true
+    jq -e \".status == \\\"success\\\" and .steps[0].data.local_embedding.inference_smoke.status == \\\"passed\\\" and .steps[0].data.local_embedding.device == \\\"cpu\\\"\" \
+        /tmp/local-emb-install.json >/dev/null || { echo \"Local CPU embedding install failed\" >&2; cat /tmp/local-emb-install.json >&2; exit 1; }
+    jq -r \"\\\"local embedding: status=\\\" + .status + \\\" device=\\\" + .steps[0].data.local_embedding.device + \\\" inference_smoke=\\\" + .steps[0].data.local_embedding.inference_smoke.status\" /tmp/local-emb-install.json
+fi
+
 echo \"=== 6. Audit all Core & Local configs + ledgermind doctor ===\"
 for f in \
     ~/.config/ledgermind/config.json \
@@ -203,7 +245,11 @@ done
 cmp -s ~/.config/ledgermind/local-config.json ~/.local/share/ledgermind/local/config.json || { echo \"local-config.json mismatch\" >&2; exit 1; }
 jq -e \".generation_concurrency == 4 and .embedding.max_concurrency == 3 and .core_security.profile == \\\"secure\\\" and .profile_slots.resolution_decision == \\\"resolution-decision\\\"\" \
     ~/.config/ledgermind/local-config.json >/dev/null || { echo \"Invalid local-config fields\" >&2; cat ~/.config/ledgermind/local-config.json >&2; exit 1; }
-if grep -q \"mock-gen-key\\|mock-emb-key\\|mock-jev-key\" ~/.config/ledgermind/config.json ~/.config/ledgermind/local-config.json; then
+jq -e \".reranker.mode == \\\"api\\\" and (.reranker.endpoint | startswith(\\\"http://127.0.0.1:18080/\\\") and endswith(\\\"/rerank\\\")) and .reranker.model == \\\"mock-reranker\\\" and .reranker.device == null\" \
+    ~/.config/ledgermind/local-config.json >/dev/null || { echo \"Invalid reranker projection\" >&2; exit 1; }
+jq -e \".reranker.mode == \\\"api\\\" and .reranker.api.secret_ref != null and (.reranker.api | has(\\\"token\\\") | not)\" \
+    ~/.config/ledgermind/config.json >/dev/null || { echo \"Reranker token not moved to secrets\" >&2; exit 1; }
+if grep -q \"mock-gen-key\\|mock-emb-key\\|mock-jev-key\\|mock-rr-key\" ~/.config/ledgermind/config.json ~/.config/ledgermind/local-config.json; then
     echo \"Plaintext secret leaked into config JSON!\" >&2
     exit 1
 fi
@@ -295,6 +341,118 @@ fi
 
 ~/.local/bin/ledgermind runtime release --lease-id \"\$LEASE_ID\" --json >/dev/null
 ~/.local/bin/ledgermind runtime stop --force --json >/dev/null
+
+echo \"=== 8. Legacy 5.0.5 CPU reranker config (runtime starts without reranker) ===\"
+INSTALLER_CFG=~/.config/ledgermind/config.json
+RUNTIME_CFG=~/.config/ledgermind/local-config.json
+RUNTIME_COPY=~/.local/share/ledgermind/local/config.json
+rewrite_reranker() {
+    local tmp
+    tmp=\$(mktemp \"\$1.XXXXXX\")
+    if jq \"\$2\" \"\$1\" > \"\$tmp\"; then
+        mv \"\$tmp\" \"\$1\"
+    else
+        rm -f \"\$tmp\"
+        return 1
+    fi
+}
+legacy_digests() { sha256sum \"\$INSTALLER_CFG\" \"\$RUNTIME_CFG\" \"\$RUNTIME_COPY\"; }
+# 8a: installer config gets the 5.0.5 reranker form; both runtime copies get the 5.0.5 projection.
+rewrite_reranker \"\$INSTALLER_CFG\" \".reranker = {\\\"mode\\\": \\\"local\\\", \\\"local\\\": {\\\"device\\\": \\\"cpu\\\", \\\"model_path\\\": \\\"/nonexistent/legacy-5.0.5/models/qwen3-reranker-0.6b\\\", \\\"runtime_path\\\": \\\"/nonexistent/legacy-5.0.5/runtime/reranker-cpu\\\"}}\"
+RUNTIME_PROJECTION=\".reranker = {\\\"mode\\\": \\\"api\\\", \\\"device\\\": \\\"cpu\\\", \\\"endpoint\\\": \\\"http://127.0.0.1:8767/rerank\\\", \\\"model\\\": \\\"Qwen/Qwen3-Reranker-0.6B\\\", \\\"secret_ref\\\": \\\"embedding-local\\\", \\\"timeout_seconds\\\": 30.0}\"
+rewrite_reranker \"\$RUNTIME_CFG\" \"\$RUNTIME_PROJECTION\"
+rewrite_reranker \"\$RUNTIME_COPY\" \"\$RUNTIME_PROJECTION\"
+LEGACY_SHA_BEFORE=\$(legacy_digests)
+# 8b: doctor reports the legacy reranker as JSON; a non-zero exit code is expected here.
+DOCTOR_ERR=\$(mktemp)
+DOCTOR_RC=0
+DOCTOR_JSON=\$(~/.local/bin/ledgermind doctor --json 2>\"\$DOCTOR_ERR\") || DOCTOR_RC=\$?
+if grep -q Traceback \"\$DOCTOR_ERR\"; then
+    echo \"ledgermind doctor printed a traceback:\" >&2
+    cat \"\$DOCTOR_ERR\" >&2
+    exit 1
+fi
+if ! printf \"%s\n\" \"\$DOCTOR_JSON\" | jq -e \".steps[0].data.reranker.code == \\\"LEGACY_CPU_RERANKER\\\" and .steps[0].data.reranker.status == \\\"invalid\\\"\" >/dev/null; then
+    echo \"ledgermind doctor JSON does not report LEGACY_CPU_RERANKER:\" >&2
+    printf \"%s\n\" \"\$DOCTOR_JSON\" >&2
+    exit 1
+fi
+# 8c: update refuses the legacy reranker before any change; JSON carries the remediation.
+UPDATE_ERR=\$(mktemp)
+UPDATE_RC=0
+UPDATE_JSON=\$(~/.local/bin/ledgermind update --non-interactive --json 2>\"\$UPDATE_ERR\") || UPDATE_RC=\$?
+if [[ \"\$UPDATE_RC\" -ne 7 ]]; then
+    echo \"ledgermind update exited with \$UPDATE_RC instead of 7:\" >&2
+    printf \"%s\n\" \"\$UPDATE_JSON\" >&2
+    cat \"\$UPDATE_ERR\" >&2
+    exit 1
+fi
+if ! printf \"%s\n\" \"\$UPDATE_JSON\" | jq -e \".remediation | type == \\\"string\\\" and length > 0\" >/dev/null; then
+    echo \"ledgermind update JSON has no remediation:\" >&2
+    printf \"%s\n\" \"\$UPDATE_JSON\" >&2
+    exit 1
+fi
+if [[ \"\$(legacy_digests)\" != \"\$LEGACY_SHA_BEFORE\" ]]; then
+    echo \"configuration changed during ledgermind update\" >&2
+    exit 1
+fi
+# 8d: restart the runtime as in step 7; it must reach full-ready and answer one recall without a reranker.
+ACQUIRE_ERR=\$(mktemp)
+ACQUIRE_RC=0
+LEASE_JSON=\$(~/.local/bin/ledgermind runtime acquire --client codex --session-id e2e-legacy-keepalive --json 2>\"\$ACQUIRE_ERR\") || ACQUIRE_RC=\$?
+if [[ \"\$ACQUIRE_RC\" -ne 0 ]]; then
+    echo \"ledgermind runtime acquire exited with \$ACQUIRE_RC:\" >&2
+    printf \"%s\n\" \"\$LEASE_JSON\" >&2
+    cat \"\$ACQUIRE_ERR\" >&2
+    exit 1
+fi
+LEASE_ID=\$(printf \"%s\" \"\$LEASE_JSON\" | jq -r .runtime.lease_id)
+LEGACY_ENDPOINT=\$(printf \"%s\" \"\$LEASE_JSON\" | jq -r .runtime.endpoint)
+if [[ -z \"\$LEGACY_ENDPOINT\" || \"\$LEGACY_ENDPOINT\" == \"null\" ]]; then
+    echo \"ledgermind runtime acquire returned no runtime.endpoint: \$LEASE_JSON\" >&2
+    exit 1
+fi
+TOKEN_LOCAL=\$(<~/.local/share/ledgermind/local/server.token)
+READY=0
+for _ in \$(seq 1 60); do
+    ~/.local/bin/ledgermind runtime heartbeat --lease-id \"\$LEASE_ID\" --json >/dev/null || true
+    if FULL=\$(curl -fsS -H \"Authorization: Bearer \$TOKEN_LOCAL\" \"\$LEGACY_ENDPOINT/health/full-ready\" 2>/dev/null); then
+        if printf \"%s\" \"\$FULL\" | jq -e \".ready == true\" >/dev/null 2>&1; then
+            READY=1
+            break
+        fi
+    fi
+    sleep 0.5
+done
+if [[ \"\$READY\" -ne 1 ]]; then
+    echo \"Legacy runtime failed to become full-ready at \$LEGACY_ENDPOINT!\" >&2
+    echo \"LEASE_JSON: \$LEASE_JSON\" >&2
+    curl -sS -H \"Authorization: Bearer \$TOKEN_LOCAL\" \"\$LEGACY_ENDPOINT/health/full-ready\" >&2 || true
+    ~/.local/bin/ledgermind runtime status --json >&2 || true
+    tail -n 40 ~/.local/state/ledgermind/logs/* >&2 2>/dev/null || true
+    exit 1
+fi
+RETRIEVE=\$(curl -sS -H \"Authorization: Bearer \$TOKEN_LOCAL\" -H \"Content-Type: application/json\" -d '\''{\"memory_space_id\":\"shared-default\",\"query\":\"What is the authorization code for the Aster Relay?\",\"limit\":5,\"schema_version\":5}'\'' \"\$LEGACY_ENDPOINT/context/retrieve\" || true)
+RECALL_OK=0
+if printf \"%s\" \"\$RETRIEVE\" | jq -e \".selection_diagnostics.selection_mode == \\\"formula_topk_no_reranker\\\" and (.items | type == \\\"array\\\" and length > 0 and ([.[]?.content | strings | select(contains(\\\"COBALT-7319\\\"))] | length > 0))\" >/dev/null 2>&1; then
+    RECALL_OK=1
+fi
+if [[ \"\$RECALL_OK\" -ne 1 ]]; then
+    echo \"Legacy runtime recall failed or did not use formula ordering! Last retrieve: \$RETRIEVE\" >&2
+    exit 1
+fi
+~/.local/bin/ledgermind runtime release --lease-id \"\$LEASE_ID\" --json >/dev/null
+~/.local/bin/ledgermind runtime stop --force --json >/dev/null
+if [[ \"\$(legacy_digests)\" != \"\$LEGACY_SHA_BEFORE\" ]]; then
+    echo \"configuration changed while the legacy runtime ran\" >&2
+    exit 1
+fi
+# 8e: one summary line.
+LEGACY_PORT=\${LEGACY_ENDPOINT##*:}
+echo \"legacy 5.0.5 reranker: doctor rc=\$DOCTOR_RC code=LEGACY_CPU_RERANKER; update rc=\$UPDATE_RC remediation=present; config sha256 unchanged; runtime full-ready at \$LEGACY_ENDPOINT; one recall without reranker (formula order)\"
+if [[ \"\$LEGACY_PORT\" != \"8765\" ]]; then
+    echo \"WARNING: legacy runtime uses fallback port \$LEGACY_PORT instead of 8765\" >&2
+fi
 
 echo \"=== AUTONOMOUS DOCKER E2E PASSED (WebUI + CLI + CoreConfig + Doctor + FullReady + Recall) ===\"
 "

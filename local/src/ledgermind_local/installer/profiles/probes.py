@@ -15,7 +15,7 @@ from ...inference.strict import (
     validate_strict_schema_profile,
 )
 from ..errors import ProviderProbeError
-from ..models import EmbeddingApiConfig, GenerationConfig
+from ..models import EmbeddingApiConfig, GenerationConfig, RerankerApiConfig
 from ..provider_profiles import (
     generation_provider_profile,
     reasoning_extra_body_for,
@@ -114,7 +114,9 @@ def probe_resolution_decision(config, *, token: str = "") -> dict[str, Any]:
     with operation_context("capability_probe"):
         result = jev_decide(profile, token, packet)
     if result["data"] != {"choices": {"probe": "ready"}}:
-        raise ProviderProbeError("decision backend returned an invalid technical probe result")
+        raise ProviderProbeError(
+            "decision backend returned an invalid technical probe result"
+        )
     return {
         "status": "passed",
         "backend": spec["decision_backend"],
@@ -249,9 +251,7 @@ def _probe_generation_single(
         if not endpoint.endswith("/chat/completions"):
             endpoint += "/chat/completions"
         active_effort = config.reasoning_effort or "none"
-        max_tokens = (
-            _GENERATION_PROBE_MAX_TOKENS if active_effort == "none" else 1024
-        )
+        max_tokens = _GENERATION_PROBE_MAX_TOKENS if active_effort == "none" else 1024
         headers = provider_request_headers(endpoint, token)
         response = active.post(
             endpoint,
@@ -452,8 +452,115 @@ def discover_embedding_dimensions(
             active.close()
 
 
+def probe_reranker_api(
+    config: RerankerApiConfig,
+    *,
+    token: str,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Verify one rerank call with the runtime's exact request contract.
+
+    The runtime ``ApiReranker`` sends every admitted document with
+    ``top_n=len(documents)`` and requires one finite score per document, so the
+    probe sends two documents and requires both.  A provider that silently
+    truncates results (for example a free-tier ``top_n`` cap) is rejected here,
+    before any bundle download.  Both the ``/rerank`` (Cohere/OpenRouter) and
+    ``/ranking`` (NVIDIA NIM) envelopes are supported, like the runtime.
+    """
+
+    if not token:
+        raise ProviderProbeError("reranker token is empty")
+    owns_client = client is None
+    active = client or httpx.Client(timeout=config.timeout_seconds)
+    endpoint = config.endpoint.rstrip("/")
+    documents = [
+        "content: LedgerMind reranker probe",
+        "content: Unrelated text about weather",
+    ]
+    ranking_api = endpoint.casefold().rsplit("/", 1)[-1] in {"ranking", "reranking"}
+    if ranking_api:
+        payload: dict[str, Any] = {
+            "model": config.model,
+            "query": {"text": "LedgerMind reranker probe"},
+            "passages": [{"text": document} for document in documents],
+        }
+    else:
+        payload = {
+            "model": config.model,
+            "query": "LedgerMind reranker probe",
+            "documents": documents,
+            "top_n": len(documents),
+        }
+    try:
+        response = active.post(
+            endpoint,
+            headers=provider_request_headers(endpoint, token),
+            json=payload,
+            timeout=config.timeout_seconds,
+        )
+        _safe_status(response)
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise ProviderProbeError("reranker response is not JSON") from exc
+        rows = (
+            body.get("rankings" if ranking_api else "results")
+            if isinstance(body, dict)
+            else None
+        )
+        if not isinstance(rows, list):
+            raise ProviderProbeError("reranker response has no ranked results")
+        if len(rows) != len(documents):
+            raise ProviderProbeError(
+                f"reranker returned {len(rows)} of {len(documents)} results; the "
+                "runtime requires a score for every document (is top_n capped?)"
+            )
+        seen: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ProviderProbeError("reranker result is invalid")
+            index = row.get("index")
+            score = row.get("logit" if ranking_api else "relevance_score")
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or not 0 <= index < len(documents)
+                or index in seen
+            ):
+                raise ProviderProbeError("reranker result index is invalid")
+            seen.add(index)
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                raise ProviderProbeError("reranker result score is invalid")
+            if not math.isfinite(float(score)):
+                raise ProviderProbeError("reranker result score is not finite")
+        return {
+            "endpoint": endpoint,
+            "model": config.model,
+            "request_count": 1,
+            "top_n": len(documents),
+            "status": "passed",
+        }
+    except ProviderProbeError as exc:
+        raise ProviderProbeError(
+            f"reranker probe failed for model {config.model!r} at {endpoint!r}: {exc}"
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise ProviderProbeError(
+            f"reranker probe timed out for model {config.model!r} at {endpoint!r}"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise ProviderProbeError(
+            f"reranker probe request failed for model {config.model!r} at "
+            f"{endpoint!r}: {type(exc).__name__}"
+        ) from exc
+    finally:
+        if owns_client:
+            active.close()
+
+
 __all__ = [
     "discover_embedding_dimensions",
     "probe_embedding_api",
     "probe_generation",
+    "probe_reranker_api",
 ]

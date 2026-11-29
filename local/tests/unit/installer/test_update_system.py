@@ -8,14 +8,22 @@ import os
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import zstandard
+from _signed_release import raw_public_key, target_release, write_signed_manifest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from ledgermind_local.installer import cli
+from ledgermind_local.installer import cli, hardware
 from ledgermind_local.installer.download import download_artifact
+from ledgermind_local.installer.errors import (
+    ConfigurationError,
+    InstallerError,
+    SignatureVerificationError,
+    UnsupportedPlatformError,
+)
 from ledgermind_local.installer.models import (
     EmbeddingApiConfig,
     EmbeddingConfig,
@@ -34,7 +42,10 @@ from ledgermind_local.installer.operations.common import (
 from ledgermind_local.installer.operations.update import check_update, rollback, update
 from ledgermind_local.installer.paths import InstallerPaths
 from ledgermind_local.installer.preflight import platform_id
+from ledgermind_local.installer.reranker import validation as validation_module
 from ledgermind_local.installer.verify import sha256_file, verify_bundle_tree
+
+update_module = importlib.import_module("ledgermind_local.installer.operations.update")
 
 
 def _config() -> InstallerConfig:
@@ -99,7 +110,9 @@ def _create_signed_bundle(
     core_pub = core_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     (bundle / "signatures" / "manifest.pub").write_bytes(pub_raw)
     (bundle / "signatures" / "ledgermind-core.pub").write_bytes(core_pub)
-    (bundle / "signatures" / "ledgermind-core.sig").write_bytes(core_key.sign(core_bytes))
+    (bundle / "signatures" / "ledgermind-core.sig").write_bytes(
+        core_key.sign(core_bytes)
+    )
 
     artifacts: dict[str, dict[str, object]] = {}
     for item in sorted(bundle.rglob("*")):
@@ -117,9 +130,9 @@ def _create_signed_bundle(
         "platform": platform_id(),
         "artifacts": artifacts,
     }
-    bm_bytes = (
-        json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n"
-    ).encode("utf-8")
+    bm_bytes = (json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
     (bundle / "bundle-manifest.json").write_bytes(bm_bytes)
     (bundle / "signatures" / "manifest.sig").write_bytes(manifest_key.sign(bm_bytes))
     return bundle
@@ -140,6 +153,77 @@ def _pack_zst(bundle_dir: Path, archive_path: Path, *, exclude_runtime: bool) ->
     compressed = zstandard.ZstdCompressor().compress(tar_path.read_bytes())
     archive_path.write_bytes(compressed)
     tar_path.unlink(missing_ok=True)
+
+
+def test_runtime_layer_digest_ignores_reranker_and_gpu_catalogs(tmp_path: Path) -> None:
+    # The GPU reranker ships no runtime in the bundle: its model and torch are
+    # installed at install time, so the layered-update digest must stay exactly
+    # the one existing 5.0.x installs compute (or every update falls back to a
+    # full bundle download).
+    artifacts = {
+        "python/runtime/bin/python3.12": {"size": 5, "sha256": "a" * 64},
+        "embedding-runtimes/model-a/weights.bin": {"size": 7, "sha256": "b" * 64},
+        "reranker-catalog.json": {"size": 3, "sha256": "c" * 64},
+        "gpu-runtime-catalog.json": {"size": 3, "sha256": "d" * 64},
+    }
+    bundle_manifest = tmp_path / "bundle-manifest.json"
+    bundle_manifest.write_text(json.dumps({"artifacts": artifacts}), encoding="utf-8")
+    legacy = tmp_path / "legacy-bundle-manifest.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "artifacts": {
+                    key: value
+                    for key, value in artifacts.items()
+                    if not key.endswith("catalog.json")
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert compute_runtime_layer_digest(bundle_manifest) == compute_runtime_layer_digest(
+        legacy
+    )
+
+
+def _local_gpu_config(tmp_path: Path) -> InstallerConfig:
+    from ledgermind_local.installer.models import RerankerConfig, RerankerLocalConfig
+
+    return _config().model_copy(
+        update={
+            "reranker": RerankerConfig(
+                mode="local",
+                local=RerankerLocalConfig(
+                    catalog_id="qwen3-reranker-0.6b",
+                    model_path=str(tmp_path / "model"),
+                    runtime_path=str(tmp_path / "gpu-runtime"),
+                    device="cuda",
+                ),
+            )
+        }
+    )
+
+
+def test_rollback_to_release_without_gpu_reranker_is_blocked_before_changes(
+    tmp_path: Path,
+) -> None:
+    from ledgermind_local.installer.operations.update import (
+        _assert_rollback_supports_local_models,
+    )
+    from ledgermind_local.installer.reranker.validation import LocalModelPolicyError
+
+    old_release = tmp_path / "releases" / "5.0.5"
+    (old_release / "python" / "local" / "ledgermind_local" / "inference").mkdir(
+        parents=True
+    )
+    with pytest.raises(LocalModelPolicyError, match="ROLLBACK_GPU_BLOCKED"):
+        _assert_rollback_supports_local_models(_local_gpu_config(tmp_path), old_release)
+    # API/disabled rerankers keep rolling back freely.
+    _assert_rollback_supports_local_models(_config(), old_release)
+    (
+        old_release / "python" / "local" / "ledgermind_local" / "inference" / "reranker_worker.py"
+    ).write_text("", encoding="utf-8")
+    _assert_rollback_supports_local_models(_local_gpu_config(tmp_path), old_release)
 
 
 def test_resolve_release_base_url_defaults_tag_and_env(
@@ -205,7 +289,9 @@ def test_layered_patch_assembly_hardlinks_runtime_and_verifies_bundle(
     old_bundle.rename(old_installed)
     paths.current_link.symlink_to(old_installed)
 
-    runtime_digest = compute_runtime_layer_digest(old_installed / "bundle-manifest.json")
+    runtime_digest = compute_runtime_layer_digest(
+        old_installed / "bundle-manifest.json"
+    )
     assert runtime_digest is not None
 
     new_bundle = _create_signed_bundle(
@@ -215,7 +301,10 @@ def test_layered_patch_assembly_hardlinks_runtime_and_verifies_bundle(
         core_key=core_key,
         marker_text="new-marker",
     )
-    assert compute_runtime_layer_digest(new_bundle / "bundle-manifest.json") == runtime_digest
+    assert (
+        compute_runtime_layer_digest(new_bundle / "bundle-manifest.json")
+        == runtime_digest
+    )
 
     repo_dir = tmp_path / "release-repo"
     repo_dir.mkdir()
@@ -356,9 +445,7 @@ def test_update_up_to_date_short_circuit_prune_and_rollback(
     assert paths.release_dir("1.0.2").is_dir()
 
     # Up-to-date online update returns immediately without calling install()
-    update_mod = importlib.import_module(
-        "ledgermind_local.installer.operations.update"
-    )
+    update_mod = importlib.import_module("ledgermind_local.installer.operations.update")
     fake_manifest = SimpleNamespace(
         release_version="1.0.2",
         published_at="2026-11-24T12:00:00Z",
@@ -488,3 +575,381 @@ def test_cli_update_check_rollback_and_status_notice(
     cli._emit(status_res, json_output=False)
     status_out = capsys.readouterr().out
     assert "Available:    5.0.2 -> 5.0.3 (run 'ledgermind update')" in status_out
+
+
+class _Reached(InstallerError):
+    """Stands in for a step that runs only after the target release check."""
+
+
+def _reached(*_args: Any, **_kwargs: Any) -> Any:
+    raise _Reached("the update got past the target release check")
+
+
+def _probe_must_not_run() -> list[hardware.Device]:
+    raise AssertionError("the device probe must not run without local models")
+
+
+def _devices(*kinds: str) -> list[hardware.Device]:
+    return [hardware.Device(kind, True, f"test {kind}") for kind in kinds]
+
+
+def _serve_online(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    payload: dict[str, Any],
+    key: Ed25519PrivateKey,
+) -> None:
+    """Publish the signed target release where the online update fetches it."""
+
+    repo = tmp_path / "release-repo"
+    write_signed_manifest(repo, payload, key)
+    monkeypatch.setenv("LEDGERMIND_RELEASE_BASE_URL", repo.as_uri())
+
+
+def _installed_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: InstallerConfig,
+    *,
+    releases: tuple[str, ...] = ("5.0.5",),
+) -> InstallerPaths:
+    """Releases on disk with the configuration written; the last one is active."""
+
+    from ledgermind_local.installer.config_writer import write_installer_config
+
+    monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
+    paths = InstallerPaths(home_override=tmp_path / "home")
+    paths.ensure()
+    write_installer_config(config, paths)
+    for version in releases:
+        release = paths.release_dir(version)
+        release.mkdir(parents=True)
+        (release / "bundle-manifest.json").write_text(
+            json.dumps({"release_version": version}), encoding="utf-8"
+        )
+        # install_bin_link refuses a release without its executable.
+        (release / "bin").mkdir()
+        (release / "bin" / "ledgermind").write_text("", encoding="utf-8")
+    paths.current_link.symlink_to(paths.release_dir(releases[-1]))
+    return paths
+
+
+def _snapshot(paths: InstallerPaths) -> dict[str, tuple[str, bytes | str]]:
+    """Every file, directory and link under the home, except the download cache."""
+
+    assert paths.home_override is not None
+    tree: dict[str, tuple[str, bytes | str]] = {}
+    for current, dirnames, filenames in os.walk(paths.home_override):
+        for name in (*dirnames, *filenames):
+            path = Path(current) / name
+            if path == paths.downloads_dir or paths.downloads_dir in path.parents:
+                continue
+            key = path.relative_to(paths.home_override).as_posix()
+            if path.is_symlink():
+                tree[key] = ("symlink", os.readlink(path))
+            elif path.is_file():
+                tree[key] = ("file", path.read_bytes())
+            else:
+                tree[key] = ("dir", "")
+    return tree
+
+
+def _forbid(monkeypatch: pytest.MonkeyPatch, module: Any, *names: str) -> None:
+    """Fail the test if a refused update still reaches one of these functions."""
+
+    def make(name: str) -> Any:
+        def reached(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(f"{name} must not run for a refused target release")
+
+        return reached
+
+    for name in names:
+        monkeypatch.setattr(module, name, make(name))
+
+
+def _record_stops(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> None:
+    """Replace RuntimeSupervisor in update(); every stop is appended to events."""
+
+    class _Supervisor:
+        def __init__(self, _paths: InstallerPaths) -> None:
+            pass
+
+        def stop(self, *, force: bool = False) -> None:
+            events.append("stop")
+
+    monkeypatch.setattr(update_module, "RuntimeSupervisor", _Supervisor)
+
+
+def test_target_without_gpu_reranker_refused_before_bundle_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _local_gpu_config(tmp_path)
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    _serve_online(monkeypatch, tmp_path, target_release(gpu_reranker=False), key)
+    monkeypatch.setattr(validation_module, "detect_devices", lambda: _devices("cuda"))
+    _forbid(
+        monkeypatch,
+        update_module,
+        "assemble_layered_bundle",
+        "fetch_bundle",
+        "install",
+    )
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+    before = _snapshot(paths)
+
+    with pytest.raises(validation_module.LocalModelPolicyError) as excinfo:
+        update(config=config, paths=paths, public_key=raw_public_key(key))
+
+    assert excinfo.value.code == validation_module.UNSUPPORTED_RELEASE_RERANKER
+    assert events == []
+    assert _snapshot(paths) == before
+
+
+def test_target_no_gpu_on_host_refused_before_bundle_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _local_gpu_config(tmp_path)
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    _serve_online(monkeypatch, tmp_path, target_release(), key)
+    monkeypatch.setattr(validation_module, "detect_devices", lambda: _devices())
+    _forbid(
+        monkeypatch,
+        update_module,
+        "assemble_layered_bundle",
+        "fetch_bundle",
+        "install",
+    )
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+    before = _snapshot(paths)
+
+    with pytest.raises(validation_module.LocalModelPolicyError) as excinfo:
+        update(config=config, paths=paths, public_key=raw_public_key(key))
+
+    assert excinfo.value.code == validation_module.NO_GPU
+    assert events == []
+    assert _snapshot(paths) == before
+
+
+def test_target_glibc_too_old_refused_before_bundle_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _local_gpu_config(tmp_path)
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    _serve_online(monkeypatch, tmp_path, target_release(minimum_glibc="2.39"), key)
+    monkeypatch.setattr(validation_module, "detect_devices", lambda: _devices("cuda"))
+    monkeypatch.setattr(validation_module, "libc_ver", lambda: ("glibc", "2.31"))
+    _forbid(
+        monkeypatch,
+        update_module,
+        "assemble_layered_bundle",
+        "fetch_bundle",
+        "install",
+    )
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+    before = _snapshot(paths)
+
+    with pytest.raises(UnsupportedPlatformError):
+        update(config=config, paths=paths, public_key=raw_public_key(key))
+
+    assert events == []
+    assert _snapshot(paths) == before
+
+
+def test_offline_manifest_target_refused_before_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _local_gpu_config(tmp_path)
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "offline", target_release(gpu_reranker=False), key
+    )
+    monkeypatch.setattr(validation_module, "detect_devices", lambda: _devices("cuda"))
+    _forbid(monkeypatch, update_module, "fetch_bundle", "install")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+    before = _snapshot(paths)
+
+    with pytest.raises(validation_module.LocalModelPolicyError) as excinfo:
+        update(
+            config=config,
+            paths=paths,
+            manifest_path=manifest,
+            bundle=tmp_path / "offline" / "bundle",
+            public_key=raw_public_key(key),
+        )
+
+    assert excinfo.value.code == validation_module.UNSUPPORTED_RELEASE_RERANKER
+    assert events == []
+    assert _snapshot(paths) == before
+
+
+@pytest.mark.parametrize(
+    ("signature", "error"),
+    [
+        pytest.param("foreign-key", SignatureVerificationError, id="foreign-signature"),
+        pytest.param("missing", ConfigurationError, id="missing-signature"),
+    ],
+)
+def test_offline_manifest_signature_is_verified_before_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signature: str,
+    error: type[InstallerError],
+) -> None:
+    config = _config()
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    offline = tmp_path / "offline"
+    manifest = write_signed_manifest(offline, target_release(), key)
+    if signature == "missing":
+        manifest.with_suffix(".sig").unlink()
+    else:
+        write_signed_manifest(offline, target_release(), Ed25519PrivateKey.generate())
+    _forbid(monkeypatch, update_module, "fetch_bundle", "install")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+    before = _snapshot(paths)
+
+    with pytest.raises(error):
+        update(
+            config=config,
+            paths=paths,
+            manifest_path=manifest,
+            bundle=offline / "bundle",
+            public_key=raw_public_key(key),
+        )
+
+    assert events == []
+    assert _snapshot(paths) == before
+
+
+def test_gpu_target_is_checked_once_before_the_bundle_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _local_gpu_config(tmp_path)
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    _serve_online(monkeypatch, tmp_path, target_release(), key)
+    probes: list[str] = []
+
+    def probe() -> list[hardware.Device]:
+        probes.append("probe")
+        return _devices("cuda")
+
+    monkeypatch.setattr(validation_module, "detect_devices", probe)
+    monkeypatch.setattr(update_module, "fetch_bundle", _reached)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(_Reached):
+        update(config=config, paths=paths, public_key=raw_public_key(key))
+
+    assert probes == ["probe"]
+    assert events == []
+
+
+def test_api_config_is_checked_without_any_device_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    _serve_online(monkeypatch, tmp_path, target_release(gpu_reranker=False), key)
+    monkeypatch.setattr(validation_module, "detect_devices", _probe_must_not_run)
+    monkeypatch.setattr(update_module, "fetch_bundle", _reached)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(_Reached):
+        update(config=config, paths=paths, public_key=raw_public_key(key))
+
+    assert events == []
+
+
+def test_offline_update_checks_then_stops_then_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    paths = _installed_home(tmp_path, monkeypatch, config)
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "offline", target_release(gpu_reranker=False), key
+    )
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    def install(**_kwargs: Any) -> dict[str, Any]:
+        events.append("install")
+        raise _Reached("install runs only after the check and the stop")
+
+    monkeypatch.setattr(update_module, "install", install)
+
+    with pytest.raises(_Reached):
+        update(
+            config=config,
+            paths=paths,
+            manifest_path=manifest,
+            bundle=tmp_path / "offline" / "bundle",
+            public_key=raw_public_key(key),
+        )
+
+    assert events == ["stop", "install"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "typed"),
+    [
+        pytest.param(
+            ConfigurationError("local config refused after the switch"),
+            True,
+            id="installer-error",
+        ),
+        pytest.param(OSError("disk full after the switch"), False, id="other-error"),
+    ],
+)
+def test_rollback_restores_the_active_release_when_a_step_after_the_switch_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    typed: bool,
+) -> None:
+    paths = _installed_home(
+        tmp_path, monkeypatch, _config(), releases=("5.0.5", "5.0.6")
+    )
+    local_config = paths.config_dir / "local-config.json"
+    local_config.write_text('{"local": "verified"}', encoding="utf-8")
+    original = local_config.read_bytes()
+
+    def write_then_fail(*_args: Any, **_kwargs: Any) -> None:
+        local_config.write_bytes(b"half-written")
+        raise failure
+
+    monkeypatch.setattr(
+        update_module, "verify_bundle_tree", lambda *_a, **_k: {"status": "passed"}
+    )
+    monkeypatch.setattr(update_module, "write_local_config", write_then_fail)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    if typed:
+        with pytest.raises(InstallerError) as excinfo:
+            rollback(paths=paths)
+        assert excinfo.value is failure
+    else:
+        with pytest.raises(
+            RuntimeError, match="rollback failed and active release was restored"
+        ) as excinfo:
+            rollback(paths=paths)
+        assert not isinstance(excinfo.value, InstallerError)
+        assert excinfo.value.__cause__ is failure
+
+    assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
+    assert local_config.read_bytes() == original
+    assert events == ["stop"]

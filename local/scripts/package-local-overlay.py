@@ -47,7 +47,7 @@ def main():
         "sha256": sha256_file(archive),
         "signature": base64.b64encode(signature).decode(),
         "platform": "linux-x86_64",
-        "minimum_glibc": "2.31",
+        "minimum_glibc": "2.34",
     }
     bundle = json.loads((args.bundle / "bundle-manifest.json").read_text())
     catalog = json.loads((args.bundle / "embedding-catalog.json").read_text())
@@ -70,6 +70,15 @@ def main():
         },
         "embedding_catalog": catalog["models"],
     }
+    # Local GPU catalogs are carried over from the signed bundle manifest's
+    # components; old bundles simply have none.
+    components = {
+        key: value
+        for key, value in (bundle.get("components") or {}).items()
+        if key in {"reranker_catalog", "gpu_runtime_catalog"}
+    }
+    if components:
+        manifest["components"] = components
     payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     (args.output / "install-manifest.json").write_bytes(payload)
     (args.output / "install-manifest.sig").write_bytes(key.sign(payload))

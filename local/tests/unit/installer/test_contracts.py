@@ -36,6 +36,8 @@ from ledgermind_local.installer.models import (
     EmbeddingConfig,
     GenerationConfig,
     InstallerConfig,
+    RerankerApiConfig,
+    RerankerConfig,
 )
 from ledgermind_local.installer.models import (
     LocalEmbeddingConfig as InstallerLocalEmbeddingConfig,
@@ -387,7 +389,9 @@ def test_installer_persists_verified_generation_capabilities(tmp_path: Path) -> 
         connection.close()
 
 
-def test_encoder_switch_rebinds_previously_connected_managed_spaces_only(tmp_path: Path) -> None:
+def test_encoder_switch_rebinds_previously_connected_managed_spaces_only(
+    tmp_path: Path,
+) -> None:
     from ledgermind_local.inference.profile_store import InferenceProfileStore
     from ledgermind_local.persistence import open_sqlite_connection
 
@@ -398,7 +402,9 @@ def test_encoder_switch_rebinds_previously_connected_managed_spaces_only(tmp_pat
     connection = open_sqlite_connection(result["database"])
     try:
         store = InferenceProfileStore(connection)
-        custom = store.get("embedding-default").model_copy(update={"profile_id": "my-encoder"})
+        custom = store.get("embedding-default").model_copy(
+            update={"profile_id": "my-encoder"}
+        )
         store.upsert(custom)
         connection.execute(
             "INSERT INTO memory_spaces (memory_space_id, source_client, created_at, updated_at) "
@@ -410,23 +416,34 @@ def test_encoder_switch_rebinds_previously_connected_managed_spaces_only(tmp_pat
     finally:
         connection.close()
 
-    local_config = api_config.model_copy(update={
-        "embedding": EmbeddingConfig(mode="local", local=InstallerLocalEmbeddingConfig(
-            catalog_id="nemotron-3-embed-1b-bf16", device="cuda",
-        )),
-    })
+    local_config = api_config.model_copy(
+        update={
+            "embedding": EmbeddingConfig(
+                mode="local",
+                local=InstallerLocalEmbeddingConfig(
+                    catalog_id="nemotron-3-embed-1b-bf16",
+                    device="cuda",
+                ),
+            ),
+        }
+    )
     switched = write_local_profiles(local_config, paths)
     assert switched["rebound_embedding_spaces"] == ["opencode-default"]
     assert write_local_profiles(local_config, paths)["rebound_embedding_spaces"] == []
     connection = open_sqlite_connection(result["database"])
     try:
         store = InferenceProfileStore(connection)
-        assert store.list_slots("opencode-default") == {**before, "embedding": "embedding-local"}
+        assert store.list_slots("opencode-default") == {
+            **before,
+            "embedding": "embedding-local",
+        }
         assert store.list_slots("custom-space")["embedding"] == "my-encoder"
     finally:
         connection.close()
 
-    assert write_local_profiles(api_config, paths)["rebound_embedding_spaces"] == ["opencode-default"]
+    assert write_local_profiles(api_config, paths)["rebound_embedding_spaces"] == [
+        "opencode-default"
+    ]
     connection = open_sqlite_connection(result["database"])
     try:
         store = InferenceProfileStore(connection)
@@ -436,7 +453,9 @@ def test_encoder_switch_rebinds_previously_connected_managed_spaces_only(tmp_pat
         connection.close()
 
 
-def test_managed_encoder_rebind_rejects_unknown_or_missing_profile(tmp_path: Path) -> None:
+def test_managed_encoder_rebind_rejects_unknown_or_missing_profile(
+    tmp_path: Path,
+) -> None:
     from ledgermind_local.inference.profile_store import InferenceProfileStore
     from ledgermind_local.installer.config_writer import rebind_managed_embedding_slots
     from ledgermind_local.persistence import open_sqlite_connection
@@ -547,14 +566,17 @@ def test_runtime_selects_free_port_without_displacing_another_listener(
         supervisor._select_start_endpoint()
         assert supervisor.endpoint != f"http://127.0.0.1:{port}"
         assert supervisor.commands["local"][-2:] == (
-            "--port", str(int(supervisor.endpoint.rsplit(":", 1)[1]))
+            "--port",
+            str(int(supervisor.endpoint.rsplit(":", 1)[1])),
         )
         supervisor._write(running=False)
         recovered = RuntimeSupervisor(paths)
         assert recovered.endpoint == supervisor.endpoint
 
 
-def test_explicit_new_runtime_endpoint_overrides_previous_fallback(tmp_path: Path) -> None:
+def test_explicit_new_runtime_endpoint_overrides_previous_fallback(
+    tmp_path: Path,
+) -> None:
     paths = InstallerPaths(home_override=tmp_path)
     paths.ensure()
     paths.runtime_state.write_text(
@@ -687,7 +709,11 @@ def test_runtime_rejects_recycled_pid_in_registry(tmp_path: Path) -> None:
     registry = paths.runtime_dir / "processes.json"
     registry.write_text(
         json.dumps(
-            {"processes": {"local": {"pid": os.getpid(), "start_ticks": start_ticks + 1}}}
+            {
+                "processes": {
+                    "local": {"pid": os.getpid(), "start_ticks": start_ticks + 1}
+                }
+            }
         ),
         encoding="utf-8",
     )
@@ -1178,23 +1204,29 @@ def test_local_embedding_profile_does_not_give_bridge_process_ownership() -> Non
     assert supervisor.process_owner is False
 
 
+def _release_with_bundled_python(paths: InstallerPaths) -> Path:
+    release = paths.release_dir("test")
+    (release / "bin").mkdir(parents=True)
+    local = release / "bin" / "ledgermind-local"
+    local.write_text("#!/bin/sh\n", encoding="utf-8")
+    local.chmod(0o700)
+    interpreter = release / "python" / "runtime" / "bin" / "python3.12"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("#!/bin/sh\n", encoding="utf-8")
+    interpreter.chmod(0o700)
+    paths.current_link.symlink_to(release)
+    return interpreter
+
+
 def test_installed_local_embedding_uses_its_signed_device_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
     paths = InstallerPaths(home_override=tmp_path)
     paths.ensure()
-    release = paths.release_dir("test")
-    (release / "bin").mkdir(parents=True)
-    local = release / "bin" / "ledgermind-local"
-    local.write_text("#!/bin/sh\n", encoding="utf-8")
-    local.chmod(0o700)
-    paths.current_link.symlink_to(release)
-    runtime = paths.data_dir / "embedding-runtimes" / "nemotron" / "cuda"
-    runtime_python = runtime / "bin" / "python3"
-    runtime_python.parent.mkdir(parents=True)
-    runtime_python.write_text("#!/bin/sh\n", encoding="utf-8")
-    runtime_python.chmod(0o700)
+    _release_with_bundled_python(paths)
+    runtime = paths.data_dir / "gpu-runtimes" / "torch-gpu" / "cuda"
+    (runtime / "site-packages").mkdir(parents=True)
     config = _config().model_copy(
         update={
             "embedding": EmbeddingConfig(
@@ -1203,18 +1235,29 @@ def test_installed_local_embedding_uses_its_signed_device_runtime(
                     catalog_id="nemotron",
                     device="cuda",
                     model_storage_path=str(paths.models_dir / "nemotron"),
-                    runtime_id="nemotron",
+                    runtime_id="torch-gpu",
                     runtime_path=str(runtime),
                     dimensions=2048,
                 ),
-            )
+            ),
+            "reranker": RerankerConfig(
+                mode="api",
+                api=RerankerApiConfig(
+                    endpoint="https://openrouter.ai/api/v1/rerank",
+                    model="nvidia/nemotron-3.5-rerank-8b:free",
+                    token="rerank-key",
+                ),
+            ),
         }
     )
     write_installer_config(config, paths)
 
     command = tuple(_runtime(paths).commands["embedding"])
 
-    assert command[0] == str(runtime_python)
+    # The bundled interpreter, never a runtime virtualenv's bin/python3.
+    assert command[0] == str(paths.current_link / "python" / "runtime" / "bin" / "python3.12")
+    assert command[1:3] == ("-s", "-c")
+    assert str(runtime / "site-packages") in command[3]
     assert "sentence_transformers" not in " ".join(command)
     assert command[command.index("--model") + 1] == "nemotron"
     assert command[command.index("--dimensions") + 1] == "2048"
@@ -1228,6 +1271,49 @@ def test_installed_local_embedding_uses_its_signed_device_runtime(
     assert "embedding-local" not in " ".join(command)
 
 
+def test_installed_local_embedding_on_cuda_runs_without_reranker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer.errors import ConfigurationError
+
+    monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
+    paths = InstallerPaths(home_override=tmp_path)
+    paths.ensure()
+    _release_with_bundled_python(paths)
+    runtime = paths.data_dir / "gpu-runtimes" / "torch-gpu" / "cuda"
+    (runtime / "site-packages").mkdir(parents=True)
+    config = _config().model_copy(
+        update={
+            "embedding": EmbeddingConfig(
+                mode="local",
+                local=InstallerLocalEmbeddingConfig(
+                    catalog_id="nemotron",
+                    device="cuda",
+                    model_storage_path=str(paths.models_dir / "nemotron"),
+                    runtime_id="torch-gpu",
+                    runtime_path=str(runtime),
+                    dimensions=2048,
+                ),
+            ),
+            "reranker": RerankerConfig(mode="disabled"),
+        }
+    )
+    write_installer_config(config, paths)
+    token_file = paths.data_dir / "embedding" / "server.token"
+    assert token_file.stat().st_mode & 0o777 == 0o600
+
+    command = tuple(_runtime(paths).commands["embedding"])
+
+    assert command[command.index("--device") + 1] == "cuda"
+    assert command[command.index("--gpu-layers") + 1] == "99"
+    assert command[command.index("--token-file") + 1] == str(token_file)
+    assert not [part for part in command if part.startswith("--reranker-")]
+
+    token_file.unlink()
+    with pytest.raises(ConfigurationError, match="credential is missing"):
+        _runtime(paths)
+
+
 def test_installed_local_embedding_and_local_reranker_share_model_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1236,19 +1322,15 @@ def test_installed_local_embedding_and_local_reranker_share_model_service(
     monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
     paths = InstallerPaths(home_override=tmp_path)
     paths.ensure()
-    release = paths.release_dir("test")
-    (release / "bin").mkdir(parents=True)
-    local = release / "bin" / "ledgermind-local"
-    local.write_text("#!/bin/sh\n", encoding="utf-8")
-    local.chmod(0o700)
-    paths.current_link.symlink_to(release)
+    interpreter = _release_with_bundled_python(paths)
     runtime = paths.data_dir / "embedding-runtimes" / "nemotron" / "cpu"
-    runtime_python = runtime / "bin" / "python3"
-    runtime_python.parent.mkdir(parents=True)
-    runtime_python.write_text("#!/bin/sh\n", encoding="utf-8")
-    runtime_python.chmod(0o700)
-    reranker_runtime = paths.data_dir / "reranker-runtimes" / "qwen" / "cpu"
-    reranker_model_path = reranker_runtime / "model"
+    cpu_packages = runtime / "lib" / "python3.12" / "site-packages"
+    cpu_packages.mkdir(parents=True)
+    gpu_runtime = paths.data_dir / "gpu-runtimes" / "torch-gpu" / "cuda"
+    (gpu_runtime / "site-packages").mkdir(parents=True)
+    reranker_model_path = (
+        paths.models_dir / "qwen3-reranker-0.6b" / "snapshots" / "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+    )
     config = _config().model_copy(
         update={
             "embedding": EmbeddingConfig(
@@ -1265,9 +1347,11 @@ def test_installed_local_embedding_and_local_reranker_share_model_service(
             "reranker": RerankerConfig(
                 mode="local",
                 local=RerankerLocalConfig(
+                    catalog_id="qwen3-reranker-0.6b",
                     model_path=str(reranker_model_path),
-                    runtime_path=str(reranker_runtime),
-                    device="cpu",
+                    runtime_id="torch-gpu",
+                    runtime_path=str(gpu_runtime),
+                    device="cuda",
                 ),
             ),
         }
@@ -1276,13 +1360,273 @@ def test_installed_local_embedding_and_local_reranker_share_model_service(
 
     command = tuple(_runtime(paths).commands["embedding"])
 
-    assert command[0] == str(runtime_python)
+    # Combo (b): CPU embeddings in the service, GPU reranker in its worker.
+    assert Path(command[0]).name == interpreter.name
+    assert str(cpu_packages) in command[3]
+    assert str(gpu_runtime) not in command[3]  # the parent never imports GPU torch
     assert command[command.index("--device") + 1] == "cpu"
     assert command[command.index("--gpu-layers") + 1] == "0"
     assert command[command.index("--port") + 1] == "8767"
     assert command[command.index("--reranker-model-path") + 1] == str(
         reranker_model_path
     )
-    assert command[command.index("--reranker-device") + 1] == "cpu"
-    assert command[command.index("--reranker-runtime") + 1] == str(reranker_runtime)
+    assert command[command.index("--reranker-device") + 1] == "cuda"
+    assert command[command.index("--reranker-runtime") + 1] == str(gpu_runtime)
+    assert float(command[command.index("--reranker-startup-timeout") + 1]) > 0
+    assert float(command[command.index("--reranker-score-timeout") + 1]) > 0
 
+
+def test_manifest_reads_signed_catalogs_from_components_only() -> None:
+    from ledgermind_local.installer.manifest import InstallManifest
+
+    base = {
+        "schema_version": 1,
+        "release_version": "test",
+        "published_at": "now",
+        "public_key_fingerprint": "fingerprint",
+        "platforms": {},
+    }
+    legacy = InstallManifest.model_validate(base)
+    assert legacy.reranker_catalog == []
+    assert legacy.gpu_runtime_catalog == []
+    signed = InstallManifest.model_validate(
+        {
+            **base,
+            "components": {
+                "reranker_catalog": {
+                    "schema_version": 1,
+                    "models": [{"id": "qwen3-reranker-0.6b", "runtime_id": "torch-gpu"}],
+                },
+                "gpu_runtime_catalog": {
+                    "schema_version": 1,
+                    "runtimes": [{"runtime_id": "torch-gpu", "device": "cuda"}],
+                },
+            },
+        }
+    )
+    assert signed.reranker_catalog_entry("qwen3-reranker-0.6b")["id"] == (
+        "qwen3-reranker-0.6b"
+    )
+    assert signed.gpu_runtime_entry("torch-gpu", "cuda")["device"] == "cuda"
+    from ledgermind_local.installer.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="no signed rocm GPU runtime"):
+        signed.gpu_runtime_entry("torch-gpu", "rocm")
+    # Installers of earlier releases validate with extra="forbid": a new
+    # top-level key would make every existing install reject the manifest.
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        InstallManifest.model_validate({**base, "reranker_catalog": []})
+
+
+def test_legacy_enabled_migration_and_api_secret_reference() -> None:
+    from ledgermind_local.installer.models import (
+        RerankerApiConfig,
+        RerankerConfig,
+    )
+
+    legacy = RerankerConfig.model_validate(
+        {
+            "enabled": True,
+            "model_path": "/models/qwen/snapshots/revision",
+            "runtime_path": "/runtime/qwen",
+            "device": "cpu",
+        }
+    )
+    assert legacy.mode == "local"
+    assert legacy.model_path == "/models/qwen/snapshots/revision"
+    assert legacy.runtime_path == "/runtime/qwen"
+    assert RerankerConfig.model_validate({"enabled": False}).mode == "disabled"
+    assert RerankerConfig().mode == "disabled"
+
+    with pytest.raises(
+        ValueError, match="token, token_env, token_stdin, or secret_ref"
+    ):
+        RerankerApiConfig(
+            endpoint="https://openrouter.ai/api/v1/rerank", model="rerank-model"
+        )
+    secret_ref_only = RerankerApiConfig(
+        endpoint="https://openrouter.ai/api/v1/rerank",
+        model="rerank-model",
+        secret_ref="reranker-api",
+    )
+    assert secret_ref_only.secret_ref == "reranker-api"
+
+
+def test_supervisor_refuses_local_reranker_without_gpu_runtime_or_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer.errors import ConfigurationError
+    from ledgermind_local.installer.models import RerankerConfig, RerankerLocalConfig
+
+    monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
+    paths = InstallerPaths(home_override=tmp_path)
+    paths.ensure()
+    _release_with_bundled_python(paths)
+
+    def configure(local: RerankerLocalConfig) -> None:
+        write_installer_config(
+            _config().model_copy(
+                update={"reranker": RerankerConfig(mode="local", local=local)}
+            ),
+            paths,
+        )
+
+    configure(RerankerLocalConfig(catalog_id="qwen3-reranker-0.6b", device="auto"))
+    with pytest.raises(ConfigurationError, match="not resolved"):
+        _runtime(paths)
+    configure(
+        RerankerLocalConfig(
+            catalog_id="qwen3-reranker-0.6b",
+            model_path=str(tmp_path / "model"),
+            runtime_path=str(tmp_path / "missing-runtime"),
+            device="cuda",
+        )
+    )
+    with pytest.raises(ConfigurationError, match="model or runtime is missing"):
+        _runtime(paths)
+
+
+def test_supervisor_starts_without_reranker_for_legacy_cpu_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer.models import RerankerConfig, RerankerLocalConfig
+
+    monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
+    paths = InstallerPaths(home_override=tmp_path)
+    paths.ensure()
+    _release_with_bundled_python(paths)
+    write_installer_config(
+        _config().model_copy(
+            update={
+                "reranker": RerankerConfig(
+                    mode="local",
+                    local=RerankerLocalConfig(
+                        model_path=str(tmp_path / "model"),
+                        runtime_path=str(tmp_path / "runtime"),
+                        device="cpu",
+                    ),
+                )
+            }
+        ),
+        paths,
+    )
+
+    # A 5.0.x CPU reranker is never run, and API embeddings need no model service.
+    supervisor = _runtime(paths)
+
+    assert "embedding" not in supervisor.commands
+    assert not [
+        part
+        for command in supervisor.commands.values()
+        for part in command
+        if str(part).startswith("--reranker")
+    ]
+
+
+def test_local_reranker_config_projection_uses_computed_paths(tmp_path: Path) -> None:
+    from ledgermind_local.installer.config_writer import build_local_config
+    from ledgermind_local.installer.models import RerankerConfig, RerankerLocalConfig
+
+    paths = InstallerPaths(home_override=tmp_path)
+    revision = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+    config = _config().model_copy(
+        update={
+            "reranker": RerankerConfig(
+                mode="local",
+                local=RerankerLocalConfig(
+                    catalog_id="qwen3-reranker-0.6b",
+                    model_path=str(
+                        paths.models_dir
+                        / "qwen3-reranker-0.6b"
+                        / "snapshots"
+                        / revision
+                    ),
+                    runtime_id="qwen3-reranker",
+                    runtime_path=str(
+                        paths.data_dir / "reranker-runtimes" / "qwen3-reranker" / "cpu"
+                    ),
+                    device="cpu",
+                ),
+            )
+        }
+    )
+    local = build_local_config(config, paths)
+    assert local.reranker.mode == "api"
+    assert local.reranker.endpoint == "http://127.0.0.1:8767/rerank"
+    assert local.reranker.model_path == config.reranker.model_path
+    assert local.reranker.runtime_path == config.reranker.runtime_path
+    assert local.reranker.model.endswith("Qwen3-Reranker-0.6B")
+
+
+def _assert_matches_install_result_schema(payload: dict[str, object]) -> None:
+    """Top-level type check of an install-result document (no jsonschema dependency)."""
+
+    from ledgermind_local.installer.schema import INSTALL_RESULT_SCHEMA
+
+    assert set(INSTALL_RESULT_SCHEMA["required"]) <= payload.keys()
+    json_types: dict[str, type] = {
+        "string": str,
+        "integer": int,
+        "array": list,
+        "object": dict,
+    }
+    for key, value in payload.items():
+        spec = INSTALL_RESULT_SCHEMA["properties"].get(key)
+        if spec is None:
+            continue
+        allowed = spec["type"] if isinstance(spec["type"], list) else [spec["type"]]
+        assert any(
+            value is None if kind == "null" else isinstance(value, json_types[kind])
+            for kind in allowed
+        ), f"{key}={value!r} does not match {allowed}"
+
+
+def test_install_result_schema_declares_optional_remediation() -> None:
+    from ledgermind_local.installer.schema import INSTALL_RESULT_SCHEMA
+
+    assert INSTALL_RESULT_SCHEMA["properties"]["remediation"] == {
+        "type": ["string", "null"]
+    }
+    assert "remediation" not in INSTALL_RESULT_SCHEMA["required"]
+
+
+def test_failed_json_result_carries_remediation_and_matches_the_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ledgermind_local.installer.errors import ExitCode
+    from ledgermind_local.installer.models import RerankerLocalConfig
+    from ledgermind_local.installer.reranker.validation import (
+        LEGACY_CPU_RERANKER,
+        REMEDIATION,
+    )
+
+    monkeypatch.setenv("LEDGERMIND_SECRET_BACKEND", "file")
+    home = tmp_path / "home"
+    paths = InstallerPaths(home_override=home)
+    paths.ensure()
+    legacy = _config().model_copy(
+        update={
+            "reranker": RerankerConfig(
+                mode="local",
+                local=RerankerLocalConfig(
+                    model_path="/legacy/model",
+                    runtime_path="/legacy/runtime",
+                    device="cpu",
+                ),
+            )
+        }
+    )
+    write_installer_config(legacy, paths)
+
+    assert installer_cli.main(["update", "--json", "--home", str(home)]) == int(
+        ExitCode.CONFIGURATION_INVALID
+    )
+    payload = json.loads(capsys.readouterr().out)
+    _assert_matches_install_result_schema(payload)
+    assert payload["remediation"] == REMEDIATION[LEGACY_CPU_RERANKER]
+
+    # The check itself must reject a remediation that is neither a string nor null.
+    with pytest.raises(AssertionError):
+        _assert_matches_install_result_schema({**payload, "remediation": 7})

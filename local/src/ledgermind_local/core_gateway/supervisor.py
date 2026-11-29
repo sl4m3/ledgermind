@@ -22,6 +22,7 @@ from ledgermind_protocol.core_ipc import (
     CoreResponseEnvelope,
 )
 
+from .. import __version__
 from .compatibility import SUPPORTED_PROTOCOL_MAX
 from .framing import MAX_FRAME_BYTES, FrameError, read_frame, write_frame
 from .isolation import IsolationCapabilities, IsolationRequirements
@@ -66,7 +67,7 @@ class CoreSupervisor:
         startup_timeout_seconds: float = 5.0,
         operation_timeout_seconds: float = 5.0,
         client_name: str = "ledgermind-local",
-        client_version: str = "5.0.5",
+        client_version: str = __version__,
         core_data_dir: str | Path | None = None,
         blocked_data_dirs: Sequence[str | Path] = (),
         require_network_isolation: bool = False,

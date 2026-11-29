@@ -48,6 +48,14 @@ _REQUIRED_RUNTIME_FILES = {
     "ledgermind_local.core_gateway/compatibility.py",
     "ledgermind_local.core_gateway/process.py",
     "ledgermind_local.inference/vectorizer.py",
+    "ledgermind_local.installer/profiles/reranker_local.py",
+    "ledgermind_local.installer/reranker/__init__.py",
+    "ledgermind_local.installer/reranker/catalog.py",
+    "ledgermind_local.installer/reranker/readiness.py",
+    "ledgermind_local.installer/reranker/validation.py",
+    "ledgermind_local.installer/reranker/verification.py",
+    "ledgermind_local.installer/gpu_runtime.py",
+    "ledgermind_local.inference/reranker_worker.py",
     "ledgermind_local.scheduler/core_execution_task_worker.py",
 }
 
@@ -138,20 +146,20 @@ def test_local_wheel_contains_runtime_data_and_no_release_artifacts(
     tmp_path: Path,
 ) -> None:
     names = _build_wheel_names(Path(__file__).resolve().parents[2], tmp_path)
-    normalized = {name.replace("/", ".", 1) if name.startswith("ledgermind_local/") else name for name in names}
+    normalized = {
+        name.replace("/", ".", 1) if name.startswith("ledgermind_local/") else name
+        for name in names
+    }
     paths = {Path(name) for name in names}
 
     assert _REQUIRED_RUNTIME_FILES <= normalized
     assert not any(
-        component in _FORBIDDEN_COMPONENTS
-        for path in paths
-        for component in path.parts
+        component in _FORBIDDEN_COMPONENTS for path in paths for component in path.parts
     )
     assert not any(path.suffix.lower() == ".pyc" for path in paths)
     assert not any(path.parts[0] == "tests" for path in paths)
     assert not any(
-        path.suffix.lower() in _FORBIDDEN_DATABASE_SUFFIXES
-        for path in paths
+        path.suffix.lower() in _FORBIDDEN_DATABASE_SUFFIXES for path in paths
     )
     forbidden_secret_names = {
         ".env",
@@ -179,8 +187,7 @@ def test_clean_local_sdist_contains_source_without_generated_artifacts(
 
     assert any(path.name == "pyproject.toml" for path in paths)
     assert any(
-        path.parts[-3:] == ("src", "ledgermind_local", "__init__.py")
-        for path in paths
+        path.parts[-3:] == ("src", "ledgermind_local", "__init__.py") for path in paths
     )
     assert not any(
         component in _FORBIDDEN_COMPONENTS or component == ".git"
@@ -189,11 +196,11 @@ def test_clean_local_sdist_contains_source_without_generated_artifacts(
     )
     assert not any(path.suffix.lower() in {".pyc", ".pyo"} for path in paths)
     assert not any(
-        path.suffix.lower() in _FORBIDDEN_DATABASE_SUFFIXES
-        for path in paths
+        path.suffix.lower() in _FORBIDDEN_DATABASE_SUFFIXES for path in paths
     )
     assert not any(
-        path.name.lower() in {
+        path.name.lower()
+        in {
             ".env",
             ".env.example",
             "credentials",

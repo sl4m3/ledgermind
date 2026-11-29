@@ -6,12 +6,17 @@ import httpx
 import pytest
 
 from ledgermind_local.installer.errors import ProviderProbeError
-from ledgermind_local.installer.models import EmbeddingApiConfig, GenerationConfig
+from ledgermind_local.installer.models import (
+    EmbeddingApiConfig,
+    GenerationConfig,
+    RerankerApiConfig,
+)
 from ledgermind_local.installer.profiles.generation import build_generation_profiles
 from ledgermind_local.installer.profiles.probes import (
     discover_embedding_dimensions,
     probe_embedding_api,
     probe_generation,
+    probe_reranker_api,
 )
 
 
@@ -304,3 +309,129 @@ def test_openrouter_mandatory_reasoning_retries_with_minimal_effort() -> None:
         "effort": "minimal",
         "exclude": True,
     }
+
+
+def _reranker_config() -> RerankerApiConfig:
+    return RerankerApiConfig(
+        endpoint="https://openrouter.ai/api/v1/rerank",
+        token="generation-secret",
+        model="nvidia/nemotron-3.5-rerank-8b:free",
+    )
+
+
+def test_reranker_probe_uses_runtime_contract_with_openrouter_bearer() -> None:
+    seen: dict[str, object] = {}
+    headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        headers.update({key.lower(): value for key, value in request.headers.items()})
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"index": 1, "relevance_score": 0.05},
+                    {"index": 0, "relevance_score": 0.75},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = probe_reranker_api(_reranker_config(), token="gen-key", client=client)
+
+    # Same envelope as the runtime ApiReranker: every document, top_n = count.
+    assert seen == {
+        "model": "nvidia/nemotron-3.5-rerank-8b:free",
+        "query": "LedgerMind reranker probe",
+        "documents": [
+            "content: LedgerMind reranker probe",
+            "content: Unrelated text about weather",
+        ],
+        "top_n": 2,
+    }
+    assert headers["authorization"] == "Bearer gen-key"
+    assert headers["http-referer"] == "https://ledgermind.org"
+    assert result["status"] == "passed"
+    assert result["request_count"] == 1
+    assert result["top_n"] == 2
+
+
+def test_reranker_probe_supports_nim_ranking_envelope() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(
+            200, json={"rankings": [{"index": 0, "logit": 2.0}, {"index": 1, "logit": -3.0}]}
+        )
+
+    config = RerankerApiConfig(
+        endpoint="https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking",
+        model="nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        token="nim-key",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = probe_reranker_api(config, token="nim-key", client=client)
+    assert seen["query"] == {"text": "LedgerMind reranker probe"}
+    assert len(seen["passages"]) == 2  # type: ignore[arg-type]
+    assert result["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"results": []}, "0 of 2 results"),
+        (
+            {"results": [{"index": 0, "relevance_score": 0.9}]},
+            "1 of 2 results",
+        ),
+        (
+            {
+                "results": [
+                    {"index": 0, "relevance_score": "bad"},
+                    {"index": 1, "relevance_score": 0.1},
+                ]
+            },
+            "score is invalid",
+        ),
+        (
+            (
+                '{"results":[{"index":0,"relevance_score":NaN},'
+                '{"index":1,"relevance_score":0.1}]}'
+            ),
+            "not finite",
+        ),
+        (
+            {
+                "results": [
+                    {"index": 0, "relevance_score": 0.5},
+                    {"index": 0, "relevance_score": 0.4},
+                ]
+            },
+            "index is invalid",
+        ),
+        (
+            {
+                "results": [
+                    {"index": 0, "relevance_score": 0.5},
+                    {"index": 2, "relevance_score": 0.4},
+                ]
+            },
+            "index is invalid",
+        ),
+        ({"rankings": []}, "no ranked results"),
+    ],
+)
+def test_reranker_probe_keeps_strict_score_validation(
+    payload: dict[str, object], message: str
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if isinstance(payload, str):
+            return httpx.Response(200, text=payload)
+        return httpx.Response(200, json=payload)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ProviderProbeError, match=message),
+    ):
+        probe_reranker_api(_reranker_config(), token="gen-key", client=client)

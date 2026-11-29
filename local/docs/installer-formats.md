@@ -31,13 +31,32 @@ never a value.
 | Semantic language | `semantic_language` in the installer config | **ASK** one BCP-47 tag; never inferred from user text or the host locale |
 | Agent integrations | `integrations` in the installer config | **ASK** which installed agents to connect; independent of the memory model |
 | Provider endpoints, generation model and route, embedding model and dimensions (2048), `resolution_decision.backend=jev`, `reranker=disabled`, `runtime.residency_mode=session`, timeouts/retry/concurrency, internally generated tokens | generation / embedding / resolution / runtime blocks | **DEFAULT** safe values; provider tokens themselves are **ASK** |
-| `embedding.mode` (`api` or `local`), custom provider endpoint/model, primary route, reranker fields when enabled, Jev/OpenRouter decision key | provider blocks | **ASK** only when relevant to the chosen provider |
+| `embedding.mode` (`api` or `local`), custom provider endpoint/model, primary route, Jev/OpenRouter decision key | provider blocks | **ASK** only when relevant to the chosen provider |
+| Reranker API endpoint/model | `reranker.api` | **DEFAULT** for OpenRouter: `https://openrouter.ai/api/v1/rerank` and `nvidia/nemotron-3.5-rerank-8b:free`, with the generation token reused; **ASK** for other providers |
+| Local reranker source and device | `reranker.local` | **DEFAULT** `catalog_id=qwen3-reranker-0.6b`, `device=auto` → the GPU of local GPU embeddings, otherwise the first detected CUDA/ROCm GPU. GPU only: a legacy 5.0.x CPU configuration (`cpu`, or `auto` without `catalog_id`) is reported with `LEGACY_CPU_RERANKER`; a local reranker without a GPU fails after fetching the signed manifest, before any model, runtime or bundle download (`NO_GPU`). `install` rejects invalid configs after fetching the signed manifest, before any model, runtime or bundle download. `update` rejects invalid configs before any download, then checks the target release after reading its signed manifest and before the bundle download or the runtime stop (`UNSUPPORTED_RELEASE_RERANKER`, `NO_GPU`, minimum glibc). A legacy config gets the reranker choice in a terminal (`update` and a repeated `install`); without a terminal, or with `--json` or `--non-interactive`, it is refused before any change. `repair` refuses before any change. The fix is to edit the config, run `ledgermind update` in a terminal, or run `ledgermind configure --config <new.json>`, then `ledgermind doctor`. Model weights and the GPU runtime are installed automatically; computed `model_path`/`runtime_path`/`runtime_id` are recorded in the installer config |
+| Local embedding device | `embedding.local.device` | **DEFAULT** `auto` → CUDA, then ROCm, then CPU. CPU uses the runtime in the bundle; CUDA/ROCm use the shared GPU runtime installed from the signed `gpu_runtime_catalog`. Local GPU embeddings work with any reranker mode (`disabled`, API or local GPU); a local GPU reranker must use the same device (`MIXED_GPU_DEVICES`) |
 | `max_concurrency`, `batch_size`, `timeout_seconds`, custom model / sha256 / runtime compatibility, TTL / lease / heartbeat, explicit `memory_data_path` | `advanced` block, `runtime` block, `--config` | **ADVANCED**; `memory_data_path` defaults to the XDG data root |
 
 > Cloud API key is **not** an `InstallerConfig` field. It is entered into the
 > hidden prompt of `ledgermind-cloud connect` and stored only in the cloud
 > connector credential file (mode `0600`). It is not a provider token and not
 > a BCP-47 value.
+
+### Local reranker bundle and provisioning
+
+The signed `install-manifest.json` carries two catalogs under `components`:
+`reranker_catalog` (the 14 Hugging Face files of `Qwen/Qwen3-Reranker-0.6B`, each
+with URL, size and SHA-256) and `gpu_runtime_catalog` (the exact CUDA and ROCm
+wheel sets, each with URL, size and SHA-256). The bundle root carries the same two
+catalogs as `reranker-catalog.json` and `gpu-runtime-catalog.json`. The bundle has
+no `reranker-runtimes/` and no `gpu-runtimes/` directory; `embedding-runtimes/`
+stays. At install time the model files are written to
+`<data_dir>/models/qwen3-reranker-0.6b/snapshots/<revision>/` and the shared GPU
+runtime to `<data_dir>/gpu-runtimes/<runtime_id>/<device>/site-packages`, where
+`<data_dir>` is `$XDG_DATA_HOME/ledgermind` (`~/.local/share/ledgermind` by
+default). Every downloaded model file and wheel is checked against its size and
+SHA-256. The computed `model_path`, `runtime_path` and `runtime_id` are stored in
+the installer `config.json`; there is no separate sidecar file for them.
 
 ### Secrets
 
@@ -56,6 +75,17 @@ never a value.
 | OpenCode / OpenClaw plugins | `opencode.json` / `openclaw.json` plus a signed plugin payload | **DEFAULT** signed plugin plus private bridge config |
 | Hermes plugin | `ledgermind-hermes` plugin root with `plugin.yaml`, `config.json` and hooks | **DEFAULT** signed plugin |
 | Shared bridge config | `data/integrations/<id>/config.json` (or the Hermes plugin config) | **DEFAULT** `endpoint`, `token_file`, `memory_space_id`, `spool_dir`, `retrieval_schema_version: 5`, heartbeat / residency / session TTL fields |
+
+### Installer JSON result
+
+The JSON output of an installer command (`--json`) follows
+`INSTALL_RESULT_SCHEMA` (`installer/schema.py`, JSON Schema draft 2020-12). Its
+required keys are `status`, `operation`, `exit_code`, `steps`, `warnings`,
+`errors`, `paths`, `profiles`, `runtime` and `smoke_test`.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `remediation` | `string` or `null`; optional, not in `required` | Present only on an error result whose error carries a fix hint, for example `LEGACY_CPU_RERANKER`. It holds the same fix text that text mode prints as `Remediation:` on stderr. The CLI omits the key when there is no hint. |
 
 ---
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ...model_defaults import load_model_defaults
 from ..config_writer import (
@@ -19,24 +19,38 @@ from ..config_writer import (
     write_local_profiles,
 )
 from ..embeddings.model_download import download_model
-from ..embeddings.runtime_install import install_runtime
+from ..embeddings.runtime_install import install_runtime, runtime_site_packages
 from ..embeddings.verification import (
     verify_local_runtime_inference,
     verify_model_files,
 )
-from ..errors import ConfigurationError, InstallerError
+from ..errors import ConfigurationError, InstallerError, ProviderProbeError
+from ..gpu_runtime import bundle_python, provision_gpu_runtime, site_packages
 from ..lock import InstallerLock
 from ..manifest import InstallManifest
-from ..models import InstallerConfig
+from ..models import InstallerConfig, RerankerLocalConfig
 from ..paths import InstallerPaths
 from ..preflight import check_preflight
 from ..profiles.embedding_local import build_local_embedding_plan
 from ..profiles.probes import (
     probe_embedding_api,
     probe_generation,
+    probe_reranker_api,
     probe_resolution_decision,
 )
+from ..profiles.reranker_local import build_local_reranker_plan
 from ..profiles.resolution_decision import build_runtime_profiles
+from ..reranker.validation import (
+    UNSUPPORTED_RELEASE_RERANKER,
+    LocalModelPolicyError,
+    ResolvedLocalDevices,
+    resolve_local_devices,
+    validate_static,
+)
+from ..reranker.verification import (
+    verify_local_reranker_inference,
+    verify_reranker_model_files,
+)
 from ..transaction import InstallTransaction
 from ..verify import (
     public_key_from_environment,
@@ -61,13 +75,99 @@ from .doctor import doctor
 from .integrations import connect_integration
 
 
+def _local_catalog_entries(
+    config: InstallerConfig, manifest: InstallManifest | None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Signed catalog entries for the configured local models."""
+
+    embedding_entry: dict[str, Any] | None = None
+    reranker_entry: dict[str, Any] | None = None
+    local_embedding = (
+        config.embedding.local if config.embedding.mode == "local" else None
+    )
+    local_reranker = config.reranker.local if config.reranker.mode == "local" else None
+    if local_embedding is None and (
+        local_reranker is None or local_reranker.catalog_id is None
+    ):
+        return None, None
+    if manifest is None:
+        raise ConfigurationError("local models require a signed install manifest")
+    if local_embedding is not None:
+        embedding_entry = manifest.catalog_entry(local_embedding.catalog_id)
+    if local_reranker is not None and local_reranker.catalog_id is not None:
+        if not manifest.reranker_catalog or not manifest.gpu_runtime_catalog:
+            raise LocalModelPolicyError(UNSUPPORTED_RELEASE_RERANKER)
+        reranker_entry = manifest.reranker_catalog_entry(local_reranker.catalog_id)
+    return embedding_entry, reranker_entry
+
+
+def resolve_install_devices(
+    config: InstallerConfig, manifest: InstallManifest | None
+) -> ResolvedLocalDevices:
+    """Resolve and validate local devices before anything is downloaded."""
+
+    validate_static(config)
+    if config.embedding.mode != "local" and config.reranker.mode != "local":
+        return ResolvedLocalDevices(embedding=None, reranker=None)
+    embedding_entry, reranker_entry = _local_catalog_entries(config, manifest)
+    return resolve_local_devices(
+        config,
+        embedding_entry=embedding_entry,
+        reranker_entry=reranker_entry,
+        gpu_runtimes=manifest.gpu_runtime_catalog if manifest is not None else (),
+    )
+
+
+def _gpu_runtime_entry_for_embeddings(
+    manifest: InstallManifest, entry: dict[str, Any], device: str
+) -> dict[str, Any]:
+    runtime_id = str(entry.get("gpu_runtime_id") or "").strip()
+    if not runtime_id:
+        raise ConfigurationError("signed embedding model has no GPU runtime")
+    return manifest.gpu_runtime_entry(runtime_id, device)
+
+
+def _local_download_bytes(
+    config: InstallerConfig,
+    manifest: InstallManifest,
+    resolved: ResolvedLocalDevices,
+) -> int:
+    """Upper bound of bytes the local models still need, for the disk preflight."""
+
+    total = 0
+    embedding_entry, reranker_entry = _local_catalog_entries(config, manifest)
+    runtimes: dict[tuple[str, str], dict[str, Any]] = {}
+    if embedding_entry is not None:
+        total += sum(int(item.get("size") or 0) for item in embedding_entry.get("files", []))
+        if resolved.embedding in {"cuda", "rocm"}:
+            runtime = _gpu_runtime_entry_for_embeddings(
+                manifest, embedding_entry, resolved.embedding
+            )
+            runtimes[(str(runtime["runtime_id"]), resolved.embedding)] = runtime
+    if reranker_entry is not None and resolved.reranker is not None:
+        total += sum(int(item.get("size") or 0) for item in reranker_entry.get("files", []))
+        runtime = manifest.gpu_runtime_entry(
+            str(reranker_entry["runtime_id"]), resolved.reranker
+        )
+        runtimes[(str(runtime["runtime_id"]), resolved.reranker)] = runtime
+    for runtime in runtimes.values():
+        # Unpacked wheels are larger than their archives; see gpu_runtime.
+        total += int(
+            2.5 * sum(int(wheel.get("size") or 0) for wheel in runtime.get("wheels", []))
+        )
+    return total
+
+
 def install_plan(
     config: InstallerConfig,
     *,
     paths: InstallerPaths,
     manifest: InstallManifest | None = None,
+    resolved: ResolvedLocalDevices | None = None,
 ) -> dict[str, Any]:
     profiles = build_runtime_profiles(config)
+    if resolved is None and manifest is not None:
+        resolved = resolve_install_devices(config, manifest)
     if config.embedding.mode == "api" and config.embedding.api is not None:
         profiles.append(
             {
@@ -85,71 +185,414 @@ def install_plan(
                 "local embeddings require a signed install manifest"
             )
         entry = manifest.catalog_entry(config.embedding.local.catalog_id)
-        profiles.append(build_local_embedding_plan(config.embedding.local, entry))
+        local_config = config.embedding.local
+        if resolved is not None and resolved.embedding is not None:
+            local_config = local_config.model_copy(update={"device": resolved.embedding})
+        profiles.append(
+            build_local_embedding_plan(
+                local_config, _embedding_entry_for_device(entry, local_config.device)
+            )
+        )
+    reranker_plan: dict[str, Any] = config.reranker.model_dump(mode="json")
+    if (
+        config.reranker.mode == "local"
+        and config.reranker.local is not None
+        and config.reranker.local.catalog_id is not None
+    ):
+        if manifest is None:
+            raise ConfigurationError(
+                "a local reranker requires a signed install manifest"
+            )
+        reranker_plan["artifacts"] = build_local_reranker_plan(
+            config.reranker.local,
+            manifest.reranker_catalog_entry(config.reranker.local.catalog_id),
+            paths,
+            device=str(resolved.reranker if resolved is not None else ""),
+        )
     return {
         "integrations": [item.model_dump(mode="json") for item in config.integrations],
         "memory_mode": config.memory_mode,
         "platform": _platform_name(),
         "memory_data_path": config.memory_data_path or str(paths.memory_data_dir),
         "profiles": profiles,
-        "reranker": config.reranker.model_dump(mode="json"),
+        "reranker": reranker_plan,
+        "local_devices": resolved.as_dict() if resolved is not None else None,
         "runtime": config.runtime.model_dump(mode="json"),
         "release_version": manifest.release_version if manifest else None,
         "requires_signed_bundle": True,
     }
 
 
-def _prepare_opt_in_reranker(
+def _embedding_entry_for_device(entry: dict[str, Any], device: str) -> dict[str, Any]:
+    """Catalog entry whose ``devices`` include a provisioned GPU device."""
+
+    if device in {"cuda", "rocm"} and device in (entry.get("gpu_devices") or []):
+        return {**entry, "devices": [*entry.get("devices", []), device]}
+    return entry
+
+
+def _probe_opt_in_reranker_api(
     config: InstallerConfig,
     paths: InstallerPaths,
     report: Callable[[str, str], None],
-) -> InstallerConfig:
-    """Never commit a configuration that would silently fall back forever."""
-    if not config.reranker.enabled:
-        return config
-    try:
-        from ledgermind_local.inference.retrieval_reranker import (
-            ApiReranker,
-            QwenWorkerReranker,
-            Reranker,
-        )
+    *,
+    stdin: str | None = None,
+) -> dict[str, Any]:
+    """Smoke the API reranker before the bundle is downloaded."""
 
-        scorer: Reranker
-        if config.reranker.mode == "api":
-            assert config.reranker.api is not None
-            token = resolve_reranker_token(config, paths)
-            assert token is not None
-            report("reranker", "Checking reranker API")
-            scorer = ApiReranker(
-                config.reranker.api.endpoint,
-                token,
-                config.reranker.api.model,
-                timeout_seconds=config.reranker.api.timeout_seconds,
-            )
-        else:
-            model_path = config.reranker.model_path
-            if not model_path or not config.reranker.runtime_path:
-                raise ValueError(
-                    "signed, separately installed reranker runtime is required"
-                )
-            report("reranker", "Checking separately installed local reranker")
-            scorer = QwenWorkerReranker(
-                model_path,
-                config.reranker.device,
-                runtime_path=config.reranker.runtime_path,
-            )
-        try:
-            scores = scorer.score("installation check", ["content: installation check"])
-        finally:
-            scorer.close()
-        if len(scores) != 1:
-            raise ValueError("incomplete reranker smoke response")
-        return config
-    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+    if config.reranker.mode != "api" or config.reranker.api is None:
+        return {}
+    api = config.reranker.api
+    token = resolve_reranker_token(config, paths, reranker_stdin=stdin)
+    if not token:
+        raise ConfigurationError("a reranker provider token could not be resolved")
+    report("reranker", "Checking reranker API")
+    try:
+        return probe_reranker_api(api, token=token)
+    except (ProviderProbeError, OSError, ValueError, TypeError) as exc:
         raise ConfigurationError(
-            f"reranker preflight failed ({type(exc).__name__}); "
-            "check its API/runtime settings or select Core-only ranking"
+            f"reranker API preflight failed ({type(exc).__name__}: {exc}); "
+            "check its endpoint/model/token or select Core-only ranking"
         ) from exc
+
+
+def _smoke_code_paths(bundle_path: Path) -> list[Path]:
+    """Import path of the signed bundle: Local code first, then its packages."""
+
+    return [bundle_path / "python" / "local", bundle_path / "python" / "site-packages"]
+
+
+def _provision_shared_gpu_runtime(
+    runtime_entry: dict[str, Any],
+    *,
+    device: str,
+    consumer: str,
+    paths: InstallerPaths,
+    bundle_path: Path,
+    report: Callable[[str, str], None],
+    provisioned: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    key = (str(runtime_entry.get("runtime_id")), device)
+    if key in provisioned:
+        return provisioned[key]
+    report("gpu-runtime", f"Preparing the {device.upper()} GPU runtime")
+
+    def progress(stage: str, transferred: int, total: int | None) -> None:
+        if stage == "download":
+            report(
+                "gpu-runtime",
+                _download_progress(f"{device.upper()} runtime", transferred, total),
+            )
+        elif stage == "install":
+            report("gpu-runtime", f"Installing the {device.upper()} GPU runtime")
+        elif stage == "smoke":
+            report("gpu-runtime", f"Checking the {device.upper()} GPU runtime")
+
+    try:
+        result = provision_gpu_runtime(
+            runtime_entry,
+            device=device,
+            paths=paths,
+            python_executable=bundle_python(bundle_path),
+            consumer=consumer,
+            progress=progress,
+            smoke_modules=("torch", "transformers", "sentence_transformers"),
+        )
+    except InstallerError as exc:
+        raise ConfigurationError(f"{device} GPU runtime could not be installed: {exc}") from exc
+    provisioned[key] = result
+    return result
+
+
+def _install_local_embeddings(
+    config: InstallerConfig,
+    *,
+    manifest: InstallManifest,
+    paths: InstallerPaths,
+    bundle_path: Path,
+    resolved: ResolvedLocalDevices,
+    report: Callable[[str, str], None],
+    provisioned: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[dict[str, Any] | None, InstallerConfig]:
+    if config.embedding.mode != "local" or config.embedding.local is None:
+        return None, config
+    local = config.embedding.local
+    device = str(resolved.embedding or "cpu")
+    report("embeddings", f"Preparing the local embedding model ({device})")
+    entry = manifest.catalog_entry(local.catalog_id)
+    local_plan = build_local_embedding_plan(
+        local.model_copy(update={"device": device}),
+        _embedding_entry_for_device(entry, device),
+    )
+    if local.model_path is not None:
+        model_path = Path(local.model_path).expanduser()
+        if not model_path.is_file():
+            raise ConfigurationError(f"custom embedding model is missing: {model_path}")
+        catalog_compatibility = entry.get("runtime_compatibility")
+        configured_compatibility = config.advanced.custom_runtime_compatibility
+        if (
+            catalog_compatibility is not None
+            and str(catalog_compatibility) != configured_compatibility
+        ):
+            raise ConfigurationError(
+                "custom embedding runtime compatibility does not match catalog"
+            )
+        expected_digest = config.advanced.custom_model_sha256
+        if (
+            expected_digest is None
+            or sha256_file(model_path).lower() != expected_digest.lower()
+        ):
+            raise ConfigurationError(
+                "custom embedding model SHA-256 does not match configuration"
+            )
+        local_plan["model"] = {
+            "status": "passed",
+            "source": "advanced-custom-model",
+            "files_checked": 1,
+            "sha256": expected_digest,
+            "license": entry.get("license"),
+        }
+    else:
+        model_dir = download_model(
+            entry,
+            paths,
+            progress=lambda transferred, total: report(
+                "embeddings",
+                _download_progress("Embedding model", transferred, total),
+            ),
+        )
+        local_plan["model"] = verify_model_files(model_dir, entry)
+        model_path = model_dir
+    if device in {"cuda", "rocm"}:
+        runtime_entry = _gpu_runtime_entry_for_embeddings(manifest, entry, device)
+        gpu = _provision_shared_gpu_runtime(
+            runtime_entry,
+            device=device,
+            consumer="embedding",
+            paths=paths,
+            bundle_path=bundle_path,
+            report=report,
+            provisioned=provisioned,
+        )
+        runtime_path = Path(gpu["runtime_path"])
+        runtime_id = str(gpu["runtime_id"])
+        packages = site_packages(runtime_path)
+        local_plan["gpu_runtime"] = gpu
+    else:
+        runtime_path = install_runtime(
+            entry,
+            device=device,
+            bundle_root=bundle_path,
+            paths=paths,
+        )
+        runtime_id = str(local_plan["runtime_id"])
+        packages = runtime_site_packages(runtime_path)
+    local_plan["runtime"] = str(runtime_path)
+    report("embeddings", "Checking local embedding inference")
+    local_plan["inference_smoke"] = verify_local_runtime_inference(
+        python_executable=bundle_python(bundle_path),
+        code_paths=_smoke_code_paths(bundle_path),
+        runtime_site_packages=packages,
+        model_path=model_path,
+        device=device,
+        dimensions=int(local_plan["dimensions"]),
+    )
+    effective = config.model_copy(
+        update={
+            "embedding": config.embedding.model_copy(
+                update={
+                    "local": local.model_copy(
+                        update={
+                            "device": device,
+                            "model_storage_path": str(model_path),
+                            "runtime_id": runtime_id,
+                            "runtime_path": str(runtime_path),
+                            "dimensions": int(local_plan["dimensions"]),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    return local_plan, effective
+
+
+def _install_local_reranker(
+    config: InstallerConfig,
+    *,
+    manifest: InstallManifest,
+    paths: InstallerPaths,
+    bundle_path: Path,
+    resolved: ResolvedLocalDevices,
+    report: Callable[[str, str], None],
+    provisioned: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[dict[str, Any] | None, InstallerConfig]:
+    """Install the local GPU reranker and return its computed paths."""
+
+    local = config.reranker.local
+    if config.reranker.mode != "local" or local is None:
+        return None, config
+    device = str(resolved.reranker or "")
+    if local.catalog_id is None:
+        # Explicit model/runtime paths (advanced): only verified, never downloaded.
+        if not local.model_path or not local.runtime_path:
+            raise ConfigurationError("local reranker requires a model and GPU runtime")
+        report("reranker", "Checking the configured local GPU reranker")
+        smoke = verify_local_reranker_inference(
+            python_executable=bundle_python(bundle_path),
+            code_paths=_smoke_code_paths(bundle_path),
+            runtime_path=local.runtime_path,
+            model_path=local.model_path,
+            device=device,
+            startup_timeout_seconds=local.startup_timeout_seconds,
+            score_timeout_seconds=local.score_timeout_seconds,
+        )
+        return (
+            {
+                "catalog_id": None,
+                "device": device,
+                "model_path": local.model_path,
+                "runtime_path": local.runtime_path,
+                "inference_smoke": smoke,
+            },
+            config.model_copy(
+                update={
+                    "reranker": config.reranker.model_copy(
+                        update={"local": local.model_copy(update={"device": device})}
+                    )
+                }
+            ),
+        )
+    entry = manifest.reranker_catalog_entry(local.catalog_id)
+    plan = build_local_reranker_plan(local, entry, paths, device=device)
+    report("reranker", "Downloading the local reranker model")
+    model_dir = download_model(
+        entry,
+        paths,
+        label="reranker",
+        progress=lambda transferred, total: report(
+            "reranker",
+            _download_progress("Reranker model", transferred, total),
+        ),
+    )
+    plan["model"] = verify_reranker_model_files(model_dir, entry)
+    runtime_entry = manifest.gpu_runtime_entry(str(plan["runtime_id"]), device)
+    plan["gpu_runtime"] = _provision_shared_gpu_runtime(
+        runtime_entry,
+        device=device,
+        consumer="reranker",
+        paths=paths,
+        bundle_path=bundle_path,
+        report=report,
+        provisioned=provisioned,
+    )
+    report("reranker", f"Checking local reranker inference on {device.upper()}")
+    plan["inference_smoke"] = verify_local_reranker_inference(
+        python_executable=bundle_python(bundle_path),
+        code_paths=_smoke_code_paths(bundle_path),
+        runtime_path=plan["runtime_path"],
+        model_path=plan["model_path"],
+        device=device,
+        startup_timeout_seconds=local.startup_timeout_seconds,
+        score_timeout_seconds=local.score_timeout_seconds,
+    )
+    effective = config.model_copy(
+        update={
+            "reranker": config.reranker.model_copy(
+                update={
+                    "local": local.model_copy(
+                        update={
+                            "catalog_id": str(plan["catalog_id"]),
+                            "model_path": str(plan["model_path"]),
+                            "model_storage_path": str(plan["model_storage_path"]),
+                            "runtime_id": str(plan["runtime_id"]),
+                            "runtime_path": str(plan["runtime_path"]),
+                            "device": device,
+                        }
+                    )
+                }
+            )
+        }
+    )
+    return plan, effective
+
+
+def load_installed_manifest(paths: InstallerPaths) -> InstallManifest:
+    """Signed install manifest of the *installed* release (verified)."""
+
+    from ..manifest import load_manifest
+    from .common import installed_release_version
+
+    installed = installed_release_version(paths)
+    if installed is None:
+        raise ConfigurationError("LedgerMind must be installed first")
+    cached = paths.downloads_dir / "install-manifest.json"
+    signature = paths.downloads_dir / "install-manifest.sig"
+    key = public_key_from_environment()
+    if cached.is_file() and signature.is_file():
+        manifest = load_manifest(cached)
+        if manifest.release_version == installed:
+            verify_manifest_signature(cached, signature, key)
+            return manifest
+    _manifest_path, _signature_path, manifest = fetch_manifest(
+        paths, public_key=key, version=installed
+    )
+    if manifest.release_version != installed:
+        raise ConfigurationError(
+            f"the signed manifest of the installed release {installed} is unavailable; "
+            "run ledgermind update first"
+        )
+    return manifest
+
+
+def provision_local_models(
+    config: InstallerConfig,
+    paths: InstallerPaths,
+    *,
+    manifest: InstallManifest | None = None,
+    progress: Callable[[str, str], None] | None = None,
+) -> tuple[InstallerConfig, dict[str, Any]]:
+    """Install and verify every local model artifact the config needs.
+
+    Used by ``configure``/``reconfigure`` against the installed release, so that
+    switching to local embeddings or the local GPU reranker always installs the
+    models and runtimes completely instead of writing a configuration that
+    points at missing files.
+    """
+
+    report = progress or (lambda _phase, _message: None)
+    validate_static(config)
+    if config.embedding.mode != "local" and config.reranker.mode != "local":
+        return config, {}
+    if not paths.current_link.exists():
+        raise ConfigurationError("LedgerMind must be installed first")
+    release = paths.current_link.resolve()
+    signed = manifest or load_installed_manifest(paths)
+    resolved = resolve_install_devices(config, signed)
+    provisioned: dict[tuple[str, str], dict[str, Any]] = {}
+    embedding_metadata, config = _install_local_embeddings(
+        config,
+        manifest=signed,
+        paths=paths,
+        bundle_path=release,
+        resolved=resolved,
+        report=report,
+        provisioned=provisioned,
+    )
+    reranker_metadata, config = _install_local_reranker(
+        config,
+        manifest=signed,
+        paths=paths,
+        bundle_path=release,
+        resolved=resolved,
+        report=report,
+        provisioned=provisioned,
+    )
+    return config, {
+        "devices": resolved.as_dict(),
+        "local_embedding": embedding_metadata,
+        "local_reranker": reranker_metadata,
+    }
 
 
 def _platform_name() -> str:
@@ -174,6 +617,7 @@ def install(
     bundle_root_override: str | Path | None = None,
     generation_stdin: str | None = None,
     embedding_stdin: str | None = None,
+    reranker_stdin: str | None = None,
     preserve_provider_credentials: bool = False,
     replace_existing: bool = False,
     progress: Callable[[str, str], None] | None = None,
@@ -189,7 +633,6 @@ def install(
         plan = install_plan(config, paths=paths, manifest=manifest)
         plan["status"] = "dry_run"
         return plan
-    config = _prepare_opt_in_reranker(config, paths, report)
     if manifest is None:
         report("download", "Downloading the signed release manifest")
         fetched_manifest, fetched_signature, manifest = fetch_manifest(
@@ -214,9 +657,15 @@ def install(
         manifest_file, signature_file, public_key or public_key_from_environment()
     )
     release_record = platform_manifest(manifest)
+    # Resolve and validate local devices before anything is downloaded: an
+    # impossible combination (no GPU, mixed devices, legacy CPU reranker) must
+    # fail in seconds, not after a gigabyte of bundle download.
+    report("preflight", "Checking local model devices")
+    resolved = resolve_install_devices(config, manifest)
     preflight = check_preflight(
         paths,
-        required_bytes=release_record.bundle.size,
+        required_bytes=release_record.bundle.size
+        + _local_download_bytes(config, manifest, resolved),
         minimum_glibc=release_record.bundle.minimum_glibc,
     )
     # Validate user-supplied provider settings before downloading or unpacking
@@ -245,6 +694,12 @@ def install(
             provider_probes["embedding_probe"] = probe_embedding_api(
                 config.embedding.api, token=embedding_token
             )
+        # API reranker smoke happens here, before any bundle download. Local
+        # reranker smoke happens only after its signed artifacts are installed.
+        if config.reranker.mode == "api":
+            provider_probes["reranker_probe"] = _probe_opt_in_reranker_api(
+                config, paths, report, stdin=reranker_stdin
+            )
     report("verify", "Verifying release signatures and platform compatibility")
     if bundle_root is None:
         bundle_root = fetch_bundle(
@@ -256,7 +711,7 @@ def install(
                 _download_progress("Signed runtime", transferred, total),
             ),
         )
-    plan = install_plan(config, paths=paths, manifest=manifest)
+    plan = install_plan(config, paths=paths, manifest=manifest, resolved=resolved)
     plan.update(provider_probes)
     bundle_source = Path(bundle_root)
     if bundle_source.is_file():
@@ -271,84 +726,25 @@ def install(
     plan["bundle_verification"] = verify_bundle_tree(
         bundle_path, public_key=public_key or public_key_from_environment()
     )
-    local_embedding_metadata: dict[str, Any] | None = None
-    effective_config = config
-    if config.embedding.mode == "local" and config.embedding.local is not None:
-        report("embeddings", "Preparing the signed local embedding model")
-        entry = manifest.catalog_entry(config.embedding.local.catalog_id)
-        local_plan = build_local_embedding_plan(config.embedding.local, entry)
-        if config.embedding.local.model_path is not None:
-            model_path = Path(config.embedding.local.model_path).expanduser()
-            if not model_path.is_file():
-                raise ConfigurationError(
-                    f"custom embedding model is missing: {model_path}"
-                )
-            catalog_compatibility = entry.get("runtime_compatibility")
-            configured_compatibility = config.advanced.custom_runtime_compatibility
-            if (
-                catalog_compatibility is not None
-                and str(catalog_compatibility) != configured_compatibility
-            ):
-                raise ConfigurationError(
-                    "custom embedding runtime compatibility does not match catalog"
-                )
-            expected_digest = config.advanced.custom_model_sha256
-            if (
-                expected_digest is None
-                or sha256_file(model_path).lower() != expected_digest.lower()
-            ):
-                raise ConfigurationError(
-                    "custom embedding model SHA-256 does not match configuration"
-                )
-            local_plan["model"] = {
-                "status": "passed",
-                "source": "advanced-custom-model",
-                "files_checked": 1,
-                "sha256": expected_digest,
-                "license": entry.get("license"),
-            }
-        else:
-            model_dir = download_model(
-                entry,
-                paths,
-                progress=lambda transferred, total: report(
-                    "embeddings",
-                    _download_progress("Nemotron model", transferred, total),
-                ),
-            )
-            local_plan["model"] = verify_model_files(model_dir, entry)
-            model_path = model_dir
-        runtime_path = install_runtime(
-            entry,
-            device=str(local_plan["device"]),
-            bundle_root=bundle_path,
-            paths=paths,
-        )
-        local_plan["runtime"] = runtime_path
-        local_plan["inference_smoke"] = verify_local_runtime_inference(
-            runtime_path=runtime_path,
-            model_path=model_path,
-            device=str(local_plan["device"]),
-            dimensions=int(local_plan["dimensions"]),
-        )
-        effective_config = config.model_copy(
-            update={
-                "embedding": config.embedding.model_copy(
-                    update={
-                        "local": config.embedding.local.model_copy(
-                            update={
-                                "device": local_plan["device"],
-                                "model_storage_path": str(model_path),
-                                "runtime_id": str(local_plan["runtime_id"]),
-                                "runtime_path": str(runtime_path),
-                                "dimensions": int(local_plan["dimensions"]),
-                            }
-                        )
-                    }
-                )
-            }
-        )
-        local_embedding_metadata = local_plan
+    provisioned: dict[tuple[str, str], dict[str, Any]] = {}
+    local_embedding_metadata, effective_config = _install_local_embeddings(
+        config,
+        manifest=manifest,
+        paths=paths,
+        bundle_path=bundle_path,
+        resolved=resolved,
+        report=report,
+        provisioned=provisioned,
+    )
+    local_reranker_metadata, effective_config = _install_local_reranker(
+        effective_config,
+        manifest=manifest,
+        paths=paths,
+        bundle_path=bundle_path,
+        resolved=resolved,
+        report=report,
+        provisioned=provisioned,
+    )
     release_dir = paths.release_dir(manifest.release_version)
     platform_config = effective_config.model_copy(update={"integrations": ()})
     local_database_path = Path(
@@ -393,6 +789,7 @@ def install(
                 paths,
                 generation_stdin=generation_stdin,
                 embedding_stdin=embedding_stdin,
+                reranker_stdin=reranker_stdin,
                 preserve_provider_credentials=preserve_provider_credentials,
             )
             config_metadata["local_config"] = str(
@@ -497,7 +894,8 @@ def install(
         "embeddings": embedding_readiness,
         "reranker": (
             (
-                f"local-ready; model={load_model_defaults().reranker_local}; "
+                "local-ready; model="
+                f"{(cast(RerankerLocalConfig, effective_config.reranker.local).catalog_id or load_model_defaults().reranker_local)}; "
                 f"device={effective_config.reranker.device}"
             )
             if effective_config.reranker.mode == "local"
@@ -520,6 +918,7 @@ def install(
         "preflight": preflight,
         "plan": plan,
         "local_embedding": local_embedding_metadata,
+        "local_reranker": local_reranker_metadata,
         "config": config_metadata,
         "integrations": integration_results,
         "integration_failures": integration_failures,
@@ -533,4 +932,10 @@ def install(
     }
 
 
-__all__ = ["install", "install_plan"]
+__all__ = [
+    "install",
+    "install_plan",
+    "load_installed_manifest",
+    "provision_local_models",
+    "resolve_install_devices",
+]

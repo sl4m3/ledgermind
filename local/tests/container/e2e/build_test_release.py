@@ -147,6 +147,27 @@ def main() -> int:
     os.chmod(bundle / "bin" / "ledgermind", 0o700)
     os.chmod(installer_asset, 0o755)
 
+    # Same signed local-model catalogs as a real release: settings only, the
+    # GPU runtime and model weights are provisioned at install time.
+    release_dir = args.workspace / "local" / "release"
+    embedding_catalog = json.loads(
+        (release_dir / "embedding-catalog.json").read_text(encoding="utf-8")
+    )
+    reranker_catalog = json.loads(
+        (release_dir / "reranker-catalog.json").read_text(encoding="utf-8")
+    )
+    gpu_runtime_catalog = json.loads(
+        (release_dir / "gpu-runtime-catalog.json").read_text(encoding="utf-8")
+    )
+    for name, payload in (
+        ("embedding-catalog.json", embedding_catalog),
+        ("reranker-catalog.json", reranker_catalog),
+        ("gpu-runtime-catalog.json", gpu_runtime_catalog),
+    ):
+        (bundle / name).write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
     artifacts_map: dict[str, Any] = {}
     for item in sorted(bundle.rglob("*")):
         if item.is_file():
@@ -158,7 +179,14 @@ def main() -> int:
         "release_version": "5.0.0-e2e",
         "platform": "linux-x86_64",
         "artifacts": artifacts_map,
-        "components": {"core": {}, "local": {}, "integrations": {}, "protocol": {}},
+        "components": {
+            "core": {},
+            "local": {},
+            "integrations": {},
+            "protocol": {},
+            "reranker_catalog": reranker_catalog,
+            "gpu_runtime_catalog": gpu_runtime_catalog,
+        },
     }
     bm_bytes = (json.dumps(bundle_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     (bundle / "bundle-manifest.json").write_bytes(bm_bytes)
@@ -189,7 +217,7 @@ def main() -> int:
                     "sha256": _sha256(installer_asset),
                     "signature": base64.b64encode(installer_sig).decode("ascii"),
                     "platform": "linux-x86_64",
-                    "minimum_glibc": "2.31",
+                    "minimum_glibc": "2.34",
                     "component_compatibility": {"release_version": "5.0.0-e2e"},
                 },
                 "bundle": {
@@ -198,13 +226,16 @@ def main() -> int:
                     "sha256": _sha256(archive),
                     "signature": base64.b64encode(archive_sig).decode("ascii"),
                     "platform": "linux-x86_64",
-                    "minimum_glibc": "2.31",
+                    "minimum_glibc": "2.34",
                     "component_compatibility": {"release_version": "5.0.0-e2e"},
                 },
             }
         },
         "components": bundle_manifest["components"],
-        "embedding_catalog": upstream_manifest.get("embedding_catalog", []),
+        # The workspace catalog adds gpu_devices/gpu_runtime_id; ``devices``
+        # stays the bundled CPU runtime so 5.0.x updaters keep working.
+        "embedding_catalog": embedding_catalog.get("models")
+        or upstream_manifest.get("embedding_catalog", []),
     }
     im_bytes = (
         json.dumps(install_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"

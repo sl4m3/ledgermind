@@ -21,20 +21,45 @@ def _checked_model_path(root: Path, value: object) -> Path:
     return root / relative
 
 
-def verify_model_files(model_dir: str | Path, entry: dict[str, Any]) -> dict[str, Any]:
+def _expected_records(entry: dict[str, Any]) -> list[tuple[str, str, int | None]]:
+    hashes = dict(entry.get("sha256", {}))
+    if hashes:
+        return [(str(name), str(digest), None) for name, digest in hashes.items()]
+    records: list[tuple[str, str, int | None]] = []
+    for record in entry.get("files") or []:
+        if isinstance(record, dict) and record.get("name") and record.get("sha256"):
+            size = record.get("size")
+            records.append(
+                (
+                    str(record["name"]),
+                    str(record["sha256"]),
+                    size if isinstance(size, int) and not isinstance(size, bool) else None,
+                )
+            )
+    return records
+
+
+def verify_model_files(
+    model_dir: str | Path,
+    entry: dict[str, Any],
+    *,
+    label: str = "embedding",
+) -> dict[str, Any]:
+    """Verify every signed model file by size (when signed) and SHA-256."""
+
     root = Path(model_dir)
+    expected = _expected_records(entry)
+    if not expected:
+        raise ValueError(f"signed {label} catalog has no checksums to verify")
     checked = 0
-    expected_files = dict(entry.get("sha256", {}))
-    if not expected_files and isinstance(entry.get("files"), list):
-        expected_files = {
-            str(record.get("name")): record.get("sha256")
-            for record in entry["files"]
-            if isinstance(record, dict) and record.get("name") and record.get("sha256")
-        }
-    for name, expected in expected_files.items():
+    for name, digest, size in expected:
         path = _checked_model_path(root, name)
-        if not path.is_file() or sha256_file(path).lower() != str(expected).lower():
-            raise ValueError(f"model checksum mismatch: {name}")
+        if not path.is_file():
+            raise ValueError(f"{label} model file is missing: {name}")
+        if size is not None and path.stat().st_size != size:
+            raise ValueError(f"{label} model size mismatch: {name}")
+        if sha256_file(path).lower() != digest.lower():
+            raise ValueError(f"{label} model checksum mismatch: {name}")
         checked += 1
     return {
         "files_checked": checked,
@@ -78,19 +103,28 @@ def run_embedding_smoke(
 
 def verify_local_runtime_inference(
     *,
-    runtime_path: str | Path,
+    python_executable: str | Path,
+    code_paths: Sequence[str | Path],
+    runtime_site_packages: str | Path,
     model_path: str | Path,
     device: str,
     dimensions: int,
     timeout_seconds: float = 900.0,
 ) -> dict[str, Any]:
-    """Load the signed runtime and execute both retrieval roles once."""
+    """Load the local embedding model and execute both retrieval roles once.
 
-    runtime_python = Path(runtime_path) / "bin" / "python3"
-    if not runtime_python.is_file():
-        raise ValueError("signed local embedding runtime has no Python executable")
-    source_root = Path(__file__).resolve().parents[3]
-    packaged_site_packages = source_root.parent / "site-packages"
+    The smoke uses the same interpreter and import path as the local model
+    service: the bundled Python, the bundled Local code first, then the model
+    runtime's site-packages.  It never relies on a virtualenv ``bin/python3``,
+    whose ``pyvenv.cfg`` would point at the machine that built the runtime.
+    """
+
+    interpreter = Path(python_executable)
+    if not interpreter.is_file():
+        raise ValueError("local embedding runtime has no Python executable")
+    packages = Path(runtime_site_packages)
+    if not packages.is_dir():
+        raise ValueError(f"local embedding runtime site-packages is missing: {packages}")
     script = textwrap.dedent(
         """
         import json
@@ -110,18 +144,20 @@ def verify_local_runtime_inference(
         vectorizer.close()
         """
     )
-    environment = dict(os.environ)
-    existing_pythonpath = environment.get("PYTHONPATH", "")
-    python_paths = [str(source_root)]
-    if packaged_site_packages.is_dir():
-        python_paths.append(str(packaged_site_packages))
-    if existing_pythonpath:
-        python_paths.append(existing_pythonpath)
-    environment["PYTHONPATH"] = os.pathsep.join(python_paths)
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("PYTHON") and key != "VIRTUAL_ENV"
+    }
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [*(str(Path(path)) for path in code_paths), str(packages)]
+    )
+    environment["PYTHONNOUSERSITE"] = "1"
     try:
         completed = subprocess.run(
             (
-                str(runtime_python),
+                str(interpreter),
+                "-s",
                 "-c",
                 script,
                 str(Path(model_path).expanduser()),
@@ -136,18 +172,23 @@ def verify_local_runtime_inference(
         )
         payload = json.loads(completed.stdout.strip().splitlines()[-1])
     except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip().splitlines()
-        suffix = f": {detail[-1]}" if detail else ""
+        detail = [
+            line for line in (exc.stderr or exc.stdout or "").strip().splitlines() if line
+        ]
+        suffix = f": {detail[-1][:300]}" if detail else ""
         raise ValueError(
-            f"signed local embedding runtime inference smoke failed{suffix}"
+            f"local embedding runtime inference smoke failed{suffix}"
         ) from exc
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, IndexError) as exc:
-        raise ValueError("signed local embedding runtime inference smoke failed") from exc
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        json.JSONDecodeError,
+        IndexError,
+    ) as exc:
+        raise ValueError("local embedding runtime inference smoke failed") from exc
     if payload != {"status": "passed", "dimensions": dimensions}:
-        raise ValueError(
-            "signed local embedding runtime returned invalid smoke metadata"
-        )
-    return payload
+        raise ValueError("local embedding runtime returned invalid smoke metadata")
+    return {**payload, "device": device}
 
 
 __all__ = [

@@ -45,10 +45,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reranker-model", default=load_model_defaults().reranker_local
     )
-    parser.add_argument(
-        "--reranker-device", choices=("cpu", "cuda", "rocm"), default="cpu"
-    )
+    # The local reranker is GPU-only; there is deliberately no CPU default.
+    parser.add_argument("--reranker-device", choices=("cuda", "rocm"), default=None)
     parser.add_argument("--reranker-runtime", type=Path)
+    parser.add_argument("--reranker-startup-timeout", type=float, default=300.0)
+    parser.add_argument("--reranker-score-timeout", type=float, default=120.0)
     parser.add_argument(
         "--idle-unload-seconds",
         type=float,
@@ -207,18 +208,26 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("local embedding token file is empty")
     reranker_factory = None
     if args.reranker_model_path is not None:
+        if args.reranker_device is None:
+            raise RuntimeError("device is required for the local reranker (cuda or rocm)")
         reranker_model_path = args.reranker_model_path
         reranker_device = args.reranker_device
         reranker_runtime = args.reranker_runtime
+        startup_timeout = args.reranker_startup_timeout
+        score_timeout = args.reranker_score_timeout
 
         def reranker_factory():
-            if reranker_runtime is not None:
-                site_packages = reranker_runtime.expanduser() / "site-packages"
-                if site_packages.is_dir() and str(site_packages) not in sys.path:
-                    sys.path.insert(0, str(site_packages))
-            from ledgermind_inference.retrieval_reranker import QwenLocalReranker
+            # The Qwen model runs in an isolated GPU worker process; this
+            # process never imports it nor puts the GPU runtime on sys.path.
+            from ...inference.reranker_worker import LocalGpuReranker
 
-            return QwenLocalReranker(reranker_model_path, reranker_device)
+            return LocalGpuReranker(
+                reranker_model_path,
+                reranker_device,
+                runtime_path=reranker_runtime,
+                startup_timeout=startup_timeout,
+                score_timeout=score_timeout,
+            )
 
     service = EmbeddingService(
         backend=backend,

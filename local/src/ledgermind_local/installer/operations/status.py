@@ -10,7 +10,9 @@ from typing import Any
 
 from ledgermind_local.runtime.supervisor import RuntimeSupervisor
 
+from ..config_writer import load_installer_config
 from ..paths import InstallerPaths
+from ..reranker.readiness import reranker_readiness
 from .common import read_update_check_cache
 from .integrations import integration_status
 
@@ -161,6 +163,11 @@ def status(*, paths: InstallerPaths) -> dict[str, Any]:
         "memory_summary": _memory_summary(paths=paths),
         "update_check": read_update_check_cache(paths),
         "integrations": integrations["integrations"],
+        "reranker": (
+            reranker_readiness(load_installer_config(paths.config_file), paths)
+            if config_exists
+            else {"status": "not_configured"}
+        ),
     }
 
 

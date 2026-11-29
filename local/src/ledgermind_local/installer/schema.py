@@ -153,6 +153,7 @@ INSTALL_CONFIG_SCHEMA: dict[str, Any] = {
                 "endpoint": {"type": "string", "format": "uri"},
                 "token": {"type": ["string", "null"]},
                 "token_env": {"type": ["string", "null"]},
+                "token_stdin": {"type": "boolean"},
                 "secret_ref": {"type": ["string", "null"]},
                 "model": {"type": "string"},
                 "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
@@ -160,13 +161,30 @@ INSTALL_CONFIG_SCHEMA: dict[str, Any] = {
         },
         "rerankerLocal": {
             "type": "object",
-            "required": ["model_path", "runtime_path"],
             "additionalProperties": False,
             "properties": {
-                "model_path": {"type": "string"},
-                "runtime_path": {"type": "string"},
-                "device": {"enum": ["cpu", "cuda", "rocm"]},
+                "catalog_id": {"type": ["string", "null"]},
+                "model_path": {"type": ["string", "null"]},
+                "model_storage_path": {"type": ["string", "null"]},
+                "runtime_id": {"type": ["string", "null"]},
+                "runtime_path": {"type": ["string", "null"]},
+                # GPU only: the local reranker never runs on CPU.
+                "device": {"enum": ["auto", "cuda", "rocm"]},
+                "startup_timeout_seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 3600,
+                },
+                "score_timeout_seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 3600,
+                },
             },
+            "anyOf": [
+                {"required": ["catalog_id"]},
+                {"required": ["model_path", "runtime_path"]},
+            ],
         },
         "integration": {
             "type": "object",
@@ -248,6 +266,8 @@ INSTALL_MANIFEST_SCHEMA: dict[str, Any] = {
         },
         "components": {"type": "object", "additionalProperties": {"type": "object"}},
         "embedding_catalog": {"type": "array"},
+        # Reranker and GPU runtime catalogs are signed under components so
+        # installers from earlier releases keep accepting new manifests.
     },
     "$defs": {
         "artifact": {
@@ -303,6 +323,8 @@ INSTALL_RESULT_SCHEMA: dict[str, Any] = {
         "profiles": {"type": "array"},
         "runtime": {"type": "object"},
         "smoke_test": {"type": "object"},
+        # Only on failed JSON results whose error carries a hint (cli.py); not required.
+        "remediation": {"type": ["string", "null"]},
     },
 }
 

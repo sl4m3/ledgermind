@@ -12,7 +12,10 @@
     "local_alias": "nvidia/nemotron-3-embed-1b-local-bf16"
   },
   "reranker": {
-    "local": "Qwen/Qwen3-Reranker-0.6B"
+    "local": "Qwen/Qwen3-Reranker-0.6B",
+    "api": "nvidia/nemotron-3.5-rerank-8b:free",
+    "api_endpoint": "https://openrouter.ai/api/v1/rerank",
+    "local_catalog_id": "qwen3-reranker-0.6b"
   },
   "resolution_decision": {
     "model": "typesafe/jev-1.14"

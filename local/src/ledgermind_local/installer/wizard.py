@@ -33,6 +33,7 @@ from .models import (
 )
 from .openrouter import OpenRouterEndpoint, list_openrouter_model_endpoints
 from .provider_profiles import GenerationProviderProfileId
+from .secret_refs import GENERATION_SECRET_REF
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -45,6 +46,9 @@ REFERENCE_EMBEDDING_DIMENSIONS = _MODEL_DEFAULTS.embedding_dimensions
 REFERENCE_LOCAL_EMBEDDING_CATALOG_ID = _MODEL_DEFAULTS.embedding_local_catalog_id
 REFERENCE_LOCAL_EMBEDDING_ALIAS = _MODEL_DEFAULTS.embedding_local_alias
 REFERENCE_RERANKER_MODEL = _MODEL_DEFAULTS.reranker_local
+REFERENCE_RERANKER_API_MODEL = _MODEL_DEFAULTS.reranker_api
+REFERENCE_RERANKER_API_ENDPOINT = _MODEL_DEFAULTS.reranker_api_endpoint
+REFERENCE_RERANKER_LOCAL_CATALOG_ID = _MODEL_DEFAULTS.reranker_local_catalog_id
 REFERENCE_RESOLUTION_DECISION_MODEL = _MODEL_DEFAULTS.resolution_decision
 
 
@@ -397,6 +401,51 @@ class _TerminalWizard:
             )
 
 
+def _prompt_reranker_api(
+    ui: _TerminalWizard,
+    *,
+    generation_endpoint: str,
+    generation_token: str | None,
+    generation_secret_ref: str | None,
+    existing_api: RerankerApiConfig | None,
+) -> RerankerApiConfig:
+    """Prompt for a hosted reranker; the generation credential may be reused."""
+
+    openrouter_reranker = generation_endpoint.rstrip("/").startswith(
+        OPENROUTER_BASE_URL.rstrip("/")
+    )
+    default_endpoint = (
+        existing_api.endpoint
+        if existing_api
+        else (REFERENCE_RERANKER_API_ENDPOINT if openrouter_reranker else None)
+    )
+    reranker_endpoint = ui.required(
+        "Reranker API operation URL", default=default_endpoint
+    )
+    reuse_token = reranker_endpoint.startswith(
+        generation_endpoint.rstrip("/")
+    ) and ui.confirm("Reuse the generation token", default=True)
+    reranker_token = None if reuse_token else ui.secret("Reranker API token")
+    default_model = (
+        existing_api.model
+        if existing_api
+        else (REFERENCE_RERANKER_API_MODEL if openrouter_reranker else None)
+    )
+    reranker_model = ui.required("Reranker model", default=default_model)
+    if reuse_token:
+        return RerankerApiConfig(
+            endpoint=reranker_endpoint,
+            token=generation_token,
+            secret_ref=generation_secret_ref,
+            model=reranker_model,
+        )
+    return RerankerApiConfig(
+        endpoint=reranker_endpoint,
+        token=reranker_token,
+        model=reranker_model,
+    )
+
+
 def build_interactive_config(
     *,
     input_fn: Callable[[str], str] = input,
@@ -409,7 +458,15 @@ def build_interactive_config(
     embedding_dimension_loader: Callable[[EmbeddingApiConfig, str], int] | None = None,
     preflight_home: Path | None = None,
     embedding_catalog: Sequence[dict[str, object]] = (),
+    reranker_catalog: Sequence[dict[str, object]] = (),
+    gpu_runtime_catalog: Sequence[dict[str, object]] = (),
 ) -> InstallerConfig:
+    from .reranker.validation import (
+        embedding_supported_devices,
+        reranker_supported_devices,
+    )
+
+    gpu_runtimes = [dict(entry) for entry in gpu_runtime_catalog]
     ui = _TerminalWizard(input_fn=input_fn, secret_fn=secret_fn, output=output)
     try:
         ui.section(0, "PREFLIGHT", "Linux host and installed agents", total=8)
@@ -688,6 +745,8 @@ def build_interactive_config(
                         embedding_dimension_loader=embedding_dimension_loader,
                         preflight_home=preflight_home,
                         embedding_catalog=embedding_catalog,
+                        reranker_catalog=reranker_catalog,
+                        gpu_runtime_catalog=gpu_runtime_catalog,
                     )
             ui.line(f"  Detected vector dimensions: {dimensions}")
             embedding = EmbeddingConfig(
@@ -703,13 +762,13 @@ def build_interactive_config(
             assert approved_local is not None
             ui.line("  Recommended: NVIDIA Nemotron-3-Embed-1B-BF16 (2048d)")
             catalog_id = str(approved_local["id"])
-            supported_devices = {
-                str(item) for item in approved_local.get("devices", [])
-            }
+            supported_devices = embedding_supported_devices(
+                dict(approved_local), gpu_runtimes
+            )
             device = ui.choose(
                 "Compute device",
                 tuple(
-                    [_Choice("auto", "Automatic", "prefer GPU, then CPU")]
+                    [_Choice("auto", "Automatic", "GPU if available, otherwise CPU")]
                     + [
                         _Choice(
                             device.kind,
@@ -734,64 +793,88 @@ def build_interactive_config(
             )
 
         ui.line("  Optional reranking improves the order of retrieved knowledge")
-        reranker_mode = ui.choose(
-            "Reranker",
+        approved_reranker_local = next(
             (
-                _Choice("disabled", "Disabled", "use deterministic Core ranking"),
-                _Choice(
-                    "api", "API", "send admitted candidates to a reranking endpoint"
-                ),
-                _Choice("local", "Local", "Qwen3 0.6B on CPU or GPU"),
+                entry
+                for entry in reranker_catalog
+                if entry.get("id") == REFERENCE_RERANKER_LOCAL_CATALOG_ID
             ),
+            None,
         )
+        available_kinds = {device.kind for device in devices if device.available}
+        reranker_gpus = [
+            kind
+            for kind in ("cuda", "rocm")
+            if kind in available_kinds
+            and approved_reranker_local is not None
+            and kind in reranker_supported_devices(dict(approved_reranker_local), gpu_runtimes)
+        ]
+        embedding_gpu: str | None = None
+        if embedding.mode == "local" and embedding.local is not None:
+            requested = embedding.local.device
+            if requested in {"cuda", "rocm"}:
+                embedding_gpu = requested
+            elif requested == "auto":
+                embedding_gpu = next(
+                    (
+                        kind
+                        for kind in ("cuda", "rocm")
+                        if kind in available_kinds and kind in supported_devices
+                    ),
+                    None,
+                )
+        reranker_choices = [
+            _Choice("disabled", "Disabled", "use deterministic Core ranking"),
+            _Choice("api", "API", "hosted reranker, e.g. Nemotron rerank on OpenRouter"),
+        ]
+        if reranker_gpus:
+            reranker_choices.append(
+                _Choice(
+                    "local",
+                    "Local GPU",
+                    "Qwen3 Reranker 0.6B on "
+                    + ", ".join(kind.upper() for kind in reranker_gpus)
+                    + "; model and GPU runtime are installed automatically",
+                )
+            )
+        elif approved_reranker_local is None:
+            ui.line("  Local reranking is unavailable: this signed release has no GPU reranker.")
+        else:
+            ui.line("  Local reranking needs an NVIDIA (CUDA) or AMD (ROCm) GPU; none detected.")
+        reranker_mode = ui.choose("Reranker", tuple(reranker_choices))
         if reranker_mode == "api":
             existing_api = existing_config.reranker.api if existing_config else None
-            reranker_endpoint = ui.required(
-                "Reranker API operation URL",
-                default=existing_api.endpoint if existing_api else None,
-            )
-            reuse_token = reranker_endpoint.startswith(
-                endpoint.rstrip("/")
-            ) and ui.confirm("Reuse the generation token", default=True)
-            reranker_token = token if reuse_token else ui.secret("Reranker API token")
-            reranker_model = ui.required(
-                "Reranker model", default=existing_api.model if existing_api else None
-            )
             reranker = RerankerConfig(
                 mode="api",
-                api=RerankerApiConfig(
-                    endpoint=reranker_endpoint,
-                    token=reranker_token,
-                    model=reranker_model,
+                api=_prompt_reranker_api(
+                    ui,
+                    generation_endpoint=endpoint,
+                    generation_token=token,
+                    generation_secret_ref=None,
+                    existing_api=existing_api,
                 ),
             )
         elif reranker_mode == "local":
-            from ledgermind_local.inference.retrieval_reranker import MODEL_REVISION
-
-            existing_local = existing_config.reranker.local if existing_config else None
-            runtime_path = ui.required(
-                "Installed reranker runtime directory",
-                default=existing_local.runtime_path if existing_local else None,
-            )
-            reranker_device = ui.choose(
-                "Reranker compute device",
-                (
-                    _Choice("cpu", "CPU"),
-                    _Choice("cuda", "NVIDIA CUDA"),
-                    _Choice("rocm", "AMD ROCm"),
-                ),
+            assert approved_reranker_local is not None
+            if embedding_gpu is not None:
+                reranker_device = embedding_gpu
+                ui.line(f"  The reranker uses the same GPU as local embeddings ({embedding_gpu.upper()}).")
+            elif len(reranker_gpus) == 1:
+                reranker_device = reranker_gpus[0]
+            else:
+                reranker_device = ui.choose(
+                    "Reranker GPU",
+                    tuple(_Choice(kind, kind.upper()) for kind in reranker_gpus),
+                )
+            ui.line(
+                "  The model (Hugging Face) and the PyTorch GPU runtime (official index)"
+                " are downloaded and verified against the signed release."
             )
             reranker = RerankerConfig(
                 mode="local",
                 local=RerankerLocalConfig(
-                    model_path=str(
-                        Path(runtime_path).expanduser()
-                        / "model"
-                        / "snapshots"
-                        / MODEL_REVISION
-                    ),
-                    runtime_path=runtime_path,
-                    device=cast(Literal["cpu", "cuda", "rocm"], reranker_device),
+                    catalog_id=str(approved_reranker_local["id"]),
+                    device=cast(Literal["auto", "cuda", "rocm"], reranker_device),
                 ),
             )
         else:
@@ -907,8 +990,8 @@ def build_interactive_config(
             )
         if reranker.mode == "local":
             ui.line(
-                f"  Reranker:    local Qwen3 0.6B on {reranker.device} "
-                f"({reranker.runtime_path})"
+                f"  Reranker:    local signed model on {reranker.device} "
+                f"({reranker.local.catalog_id if reranker.local else REFERENCE_RERANKER_LOCAL_CATALOG_ID})"
             )
         elif reranker.mode == "api" and reranker.api is not None:
             ui.line(f"  Reranker:    API · {reranker.api.model}")
@@ -950,6 +1033,8 @@ def build_interactive_config(
                 embedding_dimension_loader=embedding_dimension_loader,
                 preflight_home=preflight_home,
                 embedding_catalog=embedding_catalog,
+                reranker_catalog=reranker_catalog,
+                gpu_runtime_catalog=gpu_runtime_catalog,
             )
         if review_action == "restart":
             return build_interactive_config(
@@ -960,6 +1045,8 @@ def build_interactive_config(
                 embedding_dimension_loader=embedding_dimension_loader,
                 preflight_home=preflight_home,
                 embedding_catalog=embedding_catalog,
+                reranker_catalog=reranker_catalog,
+                gpu_runtime_catalog=gpu_runtime_catalog,
             )
 
         ui.section(7, "READY", "Provider checks run before any host changes")
@@ -1022,6 +1109,216 @@ def choose_integrations_to_connect(
     return ui.integrations(available)
 
 
+def _download_bytes(items: object) -> int | None:
+    """Total of the ``size`` fields of signed download items; None if one is unknown."""
+
+    if not isinstance(items, list):
+        return None
+    total = 0
+    for item in items:
+        size = item.get("size") if isinstance(item, dict) else None
+        if not isinstance(size, int):
+            return None
+        total += size
+    return total
+
+
+def _runtime_wheels_bytes(
+    gpu_runtimes: Sequence[dict[str, object]], runtime_id: object, device: str
+) -> int | None:
+    """Wheel bytes of the signed GPU runtime for one device; None if unknown."""
+
+    for runtime in gpu_runtimes:
+        if runtime.get("runtime_id") == runtime_id and runtime.get("device") == device:
+            return _download_bytes(runtime.get("wheels"))
+    return None
+
+
+def _size_label(total: int) -> str:
+    """A decimal size for a confirmation line, such as ``~1.2 GB``."""
+
+    if total >= 1_000_000_000:
+        return f"~{total / 1_000_000_000:.1f} GB"
+    if total >= 1_000_000:
+        return f"~{total / 1_000_000:.0f} MB"
+    return f"~{total / 1_000:.0f} KB"
+
+
+def choose_legacy_reranker(
+    config: InstallerConfig,
+    *,
+    input_fn: Callable[[str], str] = input,
+    secret_fn: Callable[[str], str] = getpass.getpass,
+    output: TextIO = sys.stderr,
+    embedding_catalog: Sequence[dict[str, object]] = (),
+    reranker_catalog: Sequence[dict[str, object]] = (),
+    gpu_runtime_catalog: Sequence[dict[str, object]] = (),
+) -> RerankerConfig:
+    """Choose the replacement for the 5.0.x CPU reranker of ``config``.
+
+    Only options this host and the signed catalogs support are offered: a local
+    GPU reranker, the API reranker, and no reranker.  Raises
+    UserCancelledError on cancel.  Nothing is written here.
+    """
+
+    from .hardware import detect_devices
+    from .reranker.validation import (
+        LEGACY_CPU_RERANKER,
+        MESSAGES,
+        embedding_supported_devices,
+        reranker_supported_devices,
+    )
+
+    gpu_runtimes = [dict(entry) for entry in gpu_runtime_catalog]
+    available = {device.kind for device in detect_devices() if device.available}
+    ui = _TerminalWizard(input_fn=input_fn, secret_fn=secret_fn, output=output)
+    ui.section(1, "RERANKER", "The 5.0.x CPU reranker is not supported", total=1)
+    ui.line(
+        ui._style(f"  {LEGACY_CPU_RERANKER}: {MESSAGES[LEGACY_CPU_RERANKER]}", "33")
+    )
+
+    approved = next(
+        (
+            entry
+            for entry in reranker_catalog
+            if entry.get("id") == REFERENCE_RERANKER_LOCAL_CATALOG_ID
+        ),
+        None,
+    )
+    reranker_gpus = [
+        kind
+        for kind in ("cuda", "rocm")
+        if kind in available
+        and approved is not None
+        and kind in reranker_supported_devices(dict(approved), gpu_runtimes)
+    ]
+    local_embedding = (
+        config.embedding.local if config.embedding.mode == "local" else None
+    )
+    embedding_gpu: str | None = None
+    if local_embedding is not None:
+        if local_embedding.device in {"cuda", "rocm"}:
+            embedding_gpu = local_embedding.device
+        elif local_embedding.device == "auto":
+            embedding_entry = next(
+                (
+                    entry
+                    for entry in embedding_catalog
+                    if entry.get("id") == local_embedding.catalog_id
+                ),
+                None,
+            )
+            supported = embedding_supported_devices(
+                dict(embedding_entry) if embedding_entry is not None else None,
+                gpu_runtimes,
+            )
+            embedding_gpu = next(
+                (
+                    kind
+                    for kind in ("cuda", "rocm")
+                    if kind in available and kind in supported
+                ),
+                None,
+            )
+    # Local GPU embeddings and a local GPU reranker must share one device.
+    gpu_kinds: list[str]
+    reranker_device: str
+    if embedding_gpu is None:
+        gpu_kinds = list(reranker_gpus)
+        reranker_device = reranker_gpus[0] if len(reranker_gpus) == 1 else "auto"
+    else:
+        gpu_kinds = [embedding_gpu] if embedding_gpu in reranker_gpus else []
+        reranker_device = embedding_gpu
+
+    choices: list[_Choice] = []
+    if gpu_kinds:
+        choices.append(
+            _Choice(
+                "local",
+                "Local GPU",
+                "Qwen3 Reranker 0.6B on "
+                + ", ".join(kind.upper() for kind in gpu_kinds)
+                + "; model and GPU runtime are installed automatically",
+            )
+        )
+    elif approved is None:
+        ui.line(
+            "  Local reranking is unavailable: this signed release has no GPU reranker."
+        )
+    elif embedding_gpu is None:
+        ui.line(
+            "  Local reranking needs an NVIDIA (CUDA) or AMD (ROCm) GPU; none detected."
+        )
+    else:
+        ui.line(
+            "  Local reranking has to use the GPU of the local embeddings "
+            f"({embedding_gpu.upper()}), which is not available here."
+        )
+    choices.append(
+        _Choice("api", "API", "hosted reranker, e.g. Nemotron rerank on OpenRouter")
+    )
+    choices.append(_Choice("disabled", "No reranker", "use deterministic Core ranking"))
+    choices.append(
+        _Choice(
+            "cancel",
+            "Cancel",
+            "keep the current configuration; nothing is changed",
+        )
+    )
+    # Every choice is summarised and confirmed; a refusal goes back to the menu.
+    while True:
+        selected = ui.choose(
+            "Choose a reranker for this release", tuple(choices), default=1
+        )
+        if selected == "cancel":
+            raise UserCancelledError("installation cancelled by user")
+        if selected == "local":
+            assert approved is not None
+            # ``auto`` only remains with two GPUs; install then resolves it to CUDA.
+            device = "cuda" if reranker_device == "auto" else reranker_device
+            model_bytes = _download_bytes(approved.get("files"))
+            runtime_bytes = _runtime_wheels_bytes(
+                gpu_runtimes, approved.get("runtime_id"), device
+            )
+            if model_bytes is None or runtime_bytes is None:
+                size = f"model and {device.upper()} runtime (size unknown)"
+            else:
+                size = (
+                    f"{_size_label(model_bytes)} model + "
+                    f"{_size_label(runtime_bytes)} {device.upper()} runtime"
+                )
+            ui.line(
+                f"  Local GPU reranker: {size} to download and verify against "
+                "the signed release."
+            )
+            if ui.confirm("Apply this reranker?", default=False):
+                return RerankerConfig(
+                    mode="local",
+                    local=RerankerLocalConfig(
+                        catalog_id=str(approved["id"]),
+                        device=cast(Literal["auto", "cuda", "rocm"], reranker_device),
+                    ),
+                )
+            continue
+        if selected == "api":
+            api = _prompt_reranker_api(
+                ui,
+                generation_endpoint=config.generation.endpoint,
+                generation_token=config.generation.token,
+                generation_secret_ref=(
+                    config.generation.secret_ref or GENERATION_SECRET_REF
+                ),
+                existing_api=None,
+            )
+            ui.line(f"  API reranker: endpoint {api.endpoint}, model {api.model}.")
+            if ui.confirm("Apply this reranker?", default=True):
+                return RerankerConfig(mode="api", api=api)
+            continue
+        ui.line("  reranker disabled; Core formula order")
+        if ui.confirm("Apply this reranker?", default=True):
+            return RerankerConfig()
+
+
 __all__ = [
     "NVIDIA_NIM_BASE_URL",
     "OPENROUTER_BASE_URL",
@@ -1031,9 +1328,13 @@ __all__ = [
     "REFERENCE_LOCAL_EMBEDDING_ALIAS",
     "REFERENCE_LOCAL_EMBEDDING_CATALOG_ID",
     "REFERENCE_NVIDIA_GENERATION_MODEL",
+    "REFERENCE_RERANKER_API_ENDPOINT",
+    "REFERENCE_RERANKER_API_MODEL",
+    "REFERENCE_RERANKER_LOCAL_CATALOG_ID",
     "REFERENCE_RERANKER_MODEL",
     "REFERENCE_RESOLUTION_DECISION_MODEL",
     "build_interactive_config",
     "choose_existing_install_action",
     "choose_integrations_to_connect",
+    "choose_legacy_reranker",
 ]

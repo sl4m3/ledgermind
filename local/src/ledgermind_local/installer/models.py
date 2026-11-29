@@ -284,6 +284,7 @@ class RerankerApiConfig(BaseModel):
     endpoint: str
     token: str | None = None
     token_env: str | None = None
+    token_stdin: bool = False
     secret_ref: str | None = None
     model: str
     timeout_seconds: float = Field(default=30.0, gt=0, le=600)
@@ -304,23 +305,59 @@ class RerankerApiConfig(BaseModel):
     def validate_model(cls, value: str) -> str:
         return _text(value, "model")
 
+    @model_validator(mode="after")
+    def validate_secret_source(self) -> RerankerApiConfig:
+        if not (self.token or self.token_env or self.token_stdin or self.secret_ref):
+            raise ValueError(
+                "reranker API requires token, token_env, token_stdin, or secret_ref"
+            )
+        if self.token and self.token_env:
+            raise ValueError("reranker API token and token_env are mutually exclusive")
+        return self
+
 
 class RerankerLocalConfig(BaseModel):
-    """Separately downloaded, signed Qwen reranker runtime."""
+    """Installer-managed local Qwen reranker running on a CUDA or ROCm GPU.
+
+    The model weights come from the signed reranker catalog and the GPU torch
+    runtime is provisioned at install time from the signed GPU runtime catalog.
+    ``device="cpu"`` is still *parsed* so that legacy configurations stay
+    readable for ``uninstall``/``export-config``; every operation that would run
+    the reranker rejects it through ``installer.reranker.validation``.
+    """
 
     model_config = ConfigDict(extra="forbid")
-    model_path: str
-    runtime_path: str
-    device: Literal["cpu", "cuda", "rocm"] = "cpu"
+    catalog_id: str | None = None
+    model_path: str | None = None
+    model_storage_path: str | None = None
+    runtime_id: str | None = None
+    runtime_path: str | None = None
+    device: Literal["auto", "cpu", "cuda", "rocm"] = "auto"
+    startup_timeout_seconds: float = Field(default=300.0, gt=0, le=3_600)
+    score_timeout_seconds: float = Field(default=120.0, gt=0, le=3_600)
 
-    @field_validator("model_path", "runtime_path")
+    @field_validator(
+        "catalog_id", "model_path", "model_storage_path", "runtime_id", "runtime_path"
+    )
     @classmethod
-    def validate_paths(cls, value: str, info: object) -> str:
+    def validate_optional_text(cls, value: str | None, info: object) -> str | None:
+        if value is None:
+            return None
         return _text(value, getattr(info, "field_name", "path"))
+
+    @model_validator(mode="after")
+    def validate_source(self) -> RerankerLocalConfig:
+        managed = self.catalog_id is not None
+        explicit = self.model_path is not None and self.runtime_path is not None
+        if not managed and not explicit:
+            raise ValueError(
+                "reranker.local requires either catalog_id or both model_path and runtime_path"
+            )
+        return self
 
 
 class RerankerConfig(BaseModel):
-    """Retrieval reranker: disabled, remote API, or local CPU/GPU."""
+    """Retrieval reranker: disabled, remote API, or local GPU (CUDA/ROCm)."""
 
     model_config = ConfigDict(extra="forbid")
     mode: Literal["disabled", "api", "local"] = "disabled"
@@ -370,8 +407,10 @@ class RerankerConfig(BaseModel):
         return self.local.runtime_path if self.local is not None else None
 
     @property
-    def device(self) -> Literal["cpu", "cuda", "rocm"]:
-        return self.local.device if self.local is not None else "cpu"
+    def device(self) -> Literal["auto", "cpu", "cuda", "rocm"] | None:
+        """Configured local device; ``auto`` until install resolves it."""
+
+        return self.local.device if self.local is not None else None
 
 
 class RuntimeConfig(BaseModel):

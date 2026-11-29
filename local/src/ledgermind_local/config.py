@@ -17,6 +17,8 @@ from pydantic import (
     model_validator,
 )
 
+from ledgermind_local.constants import LOCAL_RERANKER_ENDPOINT
+
 CURRENT_CONFIG_VERSION = 2
 _LANGUAGE_TAG = re.compile(r"^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8})*$")
 
@@ -47,32 +49,62 @@ class RerankerConfig(BaseModel):
     mode: Literal["disabled", "api", "local"] = "disabled"
     model_path: str | None = None
     runtime_path: str | None = None
-    device: Literal["cpu", "cuda", "rocm"] = "cpu"
+    # The in-process local reranker is GPU-only.  Installed releases run it in
+    # the local model service and project it here as ``mode="api"``.
+    device: Literal["cuda", "rocm"] | None = None
     endpoint: str | None = None
     model: str | None = None
     secret_ref: str | None = None
     timeout_seconds: float = Field(default=30.0, gt=0, le=600)
+    startup_timeout_seconds: float = Field(default=300.0, gt=0, le=3_600)
+    score_timeout_seconds: float = Field(default=120.0, gt=0, le=3_600)
     soft_budget: int = Field(default=4096, ge=1)
     selection_policy: Literal["adaptive_k", "hybrid"] = "adaptive_k"
     # Candidate selection is semantic when a reranker exists; formula is kept
     # as an explicit diagnostic/A-B override and for installs without a
     # reranker.
     candidate_policy: Literal["semantic", "formula"] = "semantic"
+    # Set only while loading the 5.0.x local CPU projection, which runs exactly
+    # as mode="disabled".  Diagnostic only: never read from input or written back.
+    legacy_cpu_reranker: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="before")
     @classmethod
     def migrate_local_only_config(cls, value: object) -> object:
-        if not isinstance(value, dict) or "enabled" not in value:
+        if not isinstance(value, dict):
             return value
         data = dict(value)
-        enabled = bool(data.pop("enabled", False))
-        data.setdefault("mode", "local" if enabled else "disabled")
+        data.pop("legacy_cpu_reranker", None)
+        if "enabled" in data:
+            enabled = bool(data.pop("enabled", False))
+            data.setdefault("mode", "local" if enabled else "disabled")
+        # 5.0.x projected the removed local CPU reranker as an API reranker on the
+        # local model service.  Keep no endpoint, model or secret from it, so the
+        # runtime cannot call that service and behaves exactly like disabled.
+        if (
+            data.get("mode") == "api"
+            and data.get("device") == "cpu"
+            and data.get("endpoint") == LOCAL_RERANKER_ENDPOINT
+        ):
+            return {"mode": "disabled", "legacy_cpu_reranker": True}
+        # Configurations written by 5.0.x always carried device="cpu", even for
+        # disabled and API rerankers.  The value is meaningless there; drop it
+        # so existing local-config.json files keep loading.
+        if data.get("device") == "cpu" and data.get("mode", "disabled") != "local":
+            data.pop("device")
+        if data.get("device") == "cpu":
+            raise ValueError(
+                "LEGACY_CPU_RERANKER: reranker device=cpu is not supported; switch "
+                "to cuda/rocm or set reranker.mode=disabled"
+            )
         return data
 
     @model_validator(mode="after")
     def validate_mode(self) -> RerankerConfig:
         if self.mode == "local" and (not self.model_path or not self.runtime_path):
             raise ValueError("local reranker requires model_path and runtime_path")
+        if self.mode == "local" and self.device is None:
+            raise ValueError("local reranker requires a cuda or rocm device")
         if self.mode == "api" and (
             not self.endpoint or not self.model or not self.secret_ref
         ):

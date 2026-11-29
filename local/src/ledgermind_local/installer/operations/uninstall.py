@@ -17,6 +17,7 @@ from ..secret_refs import (
     GENERATION_SECRET_REF,
     LEGACY_EMBEDDING_SECRET_REF,
     LEGACY_GENERATION_SECRET_REF,
+    RERANKER_SECRET_REF,
 )
 from ..targets.base import AdapterContext
 from ..targets.registry import get_target_adapter
@@ -95,6 +96,7 @@ def uninstall(
     if purge_data:
         shutil.rmtree(paths.memory_data_dir, ignore_errors=True)
         shutil.rmtree(paths.models_dir, ignore_errors=True)
+        shutil.rmtree(paths.data_dir / "gpu-runtimes", ignore_errors=True)
         shutil.rmtree(paths.integrations_dir, ignore_errors=True)
         if config is not None and config.memory_data_path:
             custom_memory = Path(config.memory_data_path).expanduser()
@@ -107,6 +109,7 @@ def uninstall(
             EMBEDDING_SECRET_REF,
             LEGACY_GENERATION_SECRET_REF,
             LEGACY_EMBEDDING_SECRET_REF,
+            RERANKER_SECRET_REF,
         ):
             backend.delete(secret_ref)
         shutil.rmtree(paths.config_dir, ignore_errors=True)

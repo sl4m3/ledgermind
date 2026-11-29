@@ -6,11 +6,19 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..config_writer import select_secret_backend, write_installer_config
+from ..config_writer import (
+    resolve_reranker_token,
+    select_secret_backend,
+    write_installer_config,
+)
 from ..models import InstallerConfig
 from ..paths import InstallerPaths
 from ..permissions import assert_private
-from ..profiles.probes import probe_embedding_api, probe_generation
+from ..profiles.probes import (
+    probe_embedding_api,
+    probe_generation,
+    probe_reranker_api,
+)
 from ..secret_refs import (
     EMBEDDING_SECRET_REF,
     GENERATION_SECRET_REF,
@@ -64,6 +72,12 @@ def import_config(
             if token:
                 probes["embedding"] = probe_embedding_api(
                     config.embedding.api, token=token
+                )
+        if config.reranker.mode == "api" and config.reranker.api is not None:
+            token = resolve_reranker_token(config, paths)
+            if token:
+                probes["reranker"] = probe_reranker_api(
+                    config.reranker.api, token=token
                 )
     metadata = write_installer_config(config, paths)
     if delete_after_import:

@@ -17,7 +17,11 @@ SCRIPT = ROOT / "scripts" / "release-local.py"
 class LocalReleaseScriptTests(unittest.TestCase):
     def _head(self) -> tuple[str, int]:
         commit = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
         timestamp = int(
             subprocess.run(
@@ -83,7 +87,13 @@ class LocalReleaseScriptTests(unittest.TestCase):
     def test_verify_rejects_missing_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "verify", "--manifest", str(Path(temporary) / "missing.json")],
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "verify",
+                    "--manifest",
+                    str(Path(temporary) / "missing.json"),
+                ],
                 cwd=ROOT,
                 check=False,
                 capture_output=True,
@@ -103,7 +113,9 @@ class LocalReleaseScriptTests(unittest.TestCase):
         with (ROOT / "pyproject.toml").open("rb") as handle:
             project = tomllib.load(handle)["project"]
         self.assertNotIn("v" + "4", project["description"])
-        self.assertEqual(project["scripts"], {"ledgermind": "ledgermind_local.cli:main"})
+        self.assertEqual(
+            project["scripts"], {"ledgermind": "ledgermind_local.cli:main"}
+        )
 
     def test_verify_accepts_manifest_with_matching_artifact(self) -> None:
         commit, timestamp = self._head()
@@ -165,6 +177,47 @@ class LocalReleaseScriptTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 2)
         self.assertIn("schema version", result.stderr)
+
+
+def test_local_gpu_release_catalogs_are_generated_and_consistent() -> None:
+    reranker = json.loads((ROOT / "release" / "reranker-catalog.json").read_text("utf-8"))
+    gpu = json.loads((ROOT / "release" / "gpu-runtime-catalog.json").read_text("utf-8"))
+    assert "_release_template" not in reranker
+    model = reranker["models"][0]
+    assert model["upstream_revision"] == "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+    assert model["devices"] == ["cuda", "rocm"]
+    assert "runtime_sha256" not in model
+    names = {record["name"].split("/", 2)[2] for record in model["files"]}
+    assert len(names) == 14 and "model.safetensors" in names
+    assert not any(name.startswith(".cache/") for name in names)
+    runtimes = {(item["runtime_id"], item["device"]) for item in gpu["runtimes"]}
+    assert {(model["runtime_id"], "cuda"), (model["runtime_id"], "rocm")} <= runtimes
+    for runtime in gpu["runtimes"]:
+        assert runtime["python_tag"] == "cp312"
+        assert all(len(wheel["sha256"]) == 64 and wheel["size"] > 0 for wheel in runtime["wheels"])
+    embedding = json.loads((ROOT / "release" / "embedding-catalog.json").read_text("utf-8"))
+    nemotron = embedding["models"][0]
+    # Old installers read ``devices`` during `ledgermind update`: it must list
+    # only runtimes physically in the bundle.
+    assert nemotron["devices"] == ["cpu"]
+    assert nemotron["gpu_runtime_id"] == model["runtime_id"]
+    for name in ("verify-reranker-catalog.py", "build-gpu-runtime-catalog.py"):
+        script = ROOT / "scripts" / name
+        result = subprocess.run(
+            [sys.executable, str(script), "--help"],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    for retired in (
+        "build-reranker-runtime.py",
+        "install-reranker-runtime.py",
+        "sign-reranker-runtime.py",
+        "smoke-reranker-runtime.py",
+    ):
+        assert not (ROOT / "scripts" / retired).exists(), retired
 
 
 if __name__ == "__main__":

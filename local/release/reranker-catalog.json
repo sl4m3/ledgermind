@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "qwen3-reranker-0.6b",
+      "upstream_model": "Qwen/Qwen3-Reranker-0.6B",
+      "upstream_revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+      "license": "Apache-2.0",
+      "devices": [
+        "cuda",
+        "rocm"
+      ],
+      "runtime_id": "torch-gpu",
+      "snapshot_path": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473",
+      "files": [
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/.gitattributes",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/.gitattributes",
+          "size": 1570,
+          "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/1_LogitScore/config.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/1_LogitScore/config.json",
+          "size": 57,
+          "sha256": "73e3156450564d8a98b7e47bcf5aace0f29600828b51937da545571e84db3ff3"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/README.md",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/README.md",
+          "size": 14742,
+          "sha256": "5bba8c734f6dd3ae48317b4139317e45a7fce48fc55e15670b23a0dd15492ab6"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/chat_template.jinja",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/chat_template.jinja",
+          "size": 741,
+          "sha256": "6f682162495ec5b39fd9005c01b6aa2a74669379fe967039f1e2cbbe8752369d"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/config.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/config.json",
+          "size": 727,
+          "sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/config_sentence_transformers.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/config_sentence_transformers.json",
+          "size": 325,
+          "sha256": "6a153d6696f78fd588c1c728967f0b773ea869d3c6028f151ce71ebe49140762"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/generation_config.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/generation_config.json",
+          "size": 214,
+          "sha256": "81051cd3f6e77013827148d0b8a6ead93f8ac390d5ab805f849199f0af6a08db"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/merges.txt",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/merges.txt",
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/model.safetensors",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/model.safetensors",
+          "size": 1191588280,
+          "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/modules.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/modules.json",
+          "size": 280,
+          "sha256": "6f13b6b4a89e577b591b2077bca40c67c26541a6740a8809267cb474f90806a9"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/sentence_bert_config.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/sentence_bert_config.json",
+          "size": 362,
+          "sha256": "3234ebd224d492cbe8d55d5ec80a3f408451c4db3005bafb64fe1c51c763e01e"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer.json",
+          "size": 11422654,
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer_config.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/tokenizer_config.json",
+          "size": 9706,
+          "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+        },
+        {
+          "name": "snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473/vocab.json",
+          "url": "https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/vocab.json",
+          "size": 2776833,
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+        }
+      ]
+    }
+  ]
+}

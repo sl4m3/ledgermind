@@ -60,11 +60,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
     payload: object | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    body = (
-        json.dumps(payload).encode("utf-8")
-        if payload is not None
-        else None
-    )
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = dict(headers or {})
     if body is not None:
         req_headers.setdefault("Content-Type", "application/json")
@@ -86,51 +82,37 @@ def test_should_use_web_ui_respects_flags_and_environment(
     monkeypatch.delenv("SSH_TTY", raising=False)
 
     assert (
-        web_wizard.should_use_web_ui(
-            "web", json_output=False, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("web", json_output=False, non_interactive=False)
         is True
     )
     assert (
-        web_wizard.should_use_web_ui(
-            "cli", json_output=False, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("cli", json_output=False, non_interactive=False)
         is False
     )
     assert (
-        web_wizard.should_use_web_ui(
-            "web", json_output=True, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("web", json_output=True, non_interactive=False)
         is False
     )
     assert (
-        web_wizard.should_use_web_ui(
-            "web", json_output=False, non_interactive=True
-        )
+        web_wizard.should_use_web_ui("web", json_output=False, non_interactive=True)
         is False
     )
 
     monkeypatch.setattr(web_wizard.sys.stderr, "isatty", lambda: True)
     assert (
-        web_wizard.should_use_web_ui(
-            "auto", json_output=False, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("auto", json_output=False, non_interactive=False)
         is True
     )
 
     monkeypatch.setenv("SSH_TTY", "/dev/pts/1")
     assert (
-        web_wizard.should_use_web_ui(
-            "auto", json_output=False, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("auto", json_output=False, non_interactive=False)
         is False
     )
 
     monkeypatch.setenv("LEDGERMIND_INSTALLER_UI", "web")
     assert (
-        web_wizard.should_use_web_ui(
-            "auto", json_output=False, non_interactive=False
-        )
+        web_wizard.should_use_web_ui("auto", json_output=False, non_interactive=False)
         is True
     )
 
@@ -171,9 +153,7 @@ def test_web_wizard_enforces_token_and_completes_install(
 
     captured: dict[str, Any] = {}
 
-    def fake_install(
-        config: InstallerConfig, progress: Any
-    ) -> dict[str, Any]:
+    def fake_install(config: InstallerConfig, progress: Any) -> dict[str, Any]:
         progress("providers", "Checking providers")
         progress("complete", "Done")
         captured["config"] = config
@@ -277,12 +257,158 @@ def test_web_wizard_enforces_token_and_completes_install(
         server.server_close()
 
 
+def test_web_preflight_exposes_signed_reranker_defaults_without_path_field(
+    tmp_path: Path,
+) -> None:
+    entry = {
+        "id": "qwen3-reranker-0.6b",
+        "devices": ["cpu"],
+        "runtime_id": "qwen3-reranker",
+    }
+    server, url, state = web_wizard.start_web_wizard_server(
+        install_callback=lambda _config, _progress: {"status": "success"},
+        preflight_home=tmp_path,
+        reranker_catalog=(entry,),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url, token = url.split("/?token=")
+        headers = {"X-LedgerMind-Setup-Token": token}
+        code, preflight = _http_json(base_url + "/api/preflight", headers=headers)
+        assert code == 200
+        assert preflight["reranker_catalog"] == [entry]
+        assert preflight["local_reranker_entry"] == entry
+        assert preflight["reranker_api"] == "nvidia/nemotron-3.5-rerank-8b:free"
+        assert (
+            preflight["reranker_api_endpoint"] == "https://openrouter.ai/api/v1/rerank"
+        )
+        assert preflight["reranker_local_catalog_id"] == "qwen3-reranker-0.6b"
+        assert preflight["defaults"]["reranker_api"] == preflight["reranker_api"]
+
+        with urlopen(url, timeout=5) as response:
+            html = response.read().decode("utf-8")
+        assert "reranker-runtime-path" not in html
+        assert "reranker-device" not in html
+        assert "catalog_id" in html
+        assert "RerankerLocalConfig" not in html
+    finally:
+        state.done_event.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_install_reuses_generation_token_for_openrouter_reranker(
+    tmp_path: Path,
+) -> None:
+    payload = _api_payload()
+    payload["generation"]["endpoint"] = "https://openrouter.ai/api/v1"
+    payload["reranker"] = {
+        "mode": "api",
+        "api": {
+            "endpoint": "https://openrouter.ai/api/v1/rerank",
+            "model": "nvidia/nemotron-3.5-rerank-8b:free",
+            "token": "",
+        },
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_install(config: InstallerConfig, _progress: Any) -> dict[str, Any]:
+        captured["config"] = config
+        return {"status": "success"}
+
+    server, url, state = web_wizard.start_web_wizard_server(
+        install_callback=fake_install, preflight_home=tmp_path
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url, token = url.split("/?token=")
+        headers = {"X-LedgerMind-Setup-Token": token}
+        code, accepted = _http_json(
+            base_url + "/api/install",
+            method="POST",
+            headers=headers,
+            payload=payload,
+        )
+        assert code == 202, accepted
+        final: dict[str, Any] = {}
+        for _ in range(40):
+            _, final = _http_json(base_url + "/api/status", headers=headers)
+            if final.get("status") in {"success", "failed"}:
+                break
+            time.sleep(0.05)
+        assert final["status"] == "success", final
+
+        config = captured["config"]
+        assert config.reranker.mode == "api"
+        assert config.reranker.api is not None
+        assert config.reranker.api.token == "gen-secret"
+
+        from ledgermind_local.installer.config_writer import (
+            select_secret_backend,
+            write_installer_config,
+        )
+
+        paths = InstallerPaths(home_override=tmp_path)
+        write_installer_config(config, paths)
+        assert "gen-secret" not in paths.config_file.read_text(encoding="utf-8")
+        assert select_secret_backend(paths).get("reranker-api") == "gen-secret"
+    finally:
+        state.done_event.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_payload_accepts_local_cuda_embedding_without_reranker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ledgermind_local.installer import hardware
+    from ledgermind_local.installer.reranker import validation
+
+    detected = (
+        hardware.Device("cpu", True, "test cpu"),
+        hardware.Device("cuda", True, "test cuda"),
+    )
+    monkeypatch.setattr(validation, "detect_devices", lambda: detected)
+    body = _api_payload()
+    body["embedding"] = {
+        "mode": "local",
+        "local": {
+            "catalog_id": "nemotron-3-embed-1b-bf16",
+            "device": "cuda",
+            "runtime_id": "sentence-transformers-nemotron",
+            "runtime_path": "/runtime/torch-gpu/cuda",
+            "dimensions": 2048,
+        },
+    }
+    body["reranker"] = {"mode": "disabled"}
+
+    config, resolved = web_wizard.validate_install_payload(
+        body,
+        embedding_catalog=[
+            {
+                "id": "nemotron-3-embed-1b-bf16",
+                "devices": ["cpu"],
+                "runtime_id": "sentence-transformers-nemotron",
+                "gpu_devices": ["cuda", "rocm"],
+                "gpu_runtime_id": "torch-gpu",
+            }
+        ],
+        reranker_catalog=[],
+        gpu_runtime_catalog=[{"runtime_id": "torch-gpu", "device": "cuda"}],
+    )
+
+    assert config.embedding.local is not None
+    assert config.embedding.local.device == "cuda"
+    assert config.reranker.mode == "disabled"
+    assert resolved.as_dict() == {"embedding": "cuda", "reranker": None}
+
+
 def test_web_wizard_allows_retry_after_provider_failure(tmp_path: Path) -> None:
     attempts = 0
 
-    def flaky_install(
-        config: InstallerConfig, progress: Any
-    ) -> dict[str, Any]:
+    def flaky_install(config: InstallerConfig, progress: Any) -> dict[str, Any]:
         nonlocal attempts
         attempts += 1
         progress("providers", "Checking providers")
@@ -390,6 +516,7 @@ def test_cli_routes_to_web_or_cli_explicitly(
                     ),
                 ),
             ),
+            None,
             None,
             None,
         ),

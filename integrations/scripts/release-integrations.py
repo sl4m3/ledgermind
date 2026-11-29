@@ -86,6 +86,7 @@ _GENERATED_DIR_NAMES = {
 }
 _GENERATED_FILE_SUFFIXES = {".pyc", ".pyo"}
 _GENERATED_FILE_NAMES = {".coverage"}
+_SKIPPED_WALK_DIRS = {".git", ".venv", "venv", "env", "ENV", "node_modules"}
 _FORBIDDEN_WHEEL_COMPONENTS = _GENERATED_DIR_NAMES | {"tests", "plans", "audits"}
 _FORBIDDEN_SECRET_NAMES = {
     ".env",
@@ -166,14 +167,25 @@ def _project_name_version(project: Path) -> tuple[str, str]:
     return name, version
 
 
+def _walk_checkout(root: Path):
+    """Walk the checkout, never descending into Git metadata or virtualenvs.
+
+    ROOT is the repository root, which also holds developer virtualenvs such as
+    ``.venv`` and ``local/.venv``.  Their packages legitimately contain
+    directories named ``build`` or ``dist`` (``pip._internal.operations.build``,
+    the PyPA ``build`` package), so cleaning inside them breaks the release
+    toolchain itself.
+    """
+
+    for current, directories, files in os.walk(root, topdown=True):
+        directories[:] = [name for name in directories if name not in _SKIPPED_WALK_DIRS]
+        yield Path(current), directories, files
+
+
 def _cleanup_generated(root: Path) -> None:
     """Remove only known build/test artifacts, never arbitrary user files."""
 
-    for current, directories, files in os.walk(root, topdown=True):
-        current_path = Path(current)
-        if ".git" in current_path.parts:
-            directories[:] = []
-            continue
+    for current_path, directories, files in _walk_checkout(root):
         kept: list[str] = []
         for name in directories:
             path = current_path / name
@@ -190,11 +202,7 @@ def _cleanup_generated(root: Path) -> None:
 
 def _assert_no_generated(root: Path) -> None:
     found: list[str] = []
-    for current, directories, files in os.walk(root):
-        current_path = Path(current)
-        if ".git" in current_path.parts:
-            directories[:] = []
-            continue
+    for current_path, directories, files in _walk_checkout(root):
         for name in directories:
             if name in _GENERATED_DIR_NAMES or name.endswith(".egg-info"):
                 found.append(str(current_path / name))

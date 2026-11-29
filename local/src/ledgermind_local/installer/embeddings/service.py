@@ -749,6 +749,11 @@ class EmbeddingService:
         self._thread = None
         if thread is not None:
             thread.join(timeout=2.0)
+        # Deterministically stop the GPU reranker worker and free the model.
+        try:
+            self.unload_idle(force=True)
+        except Exception:  # noqa: BLE001, S110 - shutdown is best effort
+            pass
 
 
 __all__ = ["BackendUnavailable", "EmbeddingService", "RequestTooLarge"]

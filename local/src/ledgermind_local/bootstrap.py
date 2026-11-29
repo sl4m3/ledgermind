@@ -26,6 +26,11 @@ from ledgermind_inference.semantic_contract import configured_resolution_pipelin
 from ledgermind_inference.strict import STRICT_JSON_SCHEMA_MODE
 
 from ledgermind_local.config import CURRENT_CONFIG_VERSION, LocalConfig, WorkerConfig
+from ledgermind_local.constants import (
+    LEGACY_CPU_RERANKER_CODE,
+    LEGACY_CPU_RERANKER_MESSAGE,
+    LEGACY_CPU_RERANKER_REMEDIATION,
+)
 from ledgermind_local.core_gateway import (
     CoreGateway,
     ProcessCoreGateway,
@@ -320,6 +325,7 @@ class LocalRuntime:
         self._object_facet_bootstrap_pending = False
         self._last_core_activity_snapshot: dict[str, object] | None = None
         self._last_automatic_recovery_at = 0.0
+        self._legacy_cpu_reranker_logged = False
 
     @property
     def started(self) -> bool:
@@ -536,12 +542,21 @@ class LocalRuntime:
     @property
     def retrieval_reranker(self) -> Any | None:
         """Create the configured scorer lazily; disabled installs stay Core-only."""
+        if self.config.reranker.legacy_cpu_reranker:
+            # The removed CPU reranker is never constructed and its endpoint is
+            # never called; retrieval runs exactly as with reranker.mode=disabled.
+            if not self._legacy_cpu_reranker_logged:
+                self._legacy_cpu_reranker_logged = True
+                logger.warning(
+                    "%s: %s; continuing without a reranker. Remediation: %s",
+                    LEGACY_CPU_RERANKER_CODE,
+                    LEGACY_CPU_RERANKER_MESSAGE,
+                    LEGACY_CPU_RERANKER_REMEDIATION,
+                )
+            return None
         if not self.config.reranker.enabled:
             return None
-        from ledgermind_local.inference.retrieval_reranker import (
-            ApiReranker,
-            QwenWorkerReranker,
-        )
+        from ledgermind_local.inference.retrieval_reranker import ApiReranker
 
         scorer = getattr(self, "_retrieval_reranker", None)
         if scorer is None:
@@ -549,18 +564,34 @@ class LocalRuntime:
                 self.config.reranker.mode == "local"
                 and not self.config.reranker.endpoint
             ):
-                scorer = QwenWorkerReranker(
+                from ledgermind_local.inference.reranker_worker import LocalGpuReranker
+
+                # Explicit timeouts: a wedged GPU worker must fail open to Core
+                # ranking instead of blocking retrieval forever.
+                scorer = LocalGpuReranker(
                     str(self.config.reranker.model_path),
-                    self.config.reranker.device,
+                    str(self.config.reranker.device),
                     runtime_path=self.config.reranker.runtime_path,
+                    startup_timeout=self.config.reranker.startup_timeout_seconds,
+                    score_timeout=self.config.reranker.score_timeout_seconds,
                 )
             else:
                 secret_ref = self.config.reranker.secret_ref or "embedding-local"
                 token = SecretStore(self.config.inference_secrets_path).get(secret_ref)
+                defaults = load_model_defaults()
+                endpoint = (
+                    self.config.reranker.endpoint or defaults.reranker_api_endpoint
+                )
+                openrouter_base = defaults.reranker_api_endpoint.rsplit("/rerank", 1)[0]
+                fallback_model = (
+                    defaults.reranker_api
+                    if endpoint.rstrip("/").startswith(openrouter_base.rstrip("/"))
+                    else defaults.reranker_local
+                )
                 scorer = ApiReranker(
-                    self.config.reranker.endpoint or "http://127.0.0.1:8767/rerank",
+                    endpoint,
                     token,
-                    self.config.reranker.model or load_model_defaults().reranker_local,
+                    self.config.reranker.model or fallback_model,
                     timeout_seconds=self.config.reranker.timeout_seconds,
                 )
             self._retrieval_reranker = scorer
@@ -2164,8 +2195,10 @@ def initialize_local_layout(
     elif config is None:
         cfg = LocalConfig.from_file(config_path)
         # Persist the canonical schema after loading any legacy config so a
-        # later startup never reintroduces the removed isolation flag.
-        _atomic_write_text(config_path, cfg.to_json(), mode=0o600)
+        # later startup never reintroduces the removed isolation flag.  A legacy
+        # CPU reranker projection stays as written: it is fixed by reconfiguring.
+        if not cfg.reranker.legacy_cpu_reranker:
+            _atomic_write_text(config_path, cfg.to_json(), mode=0o600)
     else:
         cfg = config
 

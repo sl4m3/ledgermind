@@ -33,6 +33,9 @@ class ModelDefaults:
     embedding_local_catalog_id: str
     embedding_local_alias: str
     reranker_local: str
+    reranker_api: str
+    reranker_api_endpoint: str
+    reranker_local_catalog_id: str
     resolution_decision: str
 
 
@@ -112,6 +115,11 @@ def load_model_defaults() -> ModelDefaults:
         ),
         embedding_local_alias=_text(embedding, "local_alias", "embedding.local_alias"),
         reranker_local=_text(reranker, "local", "reranker.local"),
+        reranker_api=_text(reranker, "api", "reranker.api"),
+        reranker_api_endpoint=_text(reranker, "api_endpoint", "reranker.api_endpoint"),
+        reranker_local_catalog_id=_text(
+            reranker, "local_catalog_id", "reranker.local_catalog_id"
+        ),
         resolution_decision=_text(decision, "model", "resolution_decision.model"),
     )
 

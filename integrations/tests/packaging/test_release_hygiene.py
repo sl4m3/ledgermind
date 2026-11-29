@@ -194,6 +194,33 @@ class IntegrationsReleaseScriptTests(unittest.TestCase):
             result.stderr,
         )
 
+    def test_cleanup_never_touches_virtualenv_packages(self) -> None:
+        # Regression: the 5.0.5 build removed pip._internal.operations.build and
+        # the PyPA build package from the checkout's .venv directories.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("release_integrations", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            protected = (
+                root / ".venv" / "lib" / "python3.13" / "site-packages" / "pip"
+                / "_internal" / "operations" / "build" / "metadata.py",
+                root / "local" / ".venv" / "lib" / "python3.13" / "site-packages"
+                / "build" / "__init__.py",
+            )
+            generated = (root / "integrations" / "build" / "lib" / "module.py",)
+            for path in (*protected, *generated):
+                path.parent.mkdir(parents=True)
+                path.write_text("x\n", encoding="utf-8")
+            module._cleanup_generated(root)
+            module._assert_no_generated(root)
+            for path in protected:
+                self.assertTrue(path.is_file(), path)
+            self.assertFalse((root / "integrations" / "build").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

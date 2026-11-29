@@ -7,7 +7,9 @@ processing; Local performs only technical generic execution tasks.
 
 New-task composition is `memory_write_v5` with a required native decision
 profile; the design notes ship with the private platform repository. Frozen old tasks keep compatible readers; old experiment
-flags are not new-task modes. This branch does not reconfigure existing installations.
+flags are not new-task modes. Existing installations are not reconfigured, except
+for one case: for a legacy 5.0.x CPU reranker, `ledgermind update` in a terminal
+offers a replacement and applies it only after the user explicitly picks one.
 
 ## Trust boundaries and data ownership
 
@@ -110,9 +112,18 @@ pytest -q
 
 ## Optional retrieval reranker
 
-The setup wizard offers three explicit modes: disabled, API, or local. Existing
-installations migrate to disabled/Core ranking unless they had already enabled
-the local runtime. When enabled, Core first supplies up to 32 eligible
+The setup wizard offers disabled, API, or an installer-managed local reranker.
+The global default stays `disabled`; existing installations are never silently
+enabled. Legacy configs with an explicit `model_path` + `runtime_path` are
+accepted only with a GPU device (`cuda` or `rocm`). A 5.0.x CPU reranker
+(`device: "cpu"`, or `auto` without `catalog_id`) is not supported, and no
+config is migrated automatically: the runtime starts without a reranker and logs
+`LEGACY_CPU_RERANKER` with the fix. The next `ledgermind update` run in a
+terminal shows a menu (Local GPU, API, No reranker, Cancel) and applies the
+choice only after the user picks an option. Local GPU is listed only when a
+supported GPU is found; No reranker is always listed. The rules are described
+in the installation section below.
+When enabled, Core first supplies up to 32 eligible
 candidates and the selected reranker reorders only those candidates. By default,
 Adaptive-k selects the prefix before the largest adjacent reranker-score drop
 (ties choose the earlier boundary; flat scores retain the pool). Whole items
@@ -164,18 +175,59 @@ this delivery mechanism. A Cloud proxy backed by Local uses the same path;
 native PostgreSQL already records usage with an incremental idempotent SQL
 statement and is not converted to a Local outbox by this change.
 
-The reranker runtime is a separate downloadable, signed archive, not part of
-the main platform bundle. Download its `.tar.zst`, `.json`, and `.sig` files
-together. Install with `scripts/install-reranker-runtime.py`, passing the
-installed release's `signatures/manifest.pub` as `--trusted-public-key` and a
-new private `--destination`. The installer verifies the signature, archive
-size and SHA-256 before extraction, and rejects unsafe archive members. Set
-`reranker.runtime_path` to that destination and `reranker.model_path` to its
-`model/snapshots/<pinned-revision>` directory. Use
-`scripts/smoke-reranker-runtime.py` for an offline inference check. Source
-installs can instead use `pip install -e '.[reranker]'`. Inference never calls a
-model provider or downloads files in local mode; the main Local service does
-not import PyTorch. The wizard exposes CPU, NVIDIA CUDA, and AMD ROCm choices.
+The local reranker is installed completely by the installer and runs **only on
+a GPU** (NVIDIA CUDA or AMD ROCm); without a GPU choose the API reranker. The
+signed `install-manifest.json` carries `components.reranker_catalog` (the 14
+files of `Qwen/Qwen3-Reranker-0.6B` at revision
+`e61197ed45024b0ed8a2d74b80b4d909f1255473`, each with size and SHA-256) and
+`components.gpu_runtime_catalog` (exact CUDA/ROCm wheel sets with SHA-256). The
+installer downloads the model from Hugging Face, installs the shared GPU runtime
+into `data_dir/gpu-runtimes/<runtime_id>/<device>` with
+`pip --no-index --no-deps --require-hashes`, smoke-tests both on the GPU, and
+records the computed paths. Local GPU embeddings use the same runtime.
+Embeddings and the reranker are independent. Embeddings are required and run
+through the API, on the local CPU, or on a local GPU; the reranker is optional
+(disabled, API, or local GPU) with any embeddings. The only constraint is that
+local GPU embeddings and a local GPU reranker use the same device: mixed
+CUDA/ROCm devices are rejected with a code (`MIXED_GPU_DEVICES`), and a local
+reranker without a GPU is rejected with `NO_GPU`.
+`install` rejects them after fetching the signed manifest, before any model,
+runtime or bundle download. `update` rejects an invalid configuration before any
+download. After reading the target release's signed manifest, and before the
+bundle download or the runtime stop, it checks that the release supports the
+configured local reranker (`UNSUPPORTED_RELEASE_RERANKER`), that a GPU is present
+for it (`NO_GPU`), that the configured local embedding device is available and
+supported by the release, and that the host meets the release's minimum glibc.
+`repair` refuses before changing files.
+
+A legacy CPU configuration (`LEGACY_CPU_RERANKER`) gets the reranker menu in a
+terminal, for `update` and for a repeated installer run. The menu offers Local
+GPU, API, No reranker, and Cancel; the choice is applied only after the user picks
+an option. Cancel changes nothing and the command stops with
+`LEGACY_CPU_RERANKER`. `--dry-run` shows the menu too but writes nothing. Without
+a terminal, or with `--json` or `--non-interactive`, the command is refused before
+any change. When an update installs a release, the choice is written inside the
+update transaction and rolled back if the update fails. When nothing needs
+updating, `ledgermind configure` applies it: the model and the GPU runtime are
+installed and pass the smoke check before the configuration is written, so a
+failure leaves the configuration unchanged. The runtime is stopped for this step
+and starts again on the next use. Fix the config, run `ledgermind update` in a
+terminal, or run `ledgermind configure --config <new.json>` and then
+`ledgermind doctor`.
+
+Rollback to a release without the local GPU reranker is blocked with
+`ROLLBACK_GPU_BLOCKED` while `reranker.mode` is `local` (any device, including a
+legacy CPU reranker) or while `embedding.local.device` is `cuda` or `rocm`.
+Rollback to a release with a GPU reranker is refused with `LEGACY_CPU_RERANKER`
+while the configuration is a legacy CPU reranker. Both checks run before any
+change, including `--dry-run`.
+
+The API default for OpenRouter is `nvidia/nemotron-3.5-rerank-8b:free` at
+`https://openrouter.ai/api/v1/rerank`, reusing the generation token; the API
+check sends two documents (like retrieval) before any bundle download.
+The local model service never imports the Qwen model or PyTorch for the
+reranker in its own process: the reranker runs in an isolated worker with
+explicit startup/score timeouts.
 
 ## Docker
 
@@ -221,6 +273,8 @@ line-mode fallback for restricted terminals and SSH). It checks the Linux
 host, lets the user choose English, Spanish, German, French, Russian, or any
 custom BCP-47 memory language, detects agents, selects shared or per-agent
 memory, and then configures generation, embeddings, and the optional reranker.
+Local model options appear only when the signed release catalog approves them;
+the local reranker needs no runtime directory input.
 One generation model is
 used throughout the complete knowledge pipeline; there is no separate Object
 Resolution model prompt. The token is entered privately and displayed only as
@@ -300,8 +354,8 @@ returns a partial result and never rolls back a successfully verified platform
 installation.
 
 Install data follows XDG directories. Signed manifests, bundle artifacts,
-Core, model files, and embedding runtimes are verified before `current` is
-switched. The installer asks how local embedding and reranker models should
+Core, model files, embedding runtimes, and the signed reranker model/runtime are
+verified before `current` is switched. The installer asks how local embedding and reranker models should
 remain resident. `Session` (the default) holds one crash-safe lease from prompt
 recall through the agent's final response, so a long-running turn does not
 unload and reload the models. `Idle timeout` keeps them warm for 5, 10, 15, or
@@ -342,8 +396,10 @@ endpoint and model only; they do not inherit the generation provider chain.
 ### Updates and removal
 
 An update consumes a signed manifest and bundle but always reuses the installed
-provider identities, secrets, memory configuration, and selected agents. Use
-explicit provider reconfiguration when those values must change:
+provider identities, secrets, memory configuration, and selected agents. The
+reranker section of the configuration changes only when you explicitly choose a
+replacement for a legacy 5.0.x CPU reranker. Use explicit provider
+reconfiguration when those values must change:
 
 ```bash
 ledgermind update --manifest install-manifest.json --bundle release.tar.zst

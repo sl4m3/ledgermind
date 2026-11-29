@@ -12,9 +12,11 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--protocol-python", type=Path)
     parser.add_argument("--embedding-catalog", type=Path)
     parser.add_argument("--hardware-gate-evidence", type=Path)
+    parser.add_argument(
+        "--reranker-catalog",
+        type=Path,
+        help="signed local GPU reranker catalog (model files only, no runtimes)",
+    )
+    parser.add_argument(
+        "--gpu-runtime-catalog",
+        type=Path,
+        help="hash-pinned CUDA/ROCm wheel sets provisioned at install time",
+    )
+    parser.add_argument(
+        "--minimum-glibc",
+        default="2.34",
+        help="declared glibc floor; every bundled ELF file is audited against it",
+    )
     return parser
 
 
@@ -178,6 +195,102 @@ def _copy_runtime(source: Path | None, target: Path, *, device: str) -> None:
     if not source.is_dir():
         raise SystemExit(f"{device} embedding runtime does not exist: {source}")
     _copy_source(source, target)
+
+
+def _installer_validators() -> tuple[Any, Any]:
+    source = Path(__file__).resolve().parents[1] / "src"
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    from ledgermind_local.installer.gpu_runtime import validate_runtime_entry
+    from ledgermind_local.installer.reranker.catalog import validate_catalog_entry
+
+    return validate_catalog_entry, validate_runtime_entry
+
+
+def _signed_local_catalogs(
+    reranker_path: Path | None,
+    gpu_path: Path | None,
+    embedding_entries: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate the local GPU catalogs with the installer's own rules."""
+
+    if reranker_path is None and gpu_path is None:
+        return None, None
+    if reranker_path is None or gpu_path is None:
+        raise SystemExit("--reranker-catalog and --gpu-runtime-catalog go together")
+    validate_catalog_entry, validate_runtime_entry = _installer_validators()
+    reranker = json.loads(reranker_path.read_text(encoding="utf-8"))
+    gpu = json.loads(gpu_path.read_text(encoding="utf-8"))
+    if reranker.get("_release_template"):
+        raise SystemExit("reranker catalog is still a release template")
+    models = [validate_catalog_entry(entry) for entry in reranker.get("models", [])]
+    runtimes = [
+        validate_runtime_entry(entry, device=str(entry.get("device")))
+        for entry in gpu.get("runtimes", [])
+    ]
+    if not models or not runtimes:
+        raise SystemExit("local GPU catalogs must not be empty")
+    available = {(runtime["runtime_id"], runtime["device"]) for runtime in runtimes}
+    for model in models:
+        for device in model["devices"]:
+            if (model["runtime_id"], device) not in available:
+                raise SystemExit(
+                    f"reranker {model['id']} has no signed {device} runtime "
+                    f"{model['runtime_id']}"
+                )
+    for entry in embedding_entries:
+        runtime_id = entry.get("gpu_runtime_id")
+        for device in entry.get("gpu_devices", []) or []:
+            if (runtime_id, device) not in available:
+                raise SystemExit(
+                    f"embedding {entry.get('id')} has no signed {device} runtime {runtime_id}"
+                )
+    return (
+        {"schema_version": 1, "models": models},
+        {"schema_version": 1, "runtimes": runtimes},
+    )
+
+
+def _glibc_requirements(bundle: Path) -> dict[str, str]:
+    """Highest GLIBC symbol version each bundled ELF file needs."""
+
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        raise SystemExit("objdump (binutils) is required for the glibc audit")
+    needs: dict[str, str] = {}
+    for path in sorted(item for item in bundle.rglob("*") if item.is_file()):
+        if path.is_symlink():
+            continue
+        try:
+            with path.open("rb") as handle:
+                if handle.read(4) != b"\x7fELF":
+                    continue
+        except OSError:
+            continue
+        completed = subprocess.run(
+            [objdump, "-T", str(path)], capture_output=True, text=True, check=False
+        )
+        versions = {
+            tuple(int(part) for part in match.split("."))
+            for match in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", completed.stdout)
+        }
+        if versions:
+            needs[str(path.relative_to(bundle))] = ".".join(map(str, max(versions)))
+    return needs
+
+
+def _audit_glibc(bundle: Path, minimum: str) -> None:
+    floor = tuple(int(part) for part in minimum.split("."))
+    offenders = {
+        name: version
+        for name, version in _glibc_requirements(bundle).items()
+        if tuple(int(part) for part in version.split(".")) > floor
+    }
+    if offenders:
+        listing = "\n".join(f"  {name}: GLIBC_{version}" for name, version in offenders.items())
+        raise SystemExit(
+            f"bundled binaries need a newer glibc than the declared {minimum}:\n{listing}"
+        )
 
 
 def _public_bytes(key: Any) -> bytes:
@@ -438,6 +551,35 @@ def main(argv: list[str] | None = None) -> int:
                 bundle / "embedding-hardware-gate.json",
             )
 
+    embedding_entries: list[dict[str, Any]] = []
+    if args.embedding_catalog and args.embedding_catalog.is_file():
+        loaded = json.loads(args.embedding_catalog.read_text(encoding="utf-8"))
+        embedding_entries = [
+            entry
+            for entry in (loaded if isinstance(loaded, list) else loaded.get("models", []))
+            if isinstance(entry, dict)
+        ]
+    reranker_component, gpu_component = _signed_local_catalogs(
+        args.reranker_catalog.expanduser() if args.reranker_catalog else None,
+        args.gpu_runtime_catalog.expanduser() if args.gpu_runtime_catalog else None,
+        embedding_entries,
+    )
+    # The local GPU reranker ships only settings: no runtime directory, no
+    # torch, no weights.  Everything heavy is provisioned at install time.
+    for forbidden in ("reranker-runtimes", "gpu-runtimes"):
+        if (bundle / forbidden).exists():
+            raise SystemExit(f"bundle must not contain {forbidden}/")
+    if reranker_component is not None and gpu_component is not None:
+        (bundle / "reranker-catalog.json").write_text(
+            json.dumps(reranker_component, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (bundle / "gpu-runtime-catalog.json").write_text(
+            json.dumps(gpu_component, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    _audit_glibc(bundle, args.minimum_glibc)
+
     artifacts: dict[str, Any] = {}
     for path in sorted(item for item in bundle.rglob("*") if item.is_file()):
         relative = str(path.relative_to(bundle))
@@ -449,6 +591,11 @@ def main(argv: list[str] | None = None) -> int:
         "artifacts": artifacts,
         "components": {"core": {}, "local": {}, "integrations": {}, "protocol": {}},
     }
+    if reranker_component is not None and gpu_component is not None:
+        # Signed under ``components``: installers from earlier releases ignore
+        # unknown component keys but reject unknown top-level manifest keys.
+        bundle_manifest["components"]["reranker_catalog"] = reranker_component
+        bundle_manifest["components"]["gpu_runtime_catalog"] = gpu_component
     bundle_manifest_bytes = (
         json.dumps(bundle_manifest, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
@@ -473,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "schema_version": 1,
         "release_version": args.release_version,
-        "published_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "published_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "public_key_fingerprint": hashlib.sha256(public_key).hexdigest(),
         "platforms": {
             args.platform: {
@@ -483,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sha256": _sha256(installer_asset),
                     "signature": base64.b64encode(installer_signature).decode("ascii"),
                     "platform": args.platform,
-                    "minimum_glibc": "2.31",
+                    "minimum_glibc": args.minimum_glibc,
                     "component_compatibility": {
                         "release_version": args.release_version
                     },
@@ -494,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sha256": _sha256(archive),
                     "signature": base64.b64encode(archive_signature).decode("ascii"),
                     "platform": args.platform,
-                    "minimum_glibc": "2.31",
+                    "minimum_glibc": args.minimum_glibc,
                     "component_compatibility": {
                         "release_version": args.release_version
                     },

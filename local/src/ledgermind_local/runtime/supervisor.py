@@ -521,6 +521,9 @@ class RuntimeSupervisor:
     def _port_available(host: str, port: int) -> bool:
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         with socket.socket(family, socket.SOCK_STREAM) as probe:
+            # Like uvicorn (not on Windows): TIME_WAIT is not busy, a live listener is.
+            if os.name != "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((host, port))
             except OSError:

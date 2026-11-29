@@ -1,0 +1,107 @@
+{
+  "allow_remote_bind": false,
+  "bind_host": "127.0.0.1",
+  "bind_port": 8765,
+  "config_version": 2,
+  "core_backend": "process",
+  "core_binary_path": "/fixture-home/.local/share/ledgermind/current/bin/ledgermind-core",
+  "core_public_key_path": "/fixture-home/.local/share/ledgermind/current/signatures/ledgermind-core.pub",
+  "core_request_timeout_seconds": 120.0,
+  "core_security": {
+    "profile": "secure",
+    "require_environment_sanitized": true,
+    "require_filesystem_allowlist": true,
+    "require_network_isolation": true,
+    "require_rounds_database_hidden": true,
+    "require_signature": true
+  },
+  "core_signature_path": "/fixture-home/.local/share/ledgermind/current/signatures/ledgermind-core.sig",
+  "core_startup_timeout_seconds": 10.0,
+  "decision_inflight": null,
+  "embedding": {
+    "batch_size": 32,
+    "dimensions": 2048,
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:8767",
+    "gpu_layers": 0,
+    "max_concurrency": 1,
+    "max_wait_seconds": 0.05,
+    "model": "nemotron-3-embed-1b-bf16",
+    "model_path": "/fixture-home/.local/share/ledgermind/models/nemotron-3-embed-1b-bf16",
+    "provider_mode": "api",
+    "secret_ref": "embedding-local",
+    "timeout_seconds": 60.0
+  },
+  "generation_concurrency": 2,
+  "inference_secrets_path": "/fixture-home/.config/ledgermind/secrets.json",
+  "knowledge_database_path": "/fixture-home/.local/share/ledgermind/data/core/knowledge.db",
+  "log_level": "INFO",
+  "max_raw_round_bytes": 5000000,
+  "profile_slots": {
+    "background": "generation-background",
+    "embedding": "embedding-local",
+    "object_resolution": "generation-object-resolution",
+    "operational": "generation-operational",
+    "resolution_decision": null
+  },
+  "provider_capability_ttl_seconds": 86400,
+  "raw_round_retention_days": 30,
+  "reranker": {
+    "candidate_policy": "semantic",
+    "device": "cpu",
+    "endpoint": "http://127.0.0.1:8767/rerank",
+    "mode": "api",
+    "model": "Qwen/Qwen3-Reranker-0.6B",
+    "model_path": "/fixture-home/models/qwen3-reranker-0.6b",
+    "runtime_path": "/fixture-home/runtime/reranker-cpu",
+    "secret_ref": "embedding-local",
+    "selection_policy": "adaptive_k",
+    "soft_budget": 4096,
+    "timeout_seconds": 30.0
+  },
+  "retrieval": {
+    "adaptive_merge": true,
+    "dual_view_rerank": true,
+    "multi_aspect_aspect_slots": 8,
+    "multi_aspect_max_aspects": 4,
+    "multi_aspect_primary_slots": 32,
+    "multi_aspect_quota": true,
+    "session_context_query_chars": 96
+  },
+  "rounds_database_path": "/fixture-home/.local/share/ledgermind/data/rounds.db",
+  "runtime_residency": {
+    "heartbeat_seconds": 10.0,
+    "idle_timeout_seconds": 900.0,
+    "lease_ttl_seconds": 30.0,
+    "mode": "session",
+    "session_safety_ttl_seconds": 3600.0
+  },
+  "semantic_language": "en",
+  "verify_core_signature": true,
+  "worker_lease_seconds": 300.0,
+  "worker_max_attempts": 3,
+  "worker_retry_delay_seconds": 30.0,
+  "workers": {
+    "core_commands": {
+      "enabled": true,
+      "interval_seconds": 1.0,
+      "lease_batch": 50,
+      "max_backoff_seconds": 30.0,
+      "shutdown_timeout_seconds": 5.0
+    },
+    "core_model_tasks": {
+      "enabled": true,
+      "interval_seconds": 1.0,
+      "lease_batch": 50,
+      "max_backoff_seconds": 30.0,
+      "shutdown_timeout_seconds": 5.0
+    },
+    "retention": {
+      "enabled": true,
+      "interval_seconds": 300.0,
+      "lease_batch": 50,
+      "max_backoff_seconds": 30.0,
+      "shutdown_timeout_seconds": 5.0
+    }
+  }
+}

@@ -22,6 +22,23 @@ def platform_id() -> str:
     raise UnsupportedPlatformError(f"unsupported Linux architecture: {machine}")
 
 
+def check_minimum_glibc(
+    minimum_glibc: str, *, libc_name: str, libc_version: str
+) -> None:
+    """Raise unless the host C library is glibc at or above ``minimum_glibc``."""
+
+    try:
+        current_parts = tuple(int(part) for part in libc_version.split("."))
+        required_parts = tuple(int(part) for part in minimum_glibc.split("."))
+    except ValueError as exc:
+        raise PreflightError("glibc version could not be validated") from exc
+    if libc_name != "glibc" or current_parts < required_parts:
+        raise UnsupportedPlatformError(
+            f"glibc {minimum_glibc} or newer is required; found "
+            f"{libc_name or 'unknown'} {libc_version or 'unknown'}"
+        )
+
+
 def check_preflight(
     paths: InstallerPaths,
     *,
@@ -38,16 +55,9 @@ def check_preflight(
         raise UnsupportedPlatformError("platform detection is unavailable") from exc
     libc_name, libc_version = platform.libc_ver()
     if minimum_glibc is not None:
-        try:
-            current_parts = tuple(int(part) for part in libc_version.split("."))
-            required_parts = tuple(int(part) for part in minimum_glibc.split("."))
-        except ValueError as exc:
-            raise PreflightError("glibc version could not be validated") from exc
-        if libc_name != "glibc" or current_parts < required_parts:
-            raise UnsupportedPlatformError(
-                f"glibc {minimum_glibc} or newer is required; found "
-                f"{libc_name or 'unknown'} {libc_version or 'unknown'}"
-            )
+        check_minimum_glibc(
+            minimum_glibc, libc_name=libc_name, libc_version=libc_version
+        )
     bubblewrap = shutil.which("bwrap") is not None
     if require_bubblewrap and not bubblewrap:
         raise PreflightError(
@@ -79,4 +89,4 @@ def check_preflight(
     }
 
 
-__all__ = ["check_preflight", "platform_id"]
+__all__ = ["check_minimum_glibc", "check_preflight", "platform_id"]

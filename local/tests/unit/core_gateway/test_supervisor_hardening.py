@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from ledgermind_local import __version__
+from ledgermind_local.core_gateway.compatibility import SUPPORTED_PROTOCOL_MAX
 from ledgermind_local.core_gateway.isolation import IsolationRequirements
 from ledgermind_local.core_gateway.security_policy import (
     CORE_ALLOWED_RUNTIME_INJECTED_ENVIRONMENT_KEYS,
@@ -211,3 +213,24 @@ def test_strict_profile_refuses_when_rounds_database_cannot_be_hidden(
         supervisor.start()
 
     assert "rounds_database_hidden" in supervisor.isolation_missing_requirements
+
+
+def test_handshake_announces_the_package_version(tmp_path: Path, monkeypatch) -> None:
+    supervisor = CoreSupervisor(
+        [sys.executable, "-c", "pass"],
+        core_data_dir=tmp_path,
+        semantic_language="ru",
+    )
+    handshakes = []
+
+    def exchange(operation, payload, *, timeout):
+        handshakes.append(payload)
+        return {"protocol_version": SUPPORTED_PROTOCOL_MAX}
+
+    monkeypatch.setattr(supervisor, "_spawn_locked", lambda: None)
+    monkeypatch.setattr(supervisor, "_exchange_locked", exchange)
+
+    supervisor.start()
+
+    assert len(handshakes) == 1
+    assert handshakes[0]["client_version"] == __version__

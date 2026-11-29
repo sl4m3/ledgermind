@@ -37,6 +37,9 @@ def test_packaged_defaults_are_valid_and_exposed_by_wizard() -> None:
     assert defaults.embedding_local_catalog_id == "nemotron-3-embed-1b-bf16"
     assert defaults.embedding_local_alias == "nvidia/nemotron-3-embed-1b-local-bf16"
     assert defaults.reranker_local == "Qwen/Qwen3-Reranker-0.6B"
+    assert defaults.reranker_api == "nvidia/nemotron-3.5-rerank-8b:free"
+    assert defaults.reranker_api_endpoint == "https://openrouter.ai/api/v1/rerank"
+    assert defaults.reranker_local_catalog_id == "qwen3-reranker-0.6b"
     assert defaults.resolution_decision == "typesafe/jev-1.14"
 
     assert wizard.REFERENCE_GENERATION_MODEL == defaults.generation_openrouter
@@ -53,6 +56,11 @@ def test_packaged_defaults_are_valid_and_exposed_by_wizard() -> None:
     )
     assert wizard.REFERENCE_LOCAL_EMBEDDING_ALIAS == defaults.embedding_local_alias
     assert wizard.REFERENCE_RERANKER_MODEL == defaults.reranker_local
+    assert wizard.REFERENCE_RERANKER_API_MODEL == defaults.reranker_api
+    assert wizard.REFERENCE_RERANKER_API_ENDPOINT == defaults.reranker_api_endpoint
+    assert (
+        wizard.REFERENCE_RERANKER_LOCAL_CATALOG_ID == defaults.reranker_local_catalog_id
+    )
     assert wizard.REFERENCE_RESOLUTION_DECISION_MODEL == defaults.resolution_decision
 
 

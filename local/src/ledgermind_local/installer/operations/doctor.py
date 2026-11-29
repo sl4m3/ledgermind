@@ -25,6 +25,7 @@ from ..profiles.probes import (
     probe_generation,
     probe_resolution_decision,
 )
+from ..reranker.readiness import reranker_readiness
 from ..smoke import run_sandbox_smoke
 from ..targets.base import AdapterContext
 from ..targets.registry import get_target_adapter
@@ -104,9 +105,10 @@ def doctor(
                 if not path.is_file():
                     raise FileNotFoundError(f"required private file is missing: {path}")
                 assert_private(path, directory=False)
-                if path.name.endswith(".token") and not path.read_text(
-                    encoding="utf-8"
-                ).strip():
+                if (
+                    path.name.endswith(".token")
+                    and not path.read_text(encoding="utf-8").strip()
+                ):
                     raise ValueError(f"required token is empty: {path}")
             local_config: LocalConfig | None = None
             try:
@@ -178,9 +180,7 @@ def doctor(
 
             if local_config is not None:
                 try:
-                    rounds_db = Path(
-                        local_config.rounds_database_path
-                    ).expanduser()
+                    rounds_db = Path(local_config.rounds_database_path).expanduser()
                     if not rounds_db.is_file():
                         raise FileNotFoundError(
                             f"rounds database is missing: {rounds_db}"
@@ -274,7 +274,9 @@ def doctor(
                         "error": discovery.detail or "agent was not discovered",
                     }
                     continue
-                context = AdapterContext(config=config, paths=paths, discovery=discovery)
+                context = AdapterContext(
+                    config=config, paths=paths, discovery=discovery
+                )
                 try:
                     integration["adapter"] = adapter.verify(context)
                 except Exception as exc:  # noqa: BLE001
@@ -292,8 +294,10 @@ def doctor(
                         config.generation, token=generation_token
                     )
                     if config.resolution_decision is not None:
-                        report["providers"]["resolution_decision"] = probe_resolution_decision(
-                            config, token=resolve_decision_token(config, paths)
+                        report["providers"]["resolution_decision"] = (
+                            probe_resolution_decision(
+                                config, token=resolve_decision_token(config, paths)
+                            )
                         )
                     if (
                         config.embedding.mode == "api"
@@ -318,6 +322,27 @@ def doctor(
     else:
         report["status"] = "failed"
         report["configuration"]["schema"] = "missing"
+    if paths.config_file.is_file():
+        try:
+            reranker = reranker_readiness(
+                load_installer_config(paths.config_file), paths
+            )
+            report["reranker"] = reranker
+            if reranker["status"] == "missing-artifacts":
+                # A configured local reranker that cannot start fails open to
+                # Core ranking silently; that is a failed installation.
+                report["status"] = "failed"
+                report["warnings"].append(
+                    "local reranker artifacts are missing; run ledgermind repair"
+                )
+            elif reranker["status"] == "invalid":
+                report["status"] = "failed"
+                report["warnings"].append(str(reranker["readiness"]))
+        except Exception as exc:  # noqa: BLE001
+            report["status"] = "failed"
+            report["reranker"] = {"status": "failed", "error": str(exc)}
+    else:
+        report["reranker"] = {"status": "not_configured"}
     runtime = RuntimeSupervisor(paths).status()
     report["runtime"] = runtime
     if not report["providers"]:

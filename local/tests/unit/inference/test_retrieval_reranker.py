@@ -390,11 +390,34 @@ def test_invalid_scores_rejected() -> None:
 def test_reranker_requires_explicit_local_model_when_enabled() -> None:
     assert not RerankerConfig().enabled
     try:
-        RerankerConfig(enabled=True, device="cpu")
+        RerankerConfig(enabled=True, device="cuda")
     except ValueError as exc:
         assert "model_path" in str(exc)
     else:
         raise AssertionError("missing local model path was accepted")
+
+
+def test_local_reranker_runtime_config_is_gpu_only() -> None:
+    with pytest.raises(ValueError, match="LEGACY_CPU_RERANKER"):
+        RerankerConfig(enabled=True, device="cpu")
+    with pytest.raises(ValueError, match="cuda or rocm"):
+        RerankerConfig(mode="local", model_path="/m", runtime_path="/r")
+    local = RerankerConfig(mode="local", model_path="/m", runtime_path="/r", device="rocm")
+    assert local.device == "rocm"
+    assert local.startup_timeout_seconds > 0 and local.score_timeout_seconds > 0
+
+
+def test_legacy_cpu_device_is_dropped_for_disabled_and_api_rerankers() -> None:
+    # 5.0.x wrote device="cpu" into every local-config.json; it must keep loading.
+    assert RerankerConfig(mode="disabled", device="cpu").device is None
+    api = RerankerConfig(
+        mode="api",
+        device="cpu",
+        endpoint="https://openrouter.ai/api/v1/rerank",
+        model="nvidia/nemotron-3.5-rerank-8b:free",
+        secret_ref="reranker-default",
+    )
+    assert api.device is None
 
 
 def test_cpu_worker_default_wait_is_unlimited_and_dead_worker_is_detected() -> None:

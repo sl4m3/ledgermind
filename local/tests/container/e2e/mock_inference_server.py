@@ -3,7 +3,8 @@
 
 Serves:
   - HTTP on 127.0.0.1:<http_port>:
-      OpenAI-compatible chat completions and embeddings endpoints
+      OpenAI-compatible chat completions and embeddings endpoints, plus a
+      Cohere-compatible POST /rerank for the API reranker variant
   - Optional HTTPS on 127.0.0.1:<https_port> (for Jev decisions endpoint):
       POST /api/alpha/decisions
 """
@@ -47,7 +48,11 @@ def _deterministic_embedding(text: str, dimensions: int) -> list[float]:
     vec = [0.0] * dimensions
     tokens = _TOKEN_RE.findall(text.lower())
     for tok in tokens:
-        weight = 3.0 if tok in {"aster", "relay", "cobalt", "7319", "authorization", "code"} else 1.0
+        weight = (
+            3.0
+            if tok in {"aster", "relay", "cobalt", "7319", "authorization", "code"}
+            else 1.0
+        )
         digest = hashlib.sha256(tok.encode("utf-8")).digest()
         idx = int.from_bytes(digest[:4], "big") % dimensions
         sign = 1.0 if (digest[4] & 1) == 0 else -1.0
@@ -71,7 +76,9 @@ def _resolve_ref(schema: dict[str, Any], node: Any) -> dict[str, Any]:
     return node
 
 
-def _synthesize_from_schema(root: dict[str, Any], node: dict[str, Any], depth: int = 0) -> Any:
+def _synthesize_from_schema(
+    root: dict[str, Any], node: dict[str, Any], depth: int = 0
+) -> Any:
     if depth > 6:
         return None
     node = _resolve_ref(root, node)
@@ -152,7 +159,8 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
     content_obj: Any
     if schema_name == "ledgermind_strict_probe" or (
         isinstance(schema, dict)
-        and set((schema.get("properties") or {}).keys()) == {"schema_version", "state", "items"}
+        and set((schema.get("properties") or {}).keys())
+        == {"schema_version", "state", "items"}
     ):
         content_obj = {"schema_version": 1, "state": "ok", "items": [1]}
     elif isinstance(schema, dict):
@@ -161,7 +169,10 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
         parsed_inputs = _extract_json_objects(joined)
         subject_name, fact_content = _find_fact_context(messages)
 
-        if schema_name == "operational_round_memory_preparation" or "statements" in props:
+        if (
+            schema_name == "operational_round_memory_preparation"
+            or "statements" in props
+        ):
             source_blocks: list[dict[str, Any]] = []
             for item in parsed_inputs:
                 if isinstance(item.get("source_blocks"), list):
@@ -178,7 +189,11 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
             statement_text = fact_content
             if "COBALT-7319" not in joined:
                 first_text = next(
-                    (str(b.get("text") or "").strip() for b in source_blocks if str(b.get("text") or "").strip()),
+                    (
+                        str(b.get("text") or "").strip()
+                        for b in source_blocks
+                        if str(b.get("text") or "").strip()
+                    ),
                     "",
                 )
                 if first_text:
@@ -192,7 +207,10 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
                     }
                 ]
             }
-        elif schema_name == "operational_round_memory_packaging" or {"o", "unrepresentable"}.issubset(props):
+        elif schema_name == "operational_round_memory_packaging" or {
+            "o",
+            "unrepresentable",
+        }.issubset(props):
             statements_in: list[dict[str, Any]] = []
             for item in parsed_inputs:
                 if isinstance(item.get("statements"), list):
@@ -222,9 +240,13 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
             source_event_index: dict[str, str] = {}
             for item in parsed_inputs:
                 if isinstance(item.get("evidence_anchors"), list):
-                    anchors.extend(a for a in item["evidence_anchors"] if isinstance(a, dict))
+                    anchors.extend(
+                        a for a in item["evidence_anchors"] if isinstance(a, dict)
+                    )
                 nr = item.get("normalized_round")
-                if isinstance(nr, dict) and isinstance(nr.get("source_event_index"), dict):
+                if isinstance(nr, dict) and isinstance(
+                    nr.get("source_event_index"), dict
+                ):
                     source_event_index.update(
                         {str(k): str(v) for k, v in nr["source_event_index"].items()}
                     )
@@ -234,8 +256,12 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
                 event_id = str(first.get("source_event_id") or event_id)
                 surface = str(first.get("surface_text") or subject_name)
                 span_start = int(first.get("span_start") or 0)
-                span_end = max(span_start + 1, int(first.get("span_end") or len(surface)))
-                anchor_refs = [str(a.get("anchor_ref")) for a in anchors if a.get("anchor_ref")]
+                span_end = max(
+                    span_start + 1, int(first.get("span_end") or len(surface))
+                )
+                anchor_refs = [
+                    str(a.get("anchor_ref")) for a in anchors if a.get("anchor_ref")
+                ]
             else:
                 surface = subject_name
                 span_start = 0
@@ -277,7 +303,9 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(item.get("mentions"), list):
                     mentions.extend(m for m in item["mentions"] if isinstance(m, dict))
                 nr = item.get("normalized_round")
-                if isinstance(nr, dict) and isinstance(nr.get("source_event_index"), dict):
+                if isinstance(nr, dict) and isinstance(
+                    nr.get("source_event_index"), dict
+                ):
                     source_event_index.update(
                         {str(k): str(v) for k, v in nr["source_event_index"].items()}
                     )
@@ -310,7 +338,11 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
             }
         else:
             content_obj = _synthesize_from_schema(schema, schema)
-            if isinstance(content_obj, dict) and "content" in content_obj and not content_obj["content"]:
+            if (
+                isinstance(content_obj, dict)
+                and "content" in content_obj
+                and not content_obj["content"]
+            ):
                 content_obj["content"] = fact_content
     else:
         content_obj = {"status": "ok"}
@@ -333,7 +365,9 @@ def _handle_chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_embeddings(payload: dict[str, Any], default_dimensions: int) -> dict[str, Any]:
+def _handle_embeddings(
+    payload: dict[str, Any], default_dimensions: int
+) -> dict[str, Any]:
     raw_input = payload.get("input", [])
     texts = [raw_input] if isinstance(raw_input, str) else [str(t) for t in raw_input]
     dimensions = int(payload.get("dimensions") or default_dimensions)
@@ -350,6 +384,27 @@ def _handle_embeddings(payload: dict[str, Any], default_dimensions: int) -> dict
         "model": str(payload.get("model") or "mock-embedding"),
         "data": data,
         "usage": {"prompt_tokens": len(texts) * 8, "total_tokens": len(texts) * 8},
+    }
+
+
+def _handle_rerank(payload: dict[str, Any]) -> dict[str, Any]:
+    """Cohere-compatible rerank: one finite score per submitted document."""
+
+    query = str(payload.get("query") or "")
+    raw_documents = payload.get("documents")
+    documents = raw_documents if isinstance(raw_documents, list) else []
+    results: list[dict[str, Any]] = []
+    for index, document in enumerate(documents):
+        tokens = _TOKEN_RE.findall(f"{query} {document}".lower())
+        # Deterministic, strictly finite and unique per document. The runtime's
+        # ApiReranker requires a score for every submitted document regardless
+        # of top_n, so never truncate here.
+        score = round(0.5 + min(len(tokens), 50) / 100.0, 6)
+        assert math.isfinite(score)
+        results.append({"index": index, "relevance_score": score})
+    return {
+        "model": str(payload.get("model") or "mock-reranker"),
+        "results": results,
     }
 
 
@@ -388,7 +443,9 @@ def _handle_jev_decision(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _make_handler(log_path: Path, default_dimensions: int) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    log_path: Path, default_dimensions: int
+) -> type[BaseHTTPRequestHandler]:
     log_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -406,7 +463,10 @@ def _make_handler(log_path: Path, default_dimensions: int) -> type[BaseHTTPReque
             self.wfile.write(encoded)
 
         def do_GET(self) -> None:
-            if self.path.rstrip("/").endswith(("/health", "/health/ready")) or self.path == "/":
+            if (
+                self.path.rstrip("/").endswith(("/health", "/health/ready"))
+                or self.path == "/"
+            ):
                 fp = f"mock-embed-{default_dimensions}d"
                 self._write_json(
                     200,
@@ -452,6 +512,9 @@ def _make_handler(log_path: Path, default_dimensions: int) -> type[BaseHTTPReque
                         + "\n"
                     )
 
+            if self.path.rstrip("/").endswith("/rerank"):
+                self._write_json(200, _handle_rerank(payload))
+                return
             if self.path.endswith("/chat/completions"):
                 self._write_json(200, _handle_chat_completion(payload))
                 return
@@ -467,13 +530,17 @@ def _make_handler(log_path: Path, default_dimensions: int) -> type[BaseHTTPReque
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Mock inference server for LedgerMind Docker E2E")
+    parser = argparse.ArgumentParser(
+        description="Mock inference server for LedgerMind Docker E2E"
+    )
     parser.add_argument("--http-port", type=int, default=18080)
     parser.add_argument("--https-port", type=int, default=0)
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("--dimensions", type=int, default=64)
-    parser.add_argument("--log", type=Path, default=Path("/tmp/mock-inference-requests.jsonl"))
+    parser.add_argument(
+        "--log", type=Path, default=Path("/tmp/mock-inference-requests.jsonl")
+    )
     args = parser.parse_args()
 
     handler = _make_handler(args.log, args.dimensions)
@@ -490,7 +557,10 @@ def main() -> int:
     for srv in servers:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    print(f"mock-inference listening http=127.0.0.1:{args.http_port} https={args.https_port}", flush=True)
+    print(
+        f"mock-inference listening http=127.0.0.1:{args.http_port} https={args.https_port}",
+        flush=True,
+    )
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

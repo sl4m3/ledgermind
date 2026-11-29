@@ -164,6 +164,7 @@
         "endpoint": {"type": "string", "format": "uri"},
         "token": {"type": ["string", "null"]},
         "token_env": {"type": ["string", "null"]},
+        "token_stdin": {"type": "boolean"},
         "secret_ref": {"type": ["string", "null"]},
         "model": {"type": "string"},
         "timeout_seconds": {"type": "number", "exclusiveMinimum": 0}
@@ -171,13 +172,21 @@
     },
     "rerankerLocal": {
       "type": "object",
-      "required": ["model_path", "runtime_path"],
       "additionalProperties": false,
       "properties": {
-        "model_path": {"type": "string"},
-        "runtime_path": {"type": "string"},
-        "device": {"enum": ["cpu", "cuda", "rocm"]}
-      }
+        "catalog_id": {"type": ["string", "null"]},
+        "model_path": {"type": ["string", "null"]},
+        "model_storage_path": {"type": ["string", "null"]},
+        "runtime_id": {"type": ["string", "null"]},
+        "runtime_path": {"type": ["string", "null"]},
+        "device": {"enum": ["auto", "cuda", "rocm"]},
+        "startup_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600},
+        "score_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600}
+      },
+      "anyOf": [
+        {"required": ["catalog_id"]},
+        {"required": ["model_path", "runtime_path"]}
+      ]
     }
   }
 }
