@@ -33,29 +33,21 @@ def main(argv: list[str] | None = None) -> int:
         print(uninstall_hermes(args.destination))
         return 0
     if args.command == "hook":
-        from .adapters.lifecycle import handle_hook, load_lifecycle_config
+        from .adapters.lifecycle import format_hook_output, handle_hook, load_lifecycle_config
 
+        target: str | None = None
         try:
+            config = load_lifecycle_config(args.config)
+            target = config.target
             payload = json.load(sys.stdin)
             if not isinstance(payload, dict):
                 payload = {}
-            result = handle_hook(load_lifecycle_config(args.config), args.event, payload)
+            result = handle_hook(config, args.event, payload)
         except Exception:  # noqa: BLE001 -- agent hooks must fail open
             result = {}
-        normalized = args.event.lower().replace("_", "").replace("-", "")
-        context = result.get("additional_context")
-        if (
-            normalized in {"userpromptsubmit", "beforesubmitprompt", "prompt"}
-            and isinstance(context, str)
-            and context
-        ):
-            result = {
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": context,
-                }
-            }
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        output = format_hook_output(target, args.event, result)
+        if output:
+            print(output)
         return 0
     if args.command == "drain":
         from .adapters.lifecycle.bridge import drain_ready

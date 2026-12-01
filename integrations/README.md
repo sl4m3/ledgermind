@@ -40,18 +40,26 @@ artifacts and transfer them only through a trusted channel.
 
 ## Supported clients
 
-The platform bundle contains first-party adapters for:
+The platform bundle contains first-party adapters for 13 clients:
 
 - Hermes;
-- Codex CLI;
+- Codex (CLI and Desktop);
 - Claude Code;
 - OpenCode;
-- OpenClaw.
+- OpenClaw;
+- Antigravity (CLI, Desktop, and IDE);
+- Cursor / Grok Build;
+- GitHub Copilot CLI / VS Code Agent Hooks;
+- Windsurf;
+- Kiro;
+- Factory Droid;
+- Cline;
+- Kilo Code.
 
-All five adapters use the same public `RawRound` and `ContextView` contracts.
-Command-hook clients use one local lifecycle bridge; OpenCode and OpenClaw use
-small native JavaScript plugins which call that bridge. No adapter contains
-knowledge-resolution logic.
+All 13 adapters use the same public `RawRound` and `ContextView` contracts.
+Command-hook clients use one shared local lifecycle bridge; OpenCode,
+OpenClaw, and Kilo Code use small native JavaScript plugins that delegate to
+that bridge. No adapter contains knowledge-resolution logic.
 
 The bridge retrieves context before a turn, labels it as untrusted reference
 data, captures actual tool calls and results, and submits one completed round.

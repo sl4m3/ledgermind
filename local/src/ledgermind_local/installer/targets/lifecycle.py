@@ -7,9 +7,10 @@ import json
 import os
 import shlex
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from ..errors import AdapterError
@@ -27,6 +28,16 @@ class LifecycleTargetSpec:
     config_name: str
     events: tuple[tuple[str, str, int], ...]
     background_events: tuple[str, ...] = ()
+    extra_executables: tuple[str, ...] = ()
+    hook_format: Literal[
+        "claude",
+        "antigravity",
+        "cursor",
+        "copilot",
+        "windsurf",
+        "kiro",
+        "cline",
+    ] = "claude"
 
 
 SPECS = (
@@ -66,6 +77,129 @@ SPECS = (
             ("SessionEnd", "SessionEnd", 3),
         ),
     ),
+    LifecycleTargetSpec(
+        "factory-droid",
+        "Factory Droid",
+        "droid",
+        "FACTORY_HOME",
+        (".factory",),
+        "settings.json",
+        (
+            ("SessionStart", "SessionStart", 5),
+            ("UserPromptSubmit", "UserPromptSubmit", 60),
+            ("PreToolUse", "PreToolUse", 5),
+            ("PostToolUse", "PostToolUse", 5),
+            ("PostCompact", "PostCompact", 5),
+            ("Stop", "Stop", 60),
+            ("SessionEnd", "SessionEnd", 3),
+        ),
+    ),
+    LifecycleTargetSpec(
+        "antigravity",
+        "Antigravity",
+        "agy",
+        "ANTIGRAVITY_CONFIG_DIR",
+        (".gemini", "config"),
+        "hooks.json",
+        (
+            ("SessionStart", "SessionStart", 5),
+            ("PreInvocation", "PreInvocation", 60),
+            ("PreToolUse", "PreToolUse", 5),
+            ("PostToolUse", "PostToolUse", 5),
+            ("Stop", "Stop", 60),
+        ),
+        extra_executables=("antigravity",),
+        hook_format="antigravity",
+    ),
+    LifecycleTargetSpec(
+        "cursor",
+        "Cursor",
+        "cursor",
+        "CURSOR_HOME",
+        (".cursor",),
+        "hooks.json",
+        (
+            ("sessionStart", "sessionStart", 5),
+            ("beforeSubmitPrompt", "beforeSubmitPrompt", 60),
+            ("preToolUse", "preToolUse", 5),
+            ("postToolUse", "postToolUse", 5),
+            ("afterAgentResponse", "afterAgentResponse", 5),
+            ("stop", "stop", 60),
+        ),
+        extra_executables=("grok",),
+        hook_format="cursor",
+    ),
+    LifecycleTargetSpec(
+        "copilot",
+        "GitHub Copilot / VS Code",
+        "copilot",
+        "COPILOT_HOME",
+        (".copilot",),
+        "hooks/ledgermind.json",
+        (
+            ("sessionStart", "sessionStart", 5),
+            ("userPromptSubmitted", "userPromptSubmitted", 60),
+            ("preToolUse", "preToolUse", 5),
+            ("postToolUse", "postToolUse", 5),
+            ("preCompact", "preCompact", 5),
+            ("sessionEnd", "sessionEnd", 3),
+        ),
+        extra_executables=("code",),
+        hook_format="copilot",
+    ),
+    LifecycleTargetSpec(
+        "windsurf",
+        "Windsurf",
+        "windsurf",
+        "WINDSURF_HOME",
+        (".codeium", "windsurf"),
+        "hooks.json",
+        (
+            ("pre_user_prompt", "pre_user_prompt", 60),
+            ("pre_run_command", "pre_run_command", 5),
+            ("post_run_command", "post_run_command", 5),
+            ("pre_write_code", "pre_write_code", 5),
+            ("post_write_code", "post_write_code", 5),
+            ("pre_mcp_tool_use", "pre_mcp_tool_use", 5),
+            ("post_mcp_tool_use", "post_mcp_tool_use", 5),
+            ("post_cascade_response", "post_cascade_response", 60),
+        ),
+        hook_format="windsurf",
+    ),
+    LifecycleTargetSpec(
+        "kiro",
+        "Kiro",
+        "kiro",
+        "KIRO_HOME",
+        (".kiro",),
+        "hooks/ledgermind.json",
+        (
+            ("SessionStart", "SessionStart", 5),
+            ("UserPromptSubmit", "UserPromptSubmit", 60),
+            ("PreToolUse", "PreToolUse", 5),
+            ("PostToolUse", "PostToolUse", 5),
+            ("Stop", "Stop", 60),
+        ),
+        extra_executables=("kiro-cli",),
+        hook_format="kiro",
+    ),
+    LifecycleTargetSpec(
+        "cline",
+        "Cline",
+        "cline",
+        "CLINE_HOME",
+        (".cline",),
+        "hooks",
+        (
+            ("TaskStart", "TaskStart", 5),
+            ("UserPromptSubmit", "UserPromptSubmit", 60),
+            ("PreToolUse", "PreToolUse", 5),
+            ("PostToolUse", "PostToolUse", 5),
+            ("PreCompact", "PreCompact", 5),
+            ("TaskComplete", "TaskComplete", 60),
+        ),
+        hook_format="cline",
+    ),
 )
 
 
@@ -73,10 +207,11 @@ def _home(spec: LifecycleTargetSpec) -> Path:
     configured = os.environ.get(spec.env_home, "").strip()
     if configured:
         return Path(configured).expanduser()
-    if spec.target_id == "opencode":
+    if spec.target_id in {"opencode", "kilocode"}:
         xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
         if xdg_config:
-            return Path(xdg_config).expanduser() / "opencode"
+            subdir = "opencode" if spec.target_id == "opencode" else "kilo"
+            return Path(xdg_config).expanduser() / subdir
     return Path.home().joinpath(*spec.default_home)
 
 
@@ -122,14 +257,124 @@ def _owned(command: object) -> bool:
     return isinstance(command, str) and " integration-hook " in f" {command} "
 
 
+def _record_file_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"exists": False}
+    return {
+        "exists": True,
+        "content": base64.b64encode(path.read_bytes()).decode("ascii"),
+        "mode": path.stat().st_mode & 0o777,
+    }
+
+
+def _preserved_before_state(
+    previous_files: Mapping[str, Any], path: Path
+) -> dict[str, Any]:
+    prev_entry = previous_files.get(str(path))
+    if (
+        isinstance(prev_entry, Mapping)
+        and isinstance(prev_entry.get("before"), Mapping)
+        and path.is_file()
+    ):
+        try:
+            expected_after = base64.b64decode(str(prev_entry.get("after", "")))
+        except (ValueError, TypeError):
+            expected_after = b""
+        if path.read_bytes() == expected_after:
+            return dict(prev_entry["before"])
+    return _record_file_state(path)
+
+
+def _restore_recorded_files(record: Mapping[str, Any]) -> tuple[int, int]:
+    restored = 0
+    skipped = 0
+    for name, details in dict(record.get("files", {})).items():
+        path = Path(name)
+        if not isinstance(details, dict):
+            continue
+        expected = base64.b64decode(details.get("after", ""))
+        if path.is_file() and path.read_bytes() != expected:
+            skipped += 1
+            continue
+        before = details.get("before", {})
+        if isinstance(before, dict) and before.get("exists"):
+            path.write_bytes(base64.b64decode(before.get("content", "")))
+            os.chmod(path, int(before.get("mode", 0o600)))
+        else:
+            path.unlink(missing_ok=True)
+        restored += 1
+    return restored, skipped
+
+
 def _merge_hooks(
     payload: dict[str, Any],
     spec: LifecycleTargetSpec,
     commands: dict[str, tuple[str, int]],
 ) -> None:
+    if spec.hook_format == "antigravity":
+        block: dict[str, Any] = {}
+        for host_event, (command, timeout) in commands.items():
+            handler = {"type": "command", "command": command, "timeout": timeout}
+            if host_event in {"PreToolUse", "PostToolUse"}:
+                block[host_event] = [{"matcher": "*", "hooks": [handler]}]
+            else:
+                block[host_event] = [handler]
+        payload["ledgermind"] = block
+        return
+
+    if spec.hook_format == "kiro":
+        payload.setdefault("version", "v1")
+        hooks = payload.setdefault("hooks", [])
+        if not isinstance(hooks, list):
+            raise AdapterError("Kiro hooks configuration must be a list")
+        retained = [
+            entry
+            for entry in hooks
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("action"), dict)
+                and _owned(entry["action"].get("command"))
+            )
+        ]
+        for host_event, (command, _timeout) in commands.items():
+            item: dict[str, Any] = {
+                "name": f"ledgermind-{host_event.lower()}",
+                "trigger": host_event,
+                "action": {"type": "command", "command": command},
+            }
+            if host_event in {"PreToolUse", "PostToolUse"}:
+                item["matcher"] = "*"
+            retained.append(item)
+        payload["hooks"] = retained
+        return
+
+    if spec.hook_format in {"cursor", "copilot"}:
+        payload.setdefault("version", 1)
+
     hooks = payload.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise AdapterError("agent hooks configuration must be an object")
+
+    if spec.hook_format in {"cursor", "copilot", "windsurf"}:
+        cmd_key = "bash" if spec.hook_format == "copilot" else "command"
+        for host_event, (command, timeout) in commands.items():
+            entries = hooks.setdefault(host_event, [])
+            if not isinstance(entries, list):
+                raise AdapterError(f"agent hook {host_event} must be a list")
+            retained = [
+                entry
+                for entry in entries
+                if not (isinstance(entry, dict) and _owned(entry.get(cmd_key)))
+            ]
+            if spec.hook_format == "cursor":
+                retained.append({"command": command})
+            elif spec.hook_format == "copilot":
+                retained.append({"type": "command", "bash": command, "timeoutSec": timeout})
+            else:
+                retained.append({"command": command, "show_output": False})
+            hooks[host_event] = retained
+        return
+
     for host_event, (command, timeout) in commands.items():
         groups = hooks.setdefault(host_event, [])
         if not isinstance(groups, list):
@@ -159,8 +404,32 @@ def _merge_hooks(
         hooks[host_event] = cleaned
 
 
-def _remove_hooks(payload: dict[str, Any]) -> int:
+def _remove_hooks(payload: dict[str, Any], spec: LifecycleTargetSpec | None = None) -> int:
+    if spec is not None and spec.hook_format == "antigravity":
+        block = payload.get("ledgermind")
+        if isinstance(block, dict):
+            serialized = json.dumps(block, ensure_ascii=False)
+            count = serialized.count(" integration-hook ")
+            if count:
+                payload.pop("ledgermind", None)
+                return count
+        return 0
+
     hooks = payload.get("hooks")
+    if isinstance(hooks, list):
+        retained_list = [
+            entry
+            for entry in hooks
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("action"), dict)
+                and _owned(entry["action"].get("command"))
+            )
+        ]
+        removed = len(hooks) - len(retained_list)
+        payload["hooks"] = retained_list
+        return removed
+
     if not isinstance(hooks, dict):
         return 0
     removed = 0
@@ -169,7 +438,9 @@ def _remove_hooks(payload: dict[str, Any]) -> int:
             continue
         retained: list[Any] = []
         for entry in entries:
-            if isinstance(entry, dict) and _owned(entry.get("command")):
+            if isinstance(entry, dict) and (
+                _owned(entry.get("command")) or _owned(entry.get("bash"))
+            ):
                 removed += 1
                 continue
             if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
@@ -203,7 +474,7 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
         executable = next(
             (
                 resolved
-                for name in (self.spec.executable,)
+                for name in (self.spec.executable, *self.spec.extra_executables)
                 if (resolved := shutil.which(name)) is not None
             ),
             None,
@@ -279,7 +550,6 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             ),
         }
         _write_object(config_path, runtime)
-        payload = _read_object(target)
         commands = {
             host_event: (
                 _hook_command(context, self.id, bridge_event, config_path),
@@ -287,12 +557,43 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             )
             for host_event, bridge_event, timeout in self.spec.events
         }
-        _merge_hooks(payload, self.spec, commands)
-        _write_object(target, payload)
-        _write_object(
-            self._integration_dir(context) / "installation-record.json",
-            {"schema_version": 1, "target": self.id, "agent_config": str(target)},
-        )
+        if self.spec.hook_format == "cline":
+            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(target, 0o700)
+            record_path = self._integration_dir(context) / "installation-record.json"
+            previous_record = _read_object(record_path) if record_path.is_file() else {}
+            previous_files = (
+                previous_record.get("files")
+                if isinstance(previous_record.get("files"), dict)
+                else {}
+            )
+            record: dict[str, Any] = {
+                "schema_version": 1,
+                "target": self.id,
+                "agent_config": str(target),
+                "files": {},
+            }
+            for host_event, (command, _timeout) in commands.items():
+                script = target / host_event
+                before = _preserved_before_state(previous_files, script)
+                content = f"#!/usr/bin/env sh\n# managed-by: ledgermind\nexec {command}\n"
+                temporary = script.with_name(f".{script.name}.{uuid4().hex}.tmp")
+                temporary.write_text(content, encoding="utf-8")
+                os.chmod(temporary, 0o700)
+                temporary.replace(script)
+                record["files"][str(script)] = {
+                    "before": before,
+                    "after": base64.b64encode(script.read_bytes()).decode("ascii"),
+                }
+            _write_object(record_path, record)
+        else:
+            payload = _read_object(target)
+            _merge_hooks(payload, self.spec, commands)
+            _write_object(target, payload)
+            _write_object(
+                self._integration_dir(context) / "installation-record.json",
+                {"schema_version": 1, "target": self.id, "agent_config": str(target)},
+            )
         return {
             "status": "passed",
             "config": str(config_path),
@@ -309,6 +610,25 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
     def verify(self, context: AdapterContext) -> dict[str, Any]:
         config_path = self._config_path(context)
         agent_config = self._agent_config(context)
+        if self.spec.hook_format == "cline":
+            if not config_path.is_file() or not agent_config.is_dir():
+                raise AdapterError(f"{self.label} integration files are missing")
+            actual = 0
+            for host_event, _, _ in self.spec.events:
+                script = agent_config / host_event
+                if (
+                    script.is_file()
+                    and os.access(script, os.X_OK)
+                    and " integration-hook " in script.read_text(encoding="utf-8")
+                ):
+                    actual += 1
+            expected = len(self.spec.events)
+            if actual != expected:
+                raise AdapterError(
+                    f"{self.label} requires {expected} LedgerMind hooks, found {actual}"
+                )
+            return {"status": "passed", "hooks": actual}
+
         if not config_path.is_file() or not agent_config.is_file():
             raise AdapterError(f"{self.label} integration files are missing")
         serialized = json.dumps(_read_object(agent_config), ensure_ascii=False)
@@ -332,12 +652,27 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
         self, context: AdapterContext, *, purge: bool = False
     ) -> dict[str, Any]:
         target = self._agent_config(context)
+        integration_dir = self._integration_dir(context)
+        if self.spec.hook_format == "cline":
+            record_path = integration_dir / "installation-record.json"
+            record = _read_object(record_path) if record_path.is_file() else {"files": {}}
+            restored, skipped = _restore_recorded_files(record)
+            if purge and integration_dir.exists():
+                shutil.rmtree(integration_dir)
+            else:
+                (integration_dir / "config.json").unlink(missing_ok=True)
+                record_path.unlink(missing_ok=True)
+            return {
+                "status": "passed",
+                "removed_hooks": restored,
+                "skipped_user_changes": skipped,
+            }
+
         removed = 0
         if target.is_file():
             payload = _read_object(target)
-            removed = _remove_hooks(payload)
+            removed = _remove_hooks(payload, self.spec)
             _write_object(target, payload)
-        integration_dir = self._integration_dir(context)
         if purge and integration_dir.exists():
             shutil.rmtree(integration_dir)
         else:
@@ -364,6 +699,16 @@ PLUGIN_SPECS = (
         (),
     ),
     LifecycleTargetSpec(
+        "kilocode",
+        "Kilo Code",
+        "kilo",
+        "KILO_CONFIG_DIR",
+        (".config", "kilo"),
+        "kilo.json",
+        (),
+        extra_executables=("kilocode",),
+    ),
+    LifecycleTargetSpec(
         "openclaw",
         "OpenClaw",
         "openclaw",
@@ -384,6 +729,8 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
                 f"signed {self.label} payload is missing from platform bundle"
             )
         payload = context.bundle_root / "integrations" / self.id / "plugin"
+        if not payload.is_dir() and self.id == "kilocode":
+            payload = context.bundle_root / "integrations" / "opencode" / "plugin"
         if not payload.is_dir():
             raise AdapterError(
                 f"signed {self.label} payload is missing from platform bundle"
@@ -392,7 +739,7 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
 
     def _plugin_root(self, context: AdapterContext) -> Path:
         home = self._home(context)
-        if self.id == "opencode":
+        if self.id in {"opencode", "kilocode"}:
             return home / "plugins"
         return home / "extensions" / "ledgermind-memory"
 
@@ -429,13 +776,7 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
 
     @staticmethod
     def _record(path: Path) -> dict[str, Any]:
-        if not path.is_file():
-            return {"exists": False}
-        return {
-            "exists": True,
-            "content": base64.b64encode(path.read_bytes()).decode("ascii"),
-            "mode": path.stat().st_mode & 0o777,
-        }
+        return _record_file_state(path)
 
     def install(self, context: AdapterContext) -> dict[str, Any]:
         payload = self._payload(context)
@@ -451,8 +792,13 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
         plugin_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         record_path = self._integration_dir(context) / "installation-record.json"
         previous_record = _read_object(record_path) if record_path.is_file() else {}
+        previous_files = (
+            previous_record.get("files")
+            if isinstance(previous_record.get("files"), dict)
+            else {}
+        )
         record: dict[str, Any] = {"schema_version": 1, "target": self.id, "files": {}}
-        if self.id == "opencode":
+        if self.id in {"opencode", "kilocode"}:
             sources = [payload / "ledgermind.js"]
         else:
             sources = [
@@ -465,10 +811,10 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
         for source in sources:
             relative = source.relative_to(payload)
             destination = plugin_root / (
-                "ledgermind.js" if self.id == "opencode" else relative
+                "ledgermind.js" if self.id in {"opencode", "kilocode"} else relative
             )
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            before = self._record(destination)
+            before = _preserved_before_state(previous_files, destination)
             content = source.read_text(encoding="utf-8")
             content = content.replace(
                 "__LEDGERMIND_COMMAND__", str(context.paths.bin_link)
@@ -519,7 +865,7 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
         root = self._plugin_root(context)
         required = (
             (root / "ledgermind.js",)
-            if self.id == "opencode"
+            if self.id in {"opencode", "kilocode"}
             else (
                 root / "index.js",
                 root / "package.json",
@@ -566,21 +912,9 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
                 plugins["allow"] = filtered_allow
                 restored += len(allowed) - len(filtered_allow)
             _write_object(agent_config, config)
-        for name, details in dict(record.get("files", {})).items():
-            path = Path(name)
-            if not isinstance(details, dict):
-                continue
-            expected = base64.b64decode(details.get("after", ""))
-            if path.is_file() and path.read_bytes() != expected:
-                skipped += 1
-                continue
-            before = details.get("before", {})
-            if isinstance(before, dict) and before.get("exists"):
-                path.write_bytes(base64.b64decode(before.get("content", "")))
-                os.chmod(path, int(before.get("mode", 0o600)))
-            else:
-                path.unlink(missing_ok=True)
-            restored += 1
+        file_restored, file_skipped = _restore_recorded_files(record)
+        restored += file_restored
+        skipped += file_skipped
         if purge and self._integration_dir(context).exists():
             shutil.rmtree(self._integration_dir(context))
         else:

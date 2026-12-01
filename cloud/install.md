@@ -27,7 +27,7 @@ ledgermind-cloud connect AGENT
 ledgermind-cloud doctor
 ```
 
-Supported agents: `codex`, `claude-code`, `hermes`, `opencode`, `openclaw`.
+Supported agents: `codex`, `claude-code`, `hermes`, `opencode`, `openclaw`, `antigravity`, `cursor`, `copilot`, `windsurf`, `kiro`, `factory-droid`, `cline`, `kilocode`.
 
 `install-cloud.sh` in this directory is a byte-for-byte mirror of the served
 script (`site/lib/install-cloud.sh` in the private platform repository). The

@@ -64,7 +64,22 @@ _REQUIRED = (
     "spool_dir",
     "runtime_command",
 )
-_SUPPORTED_TARGETS = frozenset({"codex", "claude-code", "opencode", "openclaw"})
+_SUPPORTED_TARGETS = frozenset(
+    {
+        "codex",
+        "claude-code",
+        "opencode",
+        "openclaw",
+        "antigravity",
+        "cursor",
+        "copilot",
+        "windsurf",
+        "kiro",
+        "factory-droid",
+        "cline",
+        "kilocode",
+    }
+)
 
 
 def load_lifecycle_config(path: str | Path) -> LifecycleConfig:

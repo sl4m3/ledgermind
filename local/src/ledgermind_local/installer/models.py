@@ -469,7 +469,21 @@ class IntegrationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    id: Literal["hermes", "codex", "claude-code", "opencode", "openclaw"]
+    id: Literal[
+        "hermes",
+        "codex",
+        "claude-code",
+        "opencode",
+        "openclaw",
+        "antigravity",
+        "cursor",
+        "copilot",
+        "windsurf",
+        "kiro",
+        "factory-droid",
+        "cline",
+        "kilocode",
+    ]
     enabled: bool = True
 
 

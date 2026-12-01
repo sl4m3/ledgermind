@@ -1974,16 +1974,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     operation = args.command
     try:
         if operation == "integration-hook":
+            lifecycle = None
+            target: str | None = None
             try:
                 lifecycle = importlib.import_module(
                     "ledgermind_integrations.adapters.lifecycle"
                 )
+                config = lifecycle.load_lifecycle_config(args.config)
+                target = config.target
                 payload = json.load(sys.stdin)
                 if not isinstance(payload, dict):
                     payload = {}
-                response = lifecycle.handle_hook(
-                    lifecycle.load_lifecycle_config(args.config), args.event, payload
-                )
+                response = lifecycle.handle_hook(config, args.event, payload)
             except Exception as exc:  # noqa: BLE001 -- hooks must never break the agent
                 diagnostic_path = _record_integration_hook_failure(
                     args.config, args.event, exc
@@ -1999,15 +2001,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 response = {}
-            if response:
-                context = response.get("additional_context")
-                if isinstance(context, str) and context:
-                    response = {
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "additionalContext": context,
-                        }
-                    }
+            if lifecycle is not None:
+                output = lifecycle.format_hook_output(target, args.event, response)
+                if output:
+                    print(output)
+                return 0
             # Stop requires JSON stdout, including the no-context success path.
             # Always emit an object so failures remain fail-open, not malformed
             # host responses. Diagnostic errors are still recorded separately.

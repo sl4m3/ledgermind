@@ -54,6 +54,9 @@ _CONTRACT_VALUES = {
     "tests/unit/installer/test_embedding_identity.py": {"/v1"},
     "tests/unit/local/test_query_embedding_batch.py": {"/v1", "http://127.0.0.1:1/v1"},
     "tests/container/e2e/run-autonomous-e2e.sh": {"http://127.0.0.1:18080/v1"},
+    # Kiro CLI hooks require "version": "v1" in ~/.kiro/hooks/*.json.
+    "src/ledgermind_local/installer/targets/lifecycle.py": {"v1"},
+    "tests/unit/installer/test_lifecycle_adapters.py": {"v1"},
 }
 
 # Provider-owned model identifiers ("owner/name") are data, not product

@@ -51,12 +51,66 @@ def _text(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+_WINDSURF_EVENT_TOOLS = {
+    "preruncommand": "run_command",
+    "postruncommand": "run_command",
+    "prewritecode": "write_code",
+    "postwritecode": "write_code",
+    "premcptooluse": "mcp_tool_use",
+    "postmcptooluse": "mcp_tool_use",
+}
+
+
+def _cwd(payload: Mapping[str, Any]) -> str:
+    direct = _text(payload.get("cwd"))
+    if direct:
+        return direct
+    workspace_info = payload.get("workspaceInfo")
+    if isinstance(workspace_info, Mapping):
+        root = _text(workspace_info.get("rootPath"))
+        if root:
+            return root
+    roots = payload.get("workspaceRoots")
+    if isinstance(roots, list) and roots:
+        first = _text(roots[0])
+        if first:
+            return first
+    return ""
+
+
+def _resolution_metadata(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    if _text(payload.get("cwd")):
+        return payload
+    cwd = _cwd(payload)
+    if not cwd:
+        return payload
+    return {**payload, "cwd": cwd}
+
+
+def _safe_resolution(session_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Build resolution metadata valid for Core/Cloud ingress."""
+    resolution = dict(
+        build_resolution_extension(session_id, metadata=_resolution_metadata(payload))
+    )
+    if resolution.get("repository_id") is not None and resolution.get("project_id") is None:
+        resolution["repository_id"] = None
+    return resolution
+
+
 def _session_id(payload: Mapping[str, Any]) -> str:
-    for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
+    for key in (
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+        "taskId",
+        "task_id",
+        "trajectory_id",
+    ):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
-    cwd = _text(payload.get("cwd"))
+    cwd = _cwd(payload)
     if not cwd:
         return "anonymous"
     digest = hashlib.sha256(cwd.encode("utf-8")).hexdigest()[:16]
@@ -64,14 +118,72 @@ def _session_id(payload: Mapping[str, Any]) -> str:
 
 
 def _prompt(payload: Mapping[str, Any]) -> str:
-    for key in ("prompt", "user_prompt", "userPrompt", "message", "input"):
+    cline_prompt = payload.get("userPromptSubmit")
+    if isinstance(cline_prompt, Mapping):
+        nested = cline_prompt.get("prompt")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    for key in (
+        "prompt",
+        "user_prompt",
+        "userPrompt",
+        "lastUserInput",
+        "user_message",
+        "userMessage",
+        "message",
+        "input",
+        "text",
+    ):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
 
 
-def _tool(payload: Mapping[str, Any]) -> tuple[str, object, str]:
+def _tool(payload: Mapping[str, Any], event: str = "") -> tuple[str, object, str]:
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, Mapping):
+        name = tool_call.get("name", "tool")
+        arguments = tool_call.get("args", tool_call.get("arguments", {}))
+        call_id = tool_call.get("id", "")
+        return _text(name) or "tool", arguments, _text(call_id)
+    cline_call = payload.get("tool_call")
+    if isinstance(cline_call, Mapping):
+        name = cline_call.get("name", "tool")
+        arguments = cline_call.get("input", cline_call.get("arguments", {}))
+        call_id = cline_call.get("id", "")
+        return _text(name) or "tool", arguments, _text(call_id)
+    cline_result = payload.get("tool_result")
+    if isinstance(cline_result, Mapping):
+        name = cline_result.get("name", "tool")
+        arguments = cline_result.get("input", {})
+        call_id = cline_result.get("id", "")
+        return _text(name) or "tool", arguments, _text(call_id)
+    pre_tool = payload.get("preToolUse")
+    if isinstance(pre_tool, Mapping):
+        name = pre_tool.get("toolName", "tool")
+        arguments = pre_tool.get("parameters", {})
+        return _text(name) or "tool", arguments, ""
+    post_tool = payload.get("postToolUse")
+    if isinstance(post_tool, Mapping):
+        name = post_tool.get("toolName", "tool")
+        arguments = post_tool.get("parameters", {})
+        return _text(name) or "tool", arguments, ""
+    tool_info = payload.get("tool_info")
+    if isinstance(tool_info, Mapping):
+        name = (
+            tool_info.get("mcp_tool_name")
+            or tool_info.get("tool_name")
+            or _WINDSURF_EVENT_TOOLS.get(event, "tool")
+        )
+        call_id = payload.get(
+            "tool_use_id",
+            payload.get(
+                "toolUseId",
+                payload.get("call_id", tool_info.get("tool_call_id", "")),
+            ),
+        )
+        return _text(name) or "tool", tool_info, _text(call_id)
     name = payload.get("tool_name", payload.get("toolName", payload.get("tool", "tool")))
     arguments = payload.get("tool_input", payload.get("toolInput", payload.get("arguments", {})))
     call_id = payload.get("tool_use_id", payload.get("toolUseId", payload.get("call_id", "")))
@@ -116,13 +228,40 @@ def _exit_code(payload: Mapping[str, Any]) -> int | None:
 
 
 def _result(payload: Mapping[str, Any], event: str) -> tuple[object, str]:
+    cline_result = payload.get("tool_result")
+    post_tool = payload.get("postToolUse")
+    if isinstance(cline_result, Mapping):
+        value = cline_result.get(
+            "output",
+            cline_result.get(
+                "error",
+                post_tool.get("result", "") if isinstance(post_tool, Mapping) else "",
+            ),
+        )
+        has_error = bool(cline_result.get("error")) or (
+            isinstance(post_tool, Mapping) and post_tool.get("success") is False
+        )
+        return value, "error" if has_error else "success"
+    if isinstance(post_tool, Mapping):
+        value = post_tool.get("result", "")
+        status = "error" if post_tool.get("success") is False else "success"
+        return value, status
     value = payload.get(
         "tool_response",
         payload.get(
             "toolResponse",
             payload.get(
                 "tool_output",
-                payload.get("result", payload.get("output", payload.get("error_message", ""))),
+                payload.get(
+                    "result",
+                    payload.get(
+                        "output",
+                        payload.get(
+                            "tool_info",
+                            payload.get("error_message", payload.get("error", "")),
+                        ),
+                    ),
+                ),
             ),
         ),
     )
@@ -706,6 +845,156 @@ def _launch_delivery_drain(config: LifecycleConfig) -> None:
         _spool(config).note_delivery_failure("delivery_worker_start_failed")
 
 
+def _extract_part_text(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = [
+            item.get("text", "")
+            for item in value
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str)
+        ]
+        return "\n".join(part for part in parts if part).strip()
+    return ""
+
+
+def _last_assistant_from_transcript(path_value: object) -> str:
+    if not isinstance(path_value, str) or not path_value.strip():
+        return ""
+    try:
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > 262_144:
+                handle.seek(size - 262_144)
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("role") == "assistant":
+            text = _extract_part_text(entry.get("content")) or _extract_part_text(
+                entry.get("text")
+            )
+            if text:
+                return text
+        message = entry.get("message")
+        if isinstance(message, Mapping) and message.get("role") == "assistant":
+            text = _extract_part_text(message.get("content")) or _extract_part_text(
+                message.get("text")
+            )
+            if text:
+                return text
+        planner = entry.get("plannerResponse")
+        if isinstance(planner, Mapping):
+            for key in ("modifiedResponse", "response"):
+                text = _extract_part_text(planner.get(key))
+                if text:
+                    return text
+        assistant_response = _extract_part_text(entry.get("assistant_response"))
+        if assistant_response:
+            return assistant_response
+    return ""
+
+
+def format_hook_output(
+    target: str | None, event: str, result: Mapping[str, Any]
+) -> str:
+    """Serialize a host-neutral hook result into the target host's stdout format."""
+
+    normalized = event.lower().replace("_", "").replace("-", "")
+    raw_context = result.get("additional_context")
+    context = raw_context if isinstance(raw_context, str) and raw_context else ""
+
+    if target == "antigravity":
+        if normalized == "preinvocation":
+            payload: dict[str, Any] = (
+                {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+                if context
+                else {}
+            )
+        elif normalized in {"pretooluse", "stop"}:
+            payload = {"decision": "allow"}
+        else:
+            payload = {}
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if target == "cursor":
+        if normalized == "pretooluse":
+            payload = {"permission": "allow"}
+        elif normalized == "beforesubmitprompt":
+            payload = (
+                {"continue": True, "additional_context": context}
+                if context
+                else {"continue": True}
+            )
+        elif normalized == "sessionstart":
+            payload = {"additional_context": context} if context else {}
+        else:
+            payload = {}
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if target == "copilot":
+        if normalized == "pretooluse":
+            payload = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                }
+            }
+        elif normalized in {"userpromptsubmitted", "userpromptsubmit"}:
+            payload = (
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": context,
+                    }
+                }
+                if context
+                else {}
+            )
+        else:
+            payload = {}
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if target == "cline":
+        payload = (
+            {"cancel": False, "contextModification": context}
+            if context
+            else {"cancel": False}
+        )
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    if target == "kiro":
+        if normalized == "userpromptsubmit":
+            return context
+        return json.dumps({}, ensure_ascii=False, separators=(",", ":"))
+
+    if target == "windsurf":
+        return json.dumps({}, ensure_ascii=False, separators=(",", ":"))
+
+    if context:
+        payload = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }
+        }
+    else:
+        payload = dict(result) if result else {}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Process one normalized lifecycle event and return a host-neutral result."""
 
@@ -713,30 +1002,68 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         return {}
     session_id = _session_id(payload)
     normalized = event.lower().replace("_", "").replace("-", "")
-    if normalized == "sessionstart":
+    if normalized in {"sessionstart", "agentspawn", "taskstart"}:
         if payload.get("source") == "clear":
             advance_epoch(config, session_id)
         return {}
-    if normalized in {"postcompact", "sessioncompacted", "aftercompaction", "sessionreset", "beforereset"}:
+    if normalized in {
+        "postcompact",
+        "precompact",
+        "sessioncompacted",
+        "aftercompaction",
+        "sessionreset",
+        "beforereset",
+        "taskcancel",
+    }:
         advance_epoch(config, session_id)
         return {}
-    if normalized in {"userpromptsubmit", "beforesubmitprompt", "prompt"}:
+    if normalized in {
+        "userpromptsubmit",
+        "userpromptsubmitted",
+        "beforesubmitprompt",
+        "preuserprompt",
+        "preinvocation",
+        "prompt",
+    }:
         # Persist the prompt before starting the runtime or making a provider
         # request. Host hook timeouts must never discard the user's turn.
+        skip_turn = False
         with _locked_capture_state(config, session_id, payload) as state:
-            state.setdefault("round_id", uuid4().hex)
-            state.setdefault("started_at", _now())
             prompt = _prompt(payload)
-            resolution = build_resolution_extension(session_id, metadata=payload)
-            state["resolution"] = resolution
-            round_id = state["round_id"]
-            if prompt:
-                _append(state, {"kind": "message", "role": "user", "content": prompt})
+            if (
+                config.target == "antigravity"
+                and normalized == "preinvocation"
+                and state.get("round_id")
+                and state.get("last_prompt") == prompt
+            ):
+                skip_turn = True
+            else:
+                state.setdefault("round_id", uuid4().hex)
+                state.setdefault("started_at", _now())
+                resolution = _safe_resolution(session_id, payload)
+                state["resolution"] = resolution
+                if config.target == "antigravity" and normalized == "preinvocation":
+                    state["last_prompt"] = prompt
+                round_id = state["round_id"]
+                if prompt:
+                    _append(state, {"kind": "message", "role": "user", "content": prompt})
+        if skip_turn:
+            return {}
         if prompt:
             note_content(config, session_id, f"{round_id}:user:{hashlib.sha256(prompt.encode()).hexdigest()}", prompt)
         # OpenClaw's prependContext is turn-scoped; suppressing it on later
         # turns would remove knowledge from the model rather than deduplicate.
-        persistent_hook = config.target in {"codex", "claude-code", "opencode"}
+        persistent_hook = config.target in {
+            "codex",
+            "claude-code",
+            "opencode",
+            "kilocode",
+            "antigravity",
+            "factory-droid",
+            "copilot",
+            "cline",
+            "kiro",
+        }
         already_visible = visible_ids(config, session_id) if persistent_hook else []
         recall_context = {key: value for key, value in resolution.items()
                           if key != "schema_version" and value is not None}
@@ -776,13 +1103,21 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 pass
             retrieval_id = response.get("retrieval_request_id")
             delivered_ids = response.get("delivered_value_ids")
-            if context and isinstance(retrieval_id, str) and isinstance(delivered_ids, list):
+            if context and (
+                config.target == "cline"
+                or (isinstance(retrieval_id, str) and isinstance(delivered_ids, list))
+            ):
                 with _locked_capture_state(config, session_id, payload) as state:
                     if state.get("round_id") == round_id:
-                        state["delivered_context"] = {
-                            "schema_version": 1, "retrieval_request_id": retrieval_id,
-                            "delivered_value_ids": delivered_ids,
-                        }
+                        if config.target == "cline":
+                            state["pending_cline_context"] = context
+                        if isinstance(retrieval_id, str) and isinstance(delivered_ids, list):
+                            state["delivered_context"] = {
+                                "schema_version": 1,
+                                "retrieval_request_id": retrieval_id,
+                                "delivered_value_ids": delivered_ids,
+                            }
+            if context and isinstance(retrieval_id, str) and isinstance(delivered_ids, list):
                 if persistent_hook:
                     assume_hook_returned(config, session_id, retrieval_id, [str(value) for value in delivered_ids])
                 try:
@@ -807,12 +1142,13 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
             context = ""
         _launch_delivery_drain(config)
         return {"additional_context": context} if context else {}
-    if normalized in {"pretooluse", "beforetoolcall"}:
+    if normalized in {"pretooluse", "beforetoolcall", "preruncommand", "prewritecode", "premcptooluse"}:
         _refresh_session_lease(config, session_id)
+        pending_context = ""
         with _locked_capture_state(config, session_id, payload) as state:
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
-            name, arguments, call_id = _tool(payload)
+            name, arguments, call_id = _tool(payload, normalized)
             _append(
                 state,
                 {
@@ -823,13 +1159,22 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 },
             )
             note_content(config, session_id, f"{state['round_id']}:tool-call:{call_id or len(state.get('events', []))}", arguments)
-        return {}
-    if normalized in {"posttooluse", "posttoolusefailure", "aftertoolcall"}:
+            if config.target == "cline":
+                pending_context = _text(state.pop("pending_cline_context", ""))
+        return {"additional_context": pending_context} if pending_context else {}
+    if normalized in {
+        "posttooluse",
+        "posttoolusefailure",
+        "aftertoolcall",
+        "postruncommand",
+        "postwritecode",
+        "postmcptooluse",
+    }:
         _refresh_session_lease(config, session_id)
         with _locked_capture_state(config, session_id, payload) as state:
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
-            name, _arguments, call_id = _tool(payload)
+            name, _arguments, call_id = _tool(payload, normalized)
             value, status = _result(payload, normalized)
             _append(
                 state,
@@ -858,13 +1203,31 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 )
                 note_content(config, session_id, f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}", answer)
         return {}
-    if normalized in {"stop", "sessionend", "agentend"}:
+    if normalized in {
+        "stop",
+        "sessionend",
+        "agentend",
+        "postcascaderesponse",
+        "postcascaderesponsewithtranscript",
+        "taskcomplete",
+    }:
         with _locked_capture_state(config, session_id, payload) as state:
             runtime_lease_id = _text(state.get("runtime_lease_id"))
             state.pop("runtime_lease_id", None)
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
-            answer = payload.get("last_assistant_message", payload.get("response", ""))
+            tool_info = payload.get("tool_info")
+            turn_info = payload.get("turn")
+            answer = (
+                payload.get("last_assistant_message")
+                or payload.get("response")
+                or payload.get("agent_response")
+                or (turn_info.get("outputText") if isinstance(turn_info, Mapping) else None)
+                or (tool_info.get("response") if isinstance(tool_info, Mapping) else None)
+                or ""
+            )
+            if not _text(answer):
+                answer = _last_assistant_from_transcript(payload.get("transcriptPath"))
             if _text(answer):
                 _append(
                     state,
@@ -892,4 +1255,4 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
     return {}
 
 
-__all__ = ["drain_ready", "handle_hook"]
+__all__ = ["drain_ready", "format_hook_output", "handle_hook"]

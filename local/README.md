@@ -333,13 +333,23 @@ ledgermind integrations connect codex
 ledgermind integrations connect claude-code
 ledgermind integrations connect opencode
 ledgermind integrations connect openclaw
+ledgermind integrations connect antigravity
+ledgermind integrations connect cursor
+ledgermind integrations connect copilot
+ledgermind integrations connect windsurf
+ledgermind integrations connect kiro
+ledgermind integrations connect factory-droid
+ledgermind integrations connect cline
+ledgermind integrations connect kilocode
 ledgermind integrations status
 ledgermind integrations disable hermes --json
 ledgermind integrations enable hermes --json
 ledgermind integrations disconnect hermes --json
 ```
 
-The listed agents have dedicated lifecycle adapters. Human-readable `discover`,
+All 13 supported integration IDs (`hermes`, `codex`, `claude-code`, `opencode`,
+`openclaw`, `antigravity`, `cursor`, `copilot`, `windsurf`, `kiro`,
+`factory-droid`, `cline`, `kilocode`) have dedicated lifecycle adapters. Human-readable `discover`,
 `status`, and `connect` output identifies the detected installation, hook
 verification, memory space, and any activation step. Add `--json` for
 automation.

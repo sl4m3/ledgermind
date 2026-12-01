@@ -1,12 +1,14 @@
 #!/bin/sh
 set -eu
 
-# Pre-filled by https://ledgermind.org/install-cloud.sh?agent=<id>. The link
-# serves this same script with the chosen agent, so `curl <link> | sh` installs
-# and connects without extra flags.
+# Pre-filled by https://ledgermind.org/install-cloud.sh?agent=<id[,id...]>&memory=<mode>&language=<tag>.
+# The link serves this same script with the chosen agents, memory format, and
+# semantic language, so `curl <link> | sh` installs and connects without extra flags.
 DEFAULT_AGENT=""
+DEFAULT_MEMORY="shared"
+DEFAULT_LANGUAGE="en"
 
-VERSION="${LEDGERMIND_CLOUD_VERSION:-0.2.0b1}"
+VERSION="${LEDGERMIND_CLOUD_VERSION:-0.3.4}"
 BASE_URL="${LEDGERMIND_CLOUD_RELEASE_URL:-https://github.com/sl4m3/ledgermind/releases/download/cloud-v${VERSION}}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ledgermind/cloud"
 BIN_DIR="${HOME}/.local/bin"
@@ -14,38 +16,78 @@ ARCHIVE="ledgermind-cloud-${VERSION}.tar.gz"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
+# Complete official ISO 639-1 primary language subtags. Keep in sync with
+# ISO_639_1_CODES in lib/cloud-setup.ts; tests/cloud-setup.test.ts checks it.
+ISO_639_1_CODES="
+aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch
+co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga
+gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja
+jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv
+mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or
+os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr
+ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi
+vo wa wo xh yi yo za zh zu
+"
+
 usage() {
   cat <<'EOF'
-Usage: install-cloud.sh [--agent AGENT] [--no-connect]
+Usage: install-cloud.sh [--agent AGENT[,AGENT...]] [--memory MODE] [--language TAG] [--no-connect]
 
 Installs the LedgerMind Cloud Connector. With --agent, the installer also
-connects that agent and asks for the workspace API key.
+connects the selected agents and asks for the workspace API key once.
 
-  --agent AGENT   codex, claude-code, hermes, opencode, or openclaw
-  --no-connect    install only and print the connect command
-  -h, --help      show this help
+  --agent AGENT     codex, claude-code, hermes, opencode, openclaw, antigravity, cursor, copilot, windsurf, kiro, factory-droid, cline, or kilocode (comma-separated or repeated)
+  --memory MODE     shared (default, workspace-wide) or isolated (per-agent)
+  --language TAG    BCP-47 memory language tag, e.g. en (default), ru, de, es
+  --no-connect      install only and print the connect command
+  -h, --help        show this help
 
-Download link (preselects the agent):
-  https://ledgermind.org/install-cloud.sh?agent=codex
+Download link (preselects agents, memory format, and language):
+  https://ledgermind.org/install-cloud.sh?agent=codex,opencode&memory=shared&language=ru
 
 Streamed usage:
-  curl -fsSL "https://ledgermind.org/install-cloud.sh?agent=codex" | sh
+  curl -fsSL "https://ledgermind.org/install-cloud.sh?agent=codex&memory=shared" | sh
 EOF
 }
 
-agent="$DEFAULT_AGENT"
+agents="$DEFAULT_AGENT"
+memory="$DEFAULT_MEMORY"
+language="$DEFAULT_LANGUAGE"
 connect=auto
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --agent)
       [ "$#" -ge 2 ] || { echo "--agent requires a value" >&2; exit 2; }
-      agent=$2
-      [ -n "$agent" ] || { echo "--agent requires a value" >&2; exit 2; }
+      [ -n "$2" ] || { echo "--agent requires a value" >&2; exit 2; }
+      agents=${agents:+"$agents,"}$2
       shift 2
       ;;
     --agent=*)
-      agent=${1#*=}
-      [ -n "$agent" ] || { echo "--agent requires a value" >&2; exit 2; }
+      val=${1#*=}
+      [ -n "$val" ] || { echo "--agent requires a value" >&2; exit 2; }
+      agents=${agents:+"$agents,"}$val
+      shift
+      ;;
+    --memory)
+      [ "$#" -ge 2 ] || { echo "--memory requires a value" >&2; exit 2; }
+      memory=$2
+      [ -n "$memory" ] || { echo "--memory requires a value" >&2; exit 2; }
+      shift 2
+      ;;
+    --memory=*)
+      memory=${1#*=}
+      [ -n "$memory" ] || { echo "--memory requires a value" >&2; exit 2; }
+      shift
+      ;;
+    --language)
+      [ "$#" -ge 2 ] || { echo "--language requires a value" >&2; exit 2; }
+      language=$2
+      [ -n "$language" ] || { echo "--language requires a value" >&2; exit 2; }
+      shift 2
+      ;;
+    --language=*)
+      language=${1#*=}
+      [ -n "$language" ] || { echo "--language requires a value" >&2; exit 2; }
       shift
       ;;
     --connect)
@@ -68,19 +110,53 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-case "$agent" in
-  '') ;;
-  codex|claude-code|hermes|opencode|openclaw) ;;
+case "$memory" in
+  shared|isolated) ;;
   *)
-    echo "Unsupported agent: $agent" >&2
+    echo "Unsupported memory mode: $memory" >&2
     usage >&2
     exit 2
     ;;
 esac
-if [ -n "$agent" ] && [ "$connect" = auto ]; then
+
+# The primary subtag must be an ISO 639-1 code. An optional script and region
+# follow, as normalizeLanguageTag allows. The list is unquoted on purpose so it
+# splits into one code per line.
+language_primary=$(printf '%s' "$language" | cut -d- -f1 | tr 'A-Z' 'a-z')
+if ! printf '%s' "$language" | grep -Eq '^[A-Za-z]{2}(-[A-Za-z]{4})?(-([A-Za-z]{2}|[0-9]{3}))?$' ||
+  ! printf '%s\n' $ISO_639_1_CODES | grep -Fxq "$language_primary"; then
+  echo "Unsupported language tag: $language" >&2
+  usage >&2
+  exit 2
+fi
+
+agent_list=""
+if [ -n "$agents" ]; then
+  old_ifs=$IFS
+  IFS=,
+  for item in $agents; do
+    [ -n "$item" ] || continue
+    case "$item" in
+      codex|claude-code|hermes|opencode|openclaw|antigravity|cursor|copilot|windsurf|kiro|factory-droid|cline|kilocode) ;;
+      *)
+        IFS=$old_ifs
+        echo "Unsupported agent: $item" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    case " $agent_list " in
+      *" $item "*) ;;
+      *) agent_list=${agent_list:+"$agent_list "}$item ;;
+    esac
+  done
+  IFS=$old_ifs
+fi
+
+if [ -n "$agent_list" ] && [ "$connect" = auto ]; then
   connect=yes
 fi
-if [ "$connect" = yes ] && [ -z "$agent" ]; then
+if [ "$connect" = yes ] && [ -z "$agent_list" ]; then
   echo "--connect requires --agent" >&2
   exit 2
 fi
@@ -118,19 +194,58 @@ if [ "$connect" = yes ]; then
   # read the API key from the terminal. /dev/tty exists as a node even without a
   # controlling terminal, so probe that it can actually be opened.
   if (: </dev/tty) 2>/dev/null; then
-    "$DATA_DIR/venv/bin/ledgermind-cloud" connect "$agent" </dev/tty
+    first=1
+    for item in $agent_list; do
+      if [ "$memory" = isolated ]; then
+        memory_space="${item}-default"
+      else
+        memory_space="default"
+      fi
+      if [ "$first" -eq 1 ]; then
+        "$DATA_DIR/venv/bin/ledgermind-cloud" connect "$item" --memory-space "$memory_space" --language "$language" </dev/tty
+        first=0
+      else
+        "$DATA_DIR/venv/bin/ledgermind-cloud" connect "$item" --memory-space "$memory_space" --language "$language" --reuse-credentials </dev/tty
+      fi
+    done
     echo
     echo "Run ledgermind-cloud doctor to verify the connection."
   else
-    echo "No terminal is attached, so the agent was not connected." >&2
-    echo "Finish with: ledgermind-cloud connect $agent" >&2
+    echo "No terminal is attached, so no agent was connected." >&2
+    first=1
+    for item in $agent_list; do
+      if [ "$memory" = isolated ]; then
+        memory_space="${item}-default"
+      else
+        memory_space="default"
+      fi
+      if [ "$first" -eq 1 ]; then
+        echo "Finish with: ledgermind-cloud connect $item --memory-space $memory_space --language $language" >&2
+        first=0
+      else
+        echo "  and: ledgermind-cloud connect $item --memory-space $memory_space --language $language --reuse-credentials" >&2
+      fi
+    done
   fi
-elif [ -n "$agent" ]; then
-  echo "Connect it with: ledgermind-cloud connect $agent"
+elif [ -n "$agent_list" ]; then
+  first=1
+  for item in $agent_list; do
+    if [ "$memory" = isolated ]; then
+      memory_space="${item}-default"
+    else
+      memory_space="default"
+    fi
+    if [ "$first" -eq 1 ]; then
+      echo "Connect it with: ledgermind-cloud connect $item --memory-space $memory_space --language $language"
+      first=0
+    else
+      echo "  and: ledgermind-cloud connect $item --memory-space $memory_space --language $language --reuse-credentials"
+    fi
+  done
 else
   echo "Create an API key in your dashboard, then connect an agent:"
-  echo "  ledgermind-cloud connect AGENT"
-  echo "Supported agents: codex, claude-code, hermes, opencode, openclaw"
+  echo "  ledgermind-cloud connect AGENT --language $language"
+  echo "Supported agents: codex, claude-code, hermes, opencode, openclaw, antigravity, cursor, copilot, windsurf, kiro, factory-droid, cline, kilocode"
 fi
 
 echo "Ensure $BIN_DIR is on your PATH. Then run ledgermind-cloud doctor to check connectivity."

@@ -53,13 +53,35 @@ def _config(tmp_path: Path, *, enabled: bool = True) -> LifecycleConfig:
     )
 
 
-def test_legacy_cursor_hook_config_is_not_activated(tmp_path: Path) -> None:
-    config_path = tmp_path / "cursor.json"
+def test_unknown_target_config_is_rejected(tmp_path: Path) -> None:
+    config_path = tmp_path / "unknown.json"
     payload = asdict(_config(tmp_path))
-    payload["target"] = "cursor"
+    payload["target"] = "unknown-agent"
     config_path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="unsupported integration target"):
         load_lifecycle_config(config_path)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "antigravity",
+        "cursor",
+        "copilot",
+        "windsurf",
+        "kiro",
+        "factory-droid",
+        "cline",
+        "kilocode",
+    ],
+)
+def test_new_targets_are_accepted_by_lifecycle_config(tmp_path: Path, target: str) -> None:
+    config_path = tmp_path / f"{target}.json"
+    payload = asdict(_config(tmp_path))
+    payload["target"] = target
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+    loaded = load_lifecycle_config(config_path)
+    assert loaded.target == target
 
 
 def test_lifecycle_config_rejects_unknown_retrieval_schema(tmp_path: Path) -> None:
@@ -148,15 +170,25 @@ def test_native_hook_scope_tracks_repository_changes_without_invented_task_conte
         payload = {"session_id": "same-session", "cwd": str(cwd), "prompt": "continue"}
         assert handle_hook(config, "UserPromptSubmit", payload)["additional_context"]
         query = client.queries[-1]
-        assert query["repository_id"] == str(repository)
+        assert "repository_id" not in query
         assert query["conversation_id"] == "same-session"
         assert "project_id" not in query
         assert "task_id" not in query
         assert "query_context" not in query
         handle_hook(config, "Stop", {**payload, "last_assistant_message": "done"})
         resolution = client.submitted[-1]["source"]["extensions"]["ledgermind_resolution"]
-        assert resolution["repository_id"] == query["repository_id"]
+        assert resolution["repository_id"] is None
         assert resolution["conversation_id"] == query["conversation_id"]
+
+        project_payload = {**payload, "project_id": f"proj-{index}"}
+        assert handle_hook(config, "UserPromptSubmit", project_payload)["additional_context"]
+        project_query = client.queries[-1]
+        assert project_query["project_id"] == f"proj-{index}"
+        assert project_query["repository_id"] == str(repository)
+        handle_hook(config, "Stop", {**project_payload, "last_assistant_message": "done"})
+        project_resolution = client.submitted[-1]["source"]["extensions"]["ledgermind_resolution"]
+        assert project_resolution["project_id"] == f"proj-{index}"
+        assert project_resolution["repository_id"] == str(repository)
 
 
 def test_background_drain_delivers_every_queued_round(tmp_path: Path, monkeypatch) -> None:
@@ -979,3 +1011,296 @@ def test_background_drain_accepts_explicit_deadline(tmp_path: Path, monkeypatch)
     assert bridge_module.drain_ready(config, max_seconds=5) == 45
     assert spool.stats().ready_delivery == 0
     assert len(client.submitted) == 45
+
+
+def test_format_hook_output_per_target() -> None:
+    from ledgermind_integrations.adapters.lifecycle import format_hook_output
+
+    ctx = {"additional_context": "remember canary"}
+
+    assert json.loads(format_hook_output("antigravity", "PreInvocation", ctx)) == {
+        "injectSteps": [{"systemMessage": {"systemMessage": "remember canary"}}]
+    }
+    assert json.loads(format_hook_output("antigravity", "PreInvocation", {})) == {}
+    assert json.loads(format_hook_output("antigravity", "PreToolUse", {})) == {"decision": "allow"}
+    assert json.loads(format_hook_output("antigravity", "Stop", {})) == {"decision": "allow"}
+
+    assert json.loads(format_hook_output("cursor", "preToolUse", {})) == {"permission": "allow"}
+    assert json.loads(format_hook_output("cursor", "beforeSubmitPrompt", ctx)) == {
+        "continue": True,
+        "additional_context": "remember canary",
+    }
+    assert json.loads(format_hook_output("cursor", "beforeSubmitPrompt", {})) == {"continue": True}
+    assert json.loads(format_hook_output("cursor", "sessionStart", ctx)) == {
+        "additional_context": "remember canary"
+    }
+
+    assert json.loads(format_hook_output("copilot", "preToolUse", {})) == {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+        }
+    }
+    assert json.loads(format_hook_output("copilot", "userPromptSubmitted", ctx)) == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "remember canary",
+        }
+    }
+
+    assert json.loads(format_hook_output("cline", "UserPromptSubmit", ctx)) == {
+        "cancel": False,
+        "contextModification": "remember canary",
+    }
+    assert json.loads(format_hook_output("cline", "PreToolUse", {})) == {"cancel": False}
+
+    assert format_hook_output("kiro", "UserPromptSubmit", ctx) == "remember canary"
+    assert format_hook_output("kiro", "UserPromptSubmit", {}) == ""
+    assert json.loads(format_hook_output("kiro", "PreToolUse", {})) == {}
+
+    assert json.loads(format_hook_output("windsurf", "pre_user_prompt", ctx)) == {}
+    assert json.loads(format_hook_output("codex", "UserPromptSubmit", ctx)) == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "remember canary",
+        }
+    }
+
+
+def test_antigravity_lifecycle_dedups_preinvocation_and_reads_transcript(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    config = replace(_config(tmp_path), target="antigravity")
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"role": "user", "content": "fix bug"})
+        + "\n"
+        + json.dumps({"role": "assistant", "content": "Patched and verified."})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    first = handle_hook(
+        config,
+        "PreInvocation",
+        {"conversationId": "conv-1", "lastUserInput": "fix bug", "cwd": str(tmp_path)},
+    )
+    assert "additional_context" in first
+
+    # Second PreInvocation in the same turn (after a tool call) must not duplicate
+    # the user message or trigger a second recall.
+    second = handle_hook(
+        config,
+        "PreInvocation",
+        {"conversationId": "conv-1", "lastUserInput": "fix bug", "cwd": str(tmp_path)},
+    )
+    assert second == {}
+
+    handle_hook(
+        config,
+        "PreToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {"id": "tc-1", "name": "run_command", "args": {"CommandLine": "pytest"}},
+        },
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {"id": "tc-1", "name": "run_command", "args": {"CommandLine": "pytest"}},
+            "output": "1 passed",
+        },
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"conversationId": "conv-1", "transcriptPath": str(transcript)},
+    )
+
+    assert len(client.submitted) == 1
+    events = client.submitted[0]["round"]["events"]
+    assert [e["kind"] for e in events] == ["message", "tool_call", "tool_result", "message"]
+    assert events[0]["content"] == [{"type": "text", "text": "fix bug"}]
+    assert events[1]["tool_name"] == "run_command"
+    assert events[1]["tool_call_id"] == "tc-1"
+    assert events[-1]["content"] == [{"type": "text", "text": "Patched and verified."}]
+
+
+def test_windsurf_copilot_kiro_cline_cursor_hook_lifecycle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+
+    # Windsurf
+    ws = replace(_config(tmp_path / "ws"), target="windsurf")
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(
+        ws,
+        "pre_run_command",
+        {"trajectory_id": "traj-1", "tool_info": {"command_line": "ls"}},
+    )
+    handle_hook(
+        ws,
+        "post_run_command",
+        {"trajectory_id": "traj-1", "tool_info": {"command_line": "ls", "output": "ok"}},
+    )
+    handle_hook(
+        ws,
+        "post_cascade_response",
+        {"trajectory_id": "traj-1", "agent_response": "All good."},
+    )
+    assert client.submitted[-1]["source"]["system"] == "windsurf"
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "All good."}
+    ]
+
+    # Copilot
+    cp = replace(_config(tmp_path / "cp"), target="copilot")
+    res = handle_hook(cp, "userPromptSubmitted", {"sessionId": "cp-1", "prompt": "hello"})
+    assert "additional_context" in res
+    handle_hook(cp, "sessionEnd", {"sessionId": "cp-1"})
+    bridge_module._deliver_ready(cp, "cp-1")
+    assert client.submitted[-1]["source"]["system"] == "copilot"
+
+    # Cline
+    cl = replace(_config(tmp_path / "cl"), target="cline")
+    handle_hook(cl, "TaskStart", {"taskId": "task-1"})
+    res = handle_hook(cl, "UserPromptSubmit", {"taskId": "task-1", "prompt": "run"})
+    assert "additional_context" in res
+    handle_hook(cl, "TaskComplete", {"taskId": "task-1", "response": "Finished"})
+    assert client.submitted[-1]["source"]["system"] == "cline"
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "Finished"}
+    ]
+
+    # Kiro
+    kr = replace(_config(tmp_path / "kr"), target="kiro")
+    res = handle_hook(kr, "UserPromptSubmit", {"session_id": "kiro-1", "prompt": "explain"})
+    assert "additional_context" in res
+    handle_hook(kr, "Stop", {"session_id": "kiro-1", "last_assistant_message": "Explained"})
+    assert client.submitted[-1]["source"]["system"] == "kiro"
+
+    # Cursor
+    cu = replace(_config(tmp_path / "cu"), target="cursor")
+    res = handle_hook(cu, "beforeSubmitPrompt", {"conversation_id": "cur-1", "prompt": "plan"})
+    assert "additional_context" in res
+    handle_hook(cu, "afterAgentResponse", {"conversation_id": "cur-1", "text": "Planned"})
+    handle_hook(cu, "stop", {"conversation_id": "cur-1"})
+    assert client.submitted[-1]["source"]["system"] == "cursor"
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "Planned"}
+    ]
+
+
+def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "cline-repo"
+    (repo / ".git").mkdir(parents=True)
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+
+    cl = replace(_config(tmp_path / "cl-real"), target="cline")
+    base = {
+        "taskId": "conv_real_1",
+        "workspaceRoots": [str(repo)],
+        "workspaceInfo": {"rootPath": str(repo), "hint": "repo"},
+    }
+
+    handle_hook(cl, "TaskStart", {**base, "hookName": "agent_start", "taskStart": {"taskMetadata": {}}})
+    prompt_res = handle_hook(
+        cl,
+        "UserPromptSubmit",
+        {
+            **base,
+            "hookName": "prompt_submit",
+            "userPromptSubmit": {"prompt": "Check deploy rules", "attachments": []},
+        },
+    )
+    assert "Use canary first." in prompt_res["additional_context"]
+
+    pre_res = handle_hook(
+        cl,
+        "PreToolUse",
+        {
+            **base,
+            "hookName": "tool_call",
+            "tool_call": {"id": "call-99", "name": "run_commands", "input": {"command": "ls"}},
+            "preToolUse": {"toolName": "run_commands", "parameters": {"command": "ls"}},
+        },
+    )
+    assert "Use canary first." in pre_res["additional_context"]
+    # Consumed once so subsequent tool calls in the same turn don't repeat it.
+    assert handle_hook(
+        cl,
+        "PreToolUse",
+        {
+            **base,
+            "hookName": "tool_call",
+            "tool_call": {"id": "call-100", "name": "read_files", "input": {"path": "README.md"}},
+        },
+    ) == {}
+
+    handle_hook(
+        cl,
+        "PostToolUse",
+        {
+            **base,
+            "hookName": "tool_result",
+            "tool_result": {"id": "call-99", "name": "run_commands", "input": {"command": "ls"}, "output": "README.md"},
+            "postToolUse": {"toolName": "run_commands", "parameters": {"command": "ls"}, "result": "README.md", "success": True},
+        },
+    )
+    handle_hook(
+        cl,
+        "TaskComplete",
+        {
+            **base,
+            "hookName": "agent_end",
+            "turn": {"outputText": "Checked deploy rules.", "status": "completed"},
+            "taskComplete": {"taskMetadata": {}},
+        },
+    )
+
+    raw = client.submitted[-1]
+    assert raw["source"]["system"] == "cline"
+    assert raw["source"]["extensions"]["ledgermind_resolution"]["repository_id"] is None
+
+    # When project_id is provided alongside workspaceRoots/workspaceInfo, repository_id is preserved.
+    base_with_project = {**base, "project_id": "demo-project"}
+    handle_hook(
+        cl,
+        "UserPromptSubmit",
+        {
+            **base_with_project,
+            "hookName": "prompt_submit",
+            "userPromptSubmit": {"prompt": "Second turn", "attachments": []},
+        },
+    )
+    handle_hook(
+        cl,
+        "TaskComplete",
+        {
+            **base_with_project,
+            "hookName": "agent_end",
+            "turn": {"outputText": "Done.", "status": "completed"},
+        },
+    )
+    assert (
+        client.submitted[-1]["source"]["extensions"]["ledgermind_resolution"]["repository_id"]
+        == str(repo)
+    )
+    raw = client.submitted[0]
+    events = raw["round"]["events"]
+    assert [e["kind"] for e in events] == ["message", "tool_call", "tool_call", "tool_result", "message"]
+    assert events[0]["content"] == [{"type": "text", "text": "Check deploy rules"}]
+    assert events[1]["tool_name"] == "run_commands"
+    assert events[1]["tool_call_id"] == "call-99"
+    assert events[3]["status"] == "success"
+    assert events[-1]["content"] == [{"type": "text", "text": "Checked deploy rules."}]

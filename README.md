@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="Stable release: 5.1.0" src="https://img.shields.io/badge/stable-5.1.0-2563eb">
   <img alt="Local first" src="https://img.shields.io/badge/memory-local--first-16a34a">
-  <img alt="Six supported agent adapters" src="https://img.shields.io/badge/adapters-6_supported-2563eb">
+  <img alt="13 supported agent adapters" src="https://img.shields.io/badge/adapters-13_supported-2563eb">
   <img alt="Core network access: none" src="https://img.shields.io/badge/Core_network_access-none-111827">
 </p>
 
@@ -151,6 +151,14 @@ via the lightweight Cloud Connector).
 | Claude Code CLI | Available | Restart an already running session |
 | OpenCode | Available | Restart an already running session |
 | OpenClaw | Available | Restart an already running session |
+| Antigravity (CLI / Desktop / IDE) | Available | Lifecycle hooks in `~/.gemini/config/hooks.json` |
+| Cursor / Grok Build | Available | Lifecycle hooks in `~/.cursor/hooks.json` |
+| GitHub Copilot CLI / VS Code | Available | Agent hooks in `~/.copilot/hooks/ledgermind.json` |
+| Windsurf | Available | Cascade hooks in `~/.codeium/windsurf/hooks.json` |
+| Kiro | Available | Agent hooks in `~/.kiro/agents/ledgermind.json` |
+| Factory Droid | Available | Lifecycle hooks in `~/.factory/settings.json` |
+| Cline | Available | Hook scripts in `~/.cline/hooks/` |
+| Kilo Code | Available | Native JS plugin in `~/.config/kilo/plugins/ledgermind.js` |
 
 The published `5.1.0` package supports **Linux x86_64** (Linux aarch64 is part
 of the platform design, not included in this release). Legacy `3.x` and `4.x`
@@ -372,11 +380,27 @@ requires trusting new hooks via `/hooks`):
 
 ```bash
 ledgermind integrations discover --json
+ledgermind integrations connect <agent> --json
+```
+
+Supported `<agent>` IDs: `hermes`, `codex`, `claude-code`, `opencode`, `openclaw`,
+`antigravity`, `cursor`, `copilot`, `windsurf`, `kiro`, `factory-droid`, `cline`,
+`kilocode`. For example:
+
+```bash
 ledgermind integrations connect hermes --json
 ledgermind integrations connect codex --json
 ledgermind integrations connect claude-code --json
 ledgermind integrations connect opencode --json
 ledgermind integrations connect openclaw --json
+ledgermind integrations connect antigravity --json
+ledgermind integrations connect cursor --json
+ledgermind integrations connect copilot --json
+ledgermind integrations connect windsurf --json
+ledgermind integrations connect kiro --json
+ledgermind integrations connect factory-droid --json
+ledgermind integrations connect cline --json
+ledgermind integrations connect kilocode --json
 ```
 
 **Verify installation** (`installed` → `connected` → `enabled` → `active`):
@@ -505,7 +529,7 @@ the proprietary Core, Cloud backend, inference boundary, and lab).
 | Path / Channel | Contents / Entry point | License |
 |---|---|---|
 | [`protocol/`](protocol) | RawRound/ContextView contracts, JSON schemas, conformance fixtures | Apache-2.0 |
-| [`integrations/`](integrations) | Agent adapters (Hermes, Codex, Claude Code, OpenCode, OpenClaw) and capture runtime | Apache-2.0 |
+| [`integrations/`](integrations) | Agent adapters (Hermes, Codex, Claude Code, OpenCode, OpenClaw, Antigravity, Cursor, Copilot, Windsurf, Kiro, Factory Droid, Cline, Kilo Code) and capture runtime | Apache-2.0 |
 | [`local/`](local) | LedgerMind Local `5.x` CLI, service, installer, tests ([`local/LICENSE`](local/LICENSE)) | BUSL-1.1 |
 | [`cloud/`](cloud) | Cloud Connector channel (`https://ledgermind.org/install-cloud.sh`, `cloud-v*`) | Apache-2.0 |
 | [`skills/`](skills), [`benchmarks/`](benchmarks) | Agent discovery skill and published `2026-11-22` benchmark artifacts | Apache-2.0 |
