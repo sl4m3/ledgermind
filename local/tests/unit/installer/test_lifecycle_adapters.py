@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from ledgermind_local.installer.models import (
     EmbeddingApiConfig,
     EmbeddingConfig,

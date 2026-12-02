@@ -369,7 +369,9 @@ def _merge_hooks(
             if spec.hook_format == "cursor":
                 retained.append({"command": command})
             elif spec.hook_format == "copilot":
-                retained.append({"type": "command", "bash": command, "timeoutSec": timeout})
+                retained.append(
+                    {"type": "command", "bash": command, "timeoutSec": timeout}
+                )
             else:
                 retained.append({"command": command, "show_output": False})
             hooks[host_event] = retained
@@ -404,7 +406,9 @@ def _merge_hooks(
         hooks[host_event] = cleaned
 
 
-def _remove_hooks(payload: dict[str, Any], spec: LifecycleTargetSpec | None = None) -> int:
+def _remove_hooks(
+    payload: dict[str, Any], spec: LifecycleTargetSpec | None = None
+) -> int:
     if spec is not None and spec.hook_format == "antigravity":
         block = payload.get("ledgermind")
         if isinstance(block, dict):
@@ -562,10 +566,9 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             os.chmod(target, 0o700)
             record_path = self._integration_dir(context) / "installation-record.json"
             previous_record = _read_object(record_path) if record_path.is_file() else {}
-            previous_files = (
-                previous_record.get("files")
-                if isinstance(previous_record.get("files"), dict)
-                else {}
+            previous_files_value = previous_record.get("files")
+            previous_files: Mapping[str, Any] = (
+                previous_files_value if isinstance(previous_files_value, dict) else {}
             )
             record: dict[str, Any] = {
                 "schema_version": 1,
@@ -576,7 +579,9 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             for host_event, (command, _timeout) in commands.items():
                 script = target / host_event
                 before = _preserved_before_state(previous_files, script)
-                content = f"#!/usr/bin/env sh\n# managed-by: ledgermind\nexec {command}\n"
+                content = (
+                    f"#!/usr/bin/env sh\n# managed-by: ledgermind\nexec {command}\n"
+                )
                 temporary = script.with_name(f".{script.name}.{uuid4().hex}.tmp")
                 temporary.write_text(content, encoding="utf-8")
                 os.chmod(temporary, 0o700)
@@ -655,7 +660,9 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
         integration_dir = self._integration_dir(context)
         if self.spec.hook_format == "cline":
             record_path = integration_dir / "installation-record.json"
-            record = _read_object(record_path) if record_path.is_file() else {"files": {}}
+            record = (
+                _read_object(record_path) if record_path.is_file() else {"files": {}}
+            )
             restored, skipped = _restore_recorded_files(record)
             if purge and integration_dir.exists():
                 shutil.rmtree(integration_dir)
@@ -792,10 +799,9 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
         plugin_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         record_path = self._integration_dir(context) / "installation-record.json"
         previous_record = _read_object(record_path) if record_path.is_file() else {}
-        previous_files = (
-            previous_record.get("files")
-            if isinstance(previous_record.get("files"), dict)
-            else {}
+        previous_files_value = previous_record.get("files")
+        previous_files: Mapping[str, Any] = (
+            previous_files_value if isinstance(previous_files_value, dict) else {}
         )
         record: dict[str, Any] = {"schema_version": 1, "target": self.id, "files": {}}
         if self.id in {"opencode", "kilocode"}:

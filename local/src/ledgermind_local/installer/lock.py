@@ -82,7 +82,7 @@ def update_lock(path: str | Path) -> Iterator[Path]:
             ) from exc
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, f"pid={os.getpid()}\n".encode("utf-8"))
+        os.write(fd, f"pid={os.getpid()}\n".encode())
         yield lock_path
     finally:
         with suppress(OSError):

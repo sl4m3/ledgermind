@@ -73,9 +73,8 @@ def test_update_barrier_recovers_after_sigkill(tmp_path: Path) -> None:
 
         with pytest.raises(
             RuntimeError, match="another runtime update is already in progress"
-        ) as exc_info:
-            with _update_barrier(paths):
-                pass
+        ) as exc_info, _update_barrier(paths):
+            pass
         assert str(paths.update_lock) in str(exc_info.value)
 
         supervisor = RuntimeSupervisor(
