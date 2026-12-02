@@ -635,14 +635,18 @@ def _installed_home(
 
 
 def _snapshot(paths: InstallerPaths) -> dict[str, tuple[str, bytes | str]]:
-    """Every file, directory and link under the home, except the download cache."""
+    """Every file, directory and link under the home, except the download cache and update lock."""
 
     assert paths.home_override is not None
     tree: dict[str, tuple[str, bytes | str]] = {}
     for current, dirnames, filenames in os.walk(paths.home_override):
         for name in (*dirnames, *filenames):
             path = Path(current) / name
-            if path == paths.downloads_dir or paths.downloads_dir in path.parents:
+            if (
+                path == paths.downloads_dir
+                or paths.downloads_dir in path.parents
+                or path == paths.update_lock
+            ):
                 continue
             key = path.relative_to(paths.home_override).as_posix()
             if path.is_symlink():

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `ledgermind update` and `ledgermind rollback` now hold a kernel-managed `flock` lock (`runtime/update.lock`) instead of creating a static `update-in-progress` marker file, so killed or interrupted updates no longer permanently block subsequent updates, rollbacks, or runtime leases, and error messages include the lock file path.
+
 ## 5.1.0 - 2026-11-28
 
 ### Added

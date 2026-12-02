@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from ledgermind_inference.provider_telemetry import TELEMETRY_ENV
 
-from ledgermind_local.installer.lock import InstallerLock
+from ledgermind_local.installer.lock import InstallerLock, is_update_lock_held
 from ledgermind_local.installer.paths import InstallerPaths
 
 from .endpoint import DEFAULT_ENDPOINT, validate_endpoint
@@ -163,8 +163,10 @@ class RuntimeSupervisor:
         return tuple(command)
 
     def _assert_update_not_in_progress(self) -> None:
-        if (self.paths.runtime_dir / "update-in-progress").is_file():
-            raise RuntimeError("runtime update is in progress")
+        if is_update_lock_held(self.paths.update_lock):
+            raise RuntimeError(
+                f"runtime update is in progress ({self.paths.update_lock})"
+            )
 
     @staticmethod
     def _reaper_environment() -> dict[str, str]:

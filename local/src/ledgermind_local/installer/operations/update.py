@@ -19,7 +19,7 @@ from ...persistence import open_sqlite_connection
 from ...runtime.supervisor import RuntimeSupervisor
 from ..config_writer import load_installer_config, write_local_config
 from ..errors import ConfigurationError, InstallerError
-from ..lock import InstallerLock
+from ..lock import InstallerLock, update_lock
 from ..manifest import InstallManifest, load_manifest
 from ..models import InstallerConfig
 from ..paths import InstallerPaths
@@ -105,20 +105,8 @@ def _assert_generation_capabilities_ready(database: Path) -> None:
 
 @contextmanager
 def _update_barrier(paths: InstallerPaths):
-    paths.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    barrier = paths.runtime_dir / "update-in-progress"
-    try:
-        descriptor = os.open(barrier, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise RuntimeError("another runtime update is already in progress") from exc
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(f"pid={os.getpid()}\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+    with update_lock(paths.update_lock):
         yield
-    finally:
-        barrier.unlink(missing_ok=True)
 
 
 def _backup_files(*targets: Path) -> list[FileBackup]:

@@ -52,6 +52,7 @@ class InstallerPaths:
         self.install_lock = self.state_dir / "install.lock"
         self.install_history = self.state_dir / "install-history.jsonl"
         self.runtime_state = self.runtime_dir / "state.json"
+        self.update_lock = self.runtime_dir / "update.lock"
         self.bin_link = self.bin_home / "ledgermind"
 
     def all_private_dirs(self) -> tuple[Path, ...]:

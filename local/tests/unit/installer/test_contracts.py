@@ -42,6 +42,7 @@ from ledgermind_local.installer.models import (
 from ledgermind_local.installer.models import (
     LocalEmbeddingConfig as InstallerLocalEmbeddingConfig,
 )
+from ledgermind_local.installer.operations.update import _update_barrier
 from ledgermind_local.installer.paths import InstallerPaths
 from ledgermind_local.installer.verify import verify_ed25519
 from ledgermind_local.runtime.process import process_start_ticks
@@ -807,16 +808,15 @@ def test_runtime_restarts_missing_process_while_a_lease_is_active(
 
 def test_runtime_does_not_start_or_restart_during_update(tmp_path: Path) -> None:
     paths = InstallerPaths(home_override=tmp_path)
-    paths.runtime_dir.mkdir(parents=True)
-    barrier = paths.runtime_dir / "update-in-progress"
-    barrier.write_text("pid=123\n", encoding="utf-8")
     supervisor = RuntimeSupervisor(
         paths,
         commands={"local": ("/bin/sleep", "60")},
     )
 
-    with pytest.raises(RuntimeError, match="update is in progress"):
-        supervisor.acquire(client="agent", session_id="one")
+    with _update_barrier(paths):
+        with pytest.raises(RuntimeError, match="update is in progress") as exc_info:
+            supervisor.acquire(client="agent", session_id="one")
+        assert str(paths.update_lock) in str(exc_info.value)
 
     assert supervisor.processes.running() == {}
 

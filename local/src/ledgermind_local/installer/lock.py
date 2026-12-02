@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TextIO
 
@@ -57,4 +59,60 @@ class InstallerLock:
         handle.close()
 
 
-__all__ = ["InstallerLock"]
+@contextmanager
+def update_lock(path: str | Path) -> Iterator[Path]:
+    """Acquire an exclusive non-blocking flock for update/rollback operations."""
+
+    lock_path = Path(path).expanduser()
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(lock_path.parent, 0o700)
+    try:
+        import fcntl
+    except ImportError as exc:  # pragma: no cover - first release is Linux only
+        raise RuntimeError("update lock is unsupported on this platform") from exc
+
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"another runtime update is already in progress ({lock_path})"
+            ) from exc
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"pid={os.getpid()}\n".encode("utf-8"))
+        yield lock_path
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def is_update_lock_held(path: str | Path) -> bool:
+    """Check non-blockingly whether an exclusive update lock is currently held."""
+
+    lock_path = Path(path).expanduser()
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - first release is Linux only
+        os.close(fd)
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+__all__ = ["InstallerLock", "is_update_lock_held", "update_lock"]
