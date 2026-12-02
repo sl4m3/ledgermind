@@ -1,10 +1,21 @@
 # Changelog
 
-## Unreleased
+## 5.2.0 - 2026-12-02
+
+### Added
+
+- Added eight more client integrations — Antigravity (CLI, Desktop and IDE), Cursor / Grok Build, GitHub Copilot CLI and VS Code, Windsurf, Kiro, Factory Droid, Cline and Kilo Code — bringing the total to 13, each supporting connecting, enabling and disabling, status checks, and installation detection.
+- Added round health metrics in LedgerMind Cloud, one-command reprocessing of failed rounds within the 14-day window, and alerts for failed and stuck rounds.
+
+### Changed
+
+- After a core update, previously failed rounds are automatically resubmitted for processing once; temporary provider errors are consistently treated as retryable, with retries spaced further apart.
+- Conversation text used for processing is now deleted at the next cleanup after successful processing; failed and partially processed rounds keep it for a limited time for diagnostics and reprocessing, then it is deleted. Stored knowledge, metadata, and billing are unaffected.
 
 ### Fixed
 
-- `ledgermind update` and `ledgermind rollback` now hold a kernel-managed `flock` lock (`runtime/update.lock`) instead of creating a static `update-in-progress` marker file, so killed or interrupted updates no longer permanently block subsequent updates, rollbacks, or runtime leases, and error messages include the lock file path.
+- Fixed an update and rollback failure where an interrupted update could permanently block later updates and rollbacks; the block now clears automatically, and error messages name the file involved.
+- Fixed workspace data cleanup so it also removes related diagnostic records, leaving no leftovers.
 
 ## 5.1.0 - 2026-11-28
 
