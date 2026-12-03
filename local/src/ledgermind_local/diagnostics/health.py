@@ -13,6 +13,7 @@ from ledgermind_local.persistence.rounds_migrations import (
     MigrationError,
     apply_migrations,
 )
+from ledgermind_local.platform import is_pid_running
 
 _DATABASE_ERROR = "database unavailable"
 
@@ -49,15 +50,7 @@ def _check_migrations(database_path: Path) -> tuple[bool, str]:
 
 
 def _is_process_running(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return is_pid_running(pid)
 
 
 def _read_lock_payload(lock_path: Path) -> dict[str, Any]:

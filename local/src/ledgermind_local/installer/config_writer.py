@@ -42,6 +42,7 @@ from .secret_refs import (
     RERANKER_SECRET_REF,
 )
 from .secrets.base import SecretBackend
+from ..platform import set_private_file_mode
 from .secrets.file_store import FileSecretStore
 
 LOCAL_MODEL_SERVICE_ENDPOINT = "http://127.0.0.1:8767"
@@ -56,13 +57,13 @@ def _write_private_json(path: Path, payload: object) -> None:
             mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as handle:
             temporary = Path(handle.name)
-            os.fchmod(handle.fileno(), 0o600)
+            set_private_file_mode(temporary)
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
-        os.chmod(path, 0o600)
+        set_private_file_mode(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

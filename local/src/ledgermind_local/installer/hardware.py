@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import platform
 import re
 import subprocess
 from dataclasses import dataclass
+
+from ..platform import IS_LINUX, IS_MACOS, IS_WINDOWS
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,17 +70,56 @@ def detect_devices() -> tuple[Device, ...]:
                 int(number.group()) * 1024 * 1024 if number else None,
             )
         )
-    rocm = _command_output(["rocminfo"])
-    if rocm or os.path.exists("/dev/kfd"):
+    rocm = _command_output(["rocminfo"]) if IS_LINUX else None
+    if IS_LINUX and (rocm or os.path.exists("/dev/kfd")):
         devices.append(
             Device(
                 "rocm", True, "AMD ROCm device", detail="rocminfo or /dev/kfd detected"
+            )
+        )
+    if IS_MACOS and platform.machine().lower() in {"arm64", "aarch64"}:
+        devices.append(
+            Device(
+                "mps",
+                True,
+                "Apple Silicon GPU (Metal/MPS)",
+                memory_bytes=ram_bytes,
+                detail="Apple Silicon unified memory",
             )
         )
     return tuple(devices)
 
 
 def _ram_bytes() -> int | None:
+    if IS_WINDOWS:
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys)
+        return None
+    if IS_MACOS:
+        raw = _command_output(["sysctl", "-n", "hw.memsize"])
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+        return None
     try:
         with open("/proc/meminfo", encoding="ascii") as handle:
             for line in handle:

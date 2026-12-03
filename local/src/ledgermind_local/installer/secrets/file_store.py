@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from ...platform import set_private_file_mode
 from ..permissions import assert_private, ensure_private_dir
 
 
@@ -38,7 +39,7 @@ class FileSecretStore:
                 mode="w", encoding="utf-8", dir=self.path.parent, delete=False
             ) as handle:
                 temporary = Path(handle.name)
-                os.fchmod(handle.fileno(), 0o600)
+                set_private_file_mode(temporary)
                 json.dump(
                     {"secrets": values}, handle, sort_keys=True, separators=(",", ":")
                 )
@@ -46,7 +47,7 @@ class FileSecretStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             temporary.replace(self.path)
-            os.chmod(self.path, 0o600)
+            set_private_file_mode(self.path, restrict_acl=True)
             assert_private(self.path, directory=False)
         finally:
             if temporary is not None:

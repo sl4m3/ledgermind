@@ -4,6 +4,7 @@
   "policy": "Wheels are published as release assets, never as source. Installers embed the same wheels in the signed payload; a rebuild from this repository needs the matching wheel.",
   "wheels": [
     {
+      "platform": "linux-x86_64",
       "release": "5.0.0",
       "name": "ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl",
       "package": "ledgermind-inference",

@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from ..platform import IS_WINDOWS, executable_name, set_private_dir_mode
 
-def _xdg(name: str, default: Path) -> Path:
+
+def _env_dir(name: str, default: Path) -> Path:
     value = os.environ.get(name, "").strip()
     return Path(value).expanduser() if value else default
 
@@ -25,11 +27,19 @@ class InstallerPaths:
             self.state_home = root / ".local" / "state"
             self.cache_home = root / ".cache"
             self.bin_home = root / ".local" / "bin"
+        elif IS_WINDOWS:
+            roaming = _env_dir("APPDATA", home / "AppData" / "Roaming")
+            local = _env_dir("LOCALAPPDATA", home / "AppData" / "Local")
+            self.config_home = roaming
+            self.data_home = local
+            self.state_home = local
+            self.cache_home = local
+            self.bin_home = local / "ledgermind" / "bin"
         else:
-            self.config_home = _xdg("XDG_CONFIG_HOME", home / ".config")
-            self.data_home = _xdg("XDG_DATA_HOME", home / ".local" / "share")
-            self.state_home = _xdg("XDG_STATE_HOME", home / ".local" / "state")
-            self.cache_home = _xdg("XDG_CACHE_HOME", home / ".cache")
+            self.config_home = _env_dir("XDG_CONFIG_HOME", home / ".config")
+            self.data_home = _env_dir("XDG_DATA_HOME", home / ".local" / "share")
+            self.state_home = _env_dir("XDG_STATE_HOME", home / ".local" / "state")
+            self.cache_home = _env_dir("XDG_CACHE_HOME", home / ".cache")
             self.bin_home = home / ".local" / "bin"
 
         self.config_dir = self.config_home / "ledgermind"
@@ -53,7 +63,7 @@ class InstallerPaths:
         self.install_history = self.state_dir / "install-history.jsonl"
         self.runtime_state = self.runtime_dir / "state.json"
         self.update_lock = self.runtime_dir / "update.lock"
-        self.bin_link = self.bin_home / "ledgermind"
+        self.bin_link = self.bin_home / executable_name("ledgermind")
 
     def all_private_dirs(self) -> tuple[Path, ...]:
         return (
@@ -75,7 +85,7 @@ class InstallerPaths:
     def ensure(self) -> None:
         for path in self.all_private_dirs():
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(path, 0o700)
+            set_private_dir_mode(path)
 
     def release_dir(self, release_version: str) -> Path:
         if not release_version or "/" in release_version or "\\" in release_version:

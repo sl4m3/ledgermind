@@ -11,6 +11,8 @@ from typing import cast
 
 from typing_extensions import Self
 
+from .platform import is_pid_running, set_private_file_mode
+
 
 class ServiceLockError(RuntimeError):
     """Raised when lock cannot be acquired."""
@@ -55,11 +57,11 @@ class ServiceLock:
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 0o600,
             )
-            try:
-                os.write(fd, payload.encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload.encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            set_private_file_mode(self.lock_path)
             return
         except FileExistsError:
             raise ServiceLockError("service is already running")
@@ -74,15 +76,7 @@ class ServiceLock:
         return payload
 
     def _is_running_pid(self, pid: int) -> bool:
-        if pid <= 0:
-            return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
+        return is_pid_running(pid)
 
     def _maybe_cleanup_stale_lock(self) -> bool:
         if not self.lock_path.exists():

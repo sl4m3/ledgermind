@@ -6,6 +6,8 @@ import os
 import re
 from pathlib import Path
 
+from .platform import IS_WINDOWS, executable_name
+
 
 class ServicePaths:
     """Explicit filesystem layout for local runtime data."""
@@ -14,12 +16,17 @@ class ServicePaths:
     _WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
     def __init__(self, home: str | Path | None = None) -> None:
+        default_home = self._DEFAULT_HOME
+        if home is None and "LEDGERMIND_HOME" not in os.environ and IS_WINDOWS:
+            local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            if local:
+                default_home = str(Path(local) / "ledgermind" / "local")
         raw_home = (
             os.fspath(home)
             if home is not None
             else os.environ.get(
                 "LEDGERMIND_HOME",
-                self._DEFAULT_HOME,
+                default_home,
             )
         )
         normalized_home = self._normalize_home(raw_home)
@@ -67,7 +74,7 @@ class ServicePaths:
 
     @property
     def core_binary_file(self) -> Path:
-        return self.core_data_dir / "bin" / "ledgermind-core"
+        return self.core_data_dir / "bin" / executable_name("ledgermind-core")
 
     @property
     def core_signature_file(self) -> Path:

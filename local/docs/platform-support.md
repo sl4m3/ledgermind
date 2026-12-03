@@ -14,35 +14,32 @@ The supported secure release target is deliberately narrow:
 | --- | --- | --- | --- |
 | Linux | x86_64 | directly on the host | mandatory, verified bubblewrap (`bwrap`) |
 | Linux | aarch64 | directly on the host | mandatory, verified bubblewrap (`bwrap`) |
+| macOS | arm64 (Apple Silicon), x86_64 | directly on the host | mandatory, verified Seatbelt (`sandbox-exec`) |
+| Windows 10/11 | x86_64 | directly on the host | mandatory, verified AppContainer + Job Object |
 
-The architecture names above are the native Linux targets (`x86_64`/`amd64`
+The architecture names above are the native targets (`x86_64`/`amd64`
 and `aarch64`/`arm64`). The service is not declared secure-release supported
-on another operating system, architecture, emulation layer, or container
-runtime.
+inside container runtimes or unverified emulation layers.
 
 ### Host and sandbox requirements
 
 A secure Core launch requires all of the following:
 
-- execution on the Linux host rather than inside Docker or another container
+- execution directly on the host rather than inside Docker or another container
   runtime;
-- a `bwrap` executable that is available to the Local process;
+- the platform sandbox backend available to the Local process (`bwrap` on Linux,
+  `/usr/bin/sandbox-exec` on macOS, Win32 `AppContainer` APIs on Windows);
 - a successful runtime capability probe for the independent guarantees used by
   the secure profile: network isolation, hiding Local-owned data (including
   `rounds.db`), the filesystem allowlist, sanitized environment, and closed
   inherited file descriptors;
 - the existing signed-Core and IPC requirements.
 
-Bubblewrap is mandatory for the secure release. `unshare` or a direct child
-launch may be measured for permissive/diagnostic operation, but neither is a
-secure-release substitute for a verified bubblewrap boundary.
-
-The policy is **fail-closed**: if `bwrap` is absent, cannot be executed, or
-its probe does not establish the required guarantees, a secure Core launch is
-refused. Do not turn off the secure profile or reinterpret a partial sandbox
-as secure in order to bypass this requirement. Capture-ready Local operation
-may remain available when Core is unavailable; that does not make the runtime
-full-ready.
+The policy is **fail-closed**: if the host sandbox backend is absent, cannot be
+executed, or its probe does not establish all five required guarantees, a secure
+Core launch is refused. `unshare` on Linux or a direct child launch may be
+measured only for diagnostic/permissive modes, never as a secure-release
+substitute.
 
 ## Docker and other container runtimes
 

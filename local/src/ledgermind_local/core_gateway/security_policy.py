@@ -46,6 +46,9 @@ CORE_ALLOWED_RUNTIME_INJECTED_ENVIRONMENT_KEYS: Final[frozenset[str]] = frozense
         "LC_MEASUREMENT",
         "LC_IDENTIFICATION",
         "TZ",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
     }
 )
 """Safe locale/time-zone names that may be added at launch time."""

@@ -8,18 +8,18 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from ..core_gateway.windows_sandbox import is_appcontainer_supported
+from ..platform import IS_LINUX, IS_MACOS, IS_WINDOWS, current_platform_id
 from .errors import PreflightError, UnsupportedPlatformError
 from .hardware import detect_devices
 from .paths import InstallerPaths
 
 
 def platform_id() -> str:
-    machine = os.uname().machine.lower()
-    if machine in {"x86_64", "amd64"}:
-        return "linux-x86_64"
-    if machine in {"aarch64", "arm64"}:
-        return "linux-aarch64"
-    raise UnsupportedPlatformError(f"unsupported Linux architecture: {machine}")
+    try:
+        return current_platform_id()
+    except ValueError as exc:
+        raise UnsupportedPlatformError(str(exc)) from exc
 
 
 def check_minimum_glibc(
@@ -39,30 +39,47 @@ def check_minimum_glibc(
         )
 
 
+def _sandbox_available() -> tuple[bool, str]:
+    if IS_LINUX:
+        return (
+            shutil.which("bwrap") is not None,
+            "bubblewrap (bwrap) is required for Core network and filesystem isolation",
+        )
+    if IS_MACOS:
+        seatbelt = shutil.which("sandbox-exec") or (
+            "/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").is_file() else None
+        )
+        return (
+            seatbelt is not None,
+            "macOS sandbox-exec is required for Core network and filesystem isolation",
+        )
+    if IS_WINDOWS:
+        return (
+            is_appcontainer_supported(),
+            "Windows AppContainer API is required for Core network and filesystem isolation",
+        )
+    return False, "platform sandbox backend is unavailable"
+
+
 def check_preflight(
     paths: InstallerPaths,
     *,
     required_bytes: int = 0,
-    require_linux: bool = True,
+    require_linux: bool = False,
     minimum_glibc: str | None = None,
     require_bubblewrap: bool = True,
 ) -> dict[str, object]:
-    if require_linux and os.name != "posix":
-        raise UnsupportedPlatformError("the first release supports Linux only")
-    try:
-        current_platform = platform_id()
-    except AttributeError as exc:
-        raise UnsupportedPlatformError("platform detection is unavailable") from exc
-    libc_name, libc_version = platform.libc_ver()
-    if minimum_glibc is not None:
+    if require_linux and not IS_LINUX:
+        raise UnsupportedPlatformError("Linux is required for this operation")
+    current_platform = platform_id()
+    libc_name, libc_version = platform.libc_ver() if IS_LINUX else ("", "")
+    if IS_LINUX and minimum_glibc is not None:
         check_minimum_glibc(
             minimum_glibc, libc_name=libc_name, libc_version=libc_version
         )
-    bubblewrap = shutil.which("bwrap") is not None
-    if require_bubblewrap and not bubblewrap:
-        raise PreflightError(
-            "bubblewrap (bwrap) is required for Core network and filesystem isolation"
-        )
+    sandbox_ok, sandbox_error = _sandbox_available()
+    if require_bubblewrap and not sandbox_ok:
+        raise PreflightError(sandbox_error)
     data_dir = paths.data_dir
     parent = data_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -82,8 +99,9 @@ def check_preflight(
         raise PreflightError("cannot write installation staging path") from exc
     return {
         "platform": current_platform,
-        "libc": libc_version or "unknown",
-        "bubblewrap": bubblewrap,
+        "libc": libc_version or ("unknown" if IS_LINUX else "n/a"),
+        "bubblewrap": sandbox_ok if IS_LINUX else False,
+        "sandbox_available": sandbox_ok,
         "free_bytes": usage.free,
         "devices": [device.as_dict() for device in detect_devices()],
     }

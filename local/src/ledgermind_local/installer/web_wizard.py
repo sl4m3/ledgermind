@@ -105,9 +105,13 @@ def should_use_web_ui(
         return False
     if mode == "web":
         return True
-    has_display = bool(
-        os.environ.get("DISPLAY", "").strip()
-        or os.environ.get("WAYLAND_DISPLAY", "").strip()
+    has_display = (
+        os.name == "nt"
+        or sys.platform == "darwin"
+        or bool(
+            os.environ.get("DISPLAY", "").strip()
+            or os.environ.get("WAYLAND_DISPLAY", "").strip()
+        )
     )
     is_ssh = bool(
         os.environ.get("SSH_CONNECTION", "").strip()

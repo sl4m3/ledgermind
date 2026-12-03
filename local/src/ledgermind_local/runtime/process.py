@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+
+from ..platform import (
+    WINDOWS_BASE_ENV_KEYS,
+    detached_popen_kwargs,
+    is_pid_running,
+    process_start_token,
+    terminate_pid_tree,
+)
 
 
-def process_start_ticks(pid: int) -> int | None:
-    """Read the Linux process birth tick so a recycled PID is not trusted."""
+def process_start_ticks(pid: int) -> int | str | None:
+    """Return an OS-level process birth token so a recycled PID is not trusted."""
 
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        return int(stat.rsplit(") ", 1)[1].split()[19])
-    except (OSError, ValueError, IndexError):
-        return None
+    return process_start_token(pid)
 
 
 @dataclass(slots=True)
@@ -52,9 +54,8 @@ class ProcessManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                close_fds=True,
-                start_new_session=True,
                 env=_clean_environment(self._environment_overrides),
+                **detached_popen_kwargs(),
             )
             self.processes[name] = ManagedProcess(
                 name, tuple(str(part) for part in command), process
@@ -97,36 +98,13 @@ class ProcessManager:
                 continue
             try:
                 pid = int(raw["pid"])
-                os.kill(pid, 0)
-            except (
-                KeyError,
-                TypeError,
-                ValueError,
-                ProcessLookupError,
-                PermissionError,
-                OSError,
-            ):
+            except (KeyError, TypeError, ValueError):
                 result[name] = None
                 continue
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
+            if not is_pid_running(pid):
                 result[name] = None
                 continue
-            deadline = time.monotonic() + timeout_seconds
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                except PermissionError:
-                    break
-                time.sleep(0.05)
-            try:
-                os.kill(pid, 0)
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                result[name] = None
+            terminate_pid_tree(pid, timeout_seconds=timeout_seconds)
             result[name] = None
         return result
 
@@ -144,6 +122,7 @@ def _clean_environment(overrides: Mapping[str, str] | None = None) -> dict[str, 
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
         "PYTHONPATH",
+        *WINDOWS_BASE_ENV_KEYS,
     ):
         value = os.environ.get(name)
         if value:

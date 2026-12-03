@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import signal
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
 from urllib.error import HTTPError
@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from ...inference.gguf_vectorizer import GGUFVectorizer
 from ...inference.sentence_transformer_vectorizer import SentenceTransformerVectorizer
 from ...model_defaults import load_model_defaults
+from ...platform import file_lock
 from .service import BackendUnavailable, EmbeddingService
 
 
@@ -24,7 +25,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--model", default=None)
-    parser.add_argument("--device", choices=("cpu", "cuda", "rocm"), default="cpu")
+    parser.add_argument(
+        "--device", choices=("cpu", "cuda", "rocm", "mps"), default="cpu"
+    )
     parser.add_argument("--embedding-proxy-endpoint")
     parser.add_argument("--embedding-proxy-token-file", type=Path)
     parser.add_argument("--threads", type=int, default=4)
@@ -90,16 +93,13 @@ def _proxy_json(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    lock_handle = None
+    lock_stack = ExitStack()
     if args.lock_file is not None:
         lock_path = args.lock_file.expanduser()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_handle = lock_path.open("a+")
-        try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        acquired = lock_stack.enter_context(file_lock(lock_path, blocking=False))
+        if not acquired:
             print("model gateway is already running", file=sys.stderr)
-            lock_handle.close()
+            lock_stack.close()
             return 0
     backend = None
     vectorizer_factory = None
@@ -289,8 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         stopped.wait()
     finally:
         service.stop()
-        if lock_handle is not None:
-            lock_handle.close()
+        lock_stack.close()
     return 0
 
 

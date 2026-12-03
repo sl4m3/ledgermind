@@ -7,12 +7,14 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from ...platform import IS_WINDOWS, set_private_dir_mode, set_private_file_mode
 from ..errors import AdapterError
 from ..permissions import ensure_private_dir
 from .base import AdapterContext, BaseTargetAdapter, TargetDiscovery
@@ -238,10 +240,21 @@ def _write_object(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _format_hook_command(parts: Sequence[str]) -> str:
+    items = [str(part) for part in parts]
+    if IS_WINDOWS:
+        return subprocess.list2cmdline(items)
+    return shlex.join(items)
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _hook_command(
     context: AdapterContext, target: str, event: str, config: Path
 ) -> str:
-    return shlex.join(
+    return _format_hook_command(
         (
             str(context.paths.bin_link),
             "integration-hook",
@@ -356,7 +369,7 @@ def _merge_hooks(
         raise AdapterError("agent hooks configuration must be an object")
 
     if spec.hook_format in {"cursor", "copilot", "windsurf"}:
-        cmd_key = "bash" if spec.hook_format == "copilot" else "command"
+        cmd_keys = ("bash", "powershell") if spec.hook_format == "copilot" else ("command",)
         for host_event, (command, timeout) in commands.items():
             entries = hooks.setdefault(host_event, [])
             if not isinstance(entries, list):
@@ -364,13 +377,17 @@ def _merge_hooks(
             retained = [
                 entry
                 for entry in entries
-                if not (isinstance(entry, dict) and _owned(entry.get(cmd_key)))
+                if not (
+                    isinstance(entry, dict)
+                    and any(_owned(entry.get(key)) for key in cmd_keys)
+                )
             ]
             if spec.hook_format == "cursor":
                 retained.append({"command": command})
             elif spec.hook_format == "copilot":
+                shell_key = "powershell" if IS_WINDOWS else "bash"
                 retained.append(
-                    {"type": "command", "bash": command, "timeoutSec": timeout}
+                    {"type": "command", shell_key: command, "timeoutSec": timeout}
                 )
             else:
                 retained.append({"command": command, "show_output": False})
@@ -443,7 +460,9 @@ def _remove_hooks(
         retained: list[Any] = []
         for entry in entries:
             if isinstance(entry, dict) and (
-                _owned(entry.get("command")) or _owned(entry.get("bash"))
+                _owned(entry.get("command"))
+                or _owned(entry.get("bash"))
+                or _owned(entry.get("powershell"))
             ):
                 removed += 1
                 continue
@@ -563,7 +582,7 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
         }
         if self.spec.hook_format == "cline":
             target.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(target, 0o700)
+            set_private_dir_mode(target)
             record_path = self._integration_dir(context) / "installation-record.json"
             previous_record = _read_object(record_path) if record_path.is_file() else {}
             previous_files_value = previous_record.get("files")
@@ -576,15 +595,32 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
                 "agent_config": str(target),
                 "files": {},
             }
-            for host_event, (command, _timeout) in commands.items():
-                script = target / host_event
+            for host_event, bridge_event, _timeout in self.spec.events:
+                command, _ = commands[host_event]
+                if IS_WINDOWS:
+                    script = target / f"{host_event}.ps1"
+                    invocation = " ".join(
+                        _ps_quote(part)
+                        for part in (
+                            str(context.paths.bin_link),
+                            "integration-hook",
+                            "--config",
+                            str(config_path),
+                            "--event",
+                            bridge_event,
+                        )
+                    )
+                    content = f"# managed-by: ledgermind\n& {invocation}\nexit $LASTEXITCODE\n"
+                else:
+                    script = target / host_event
+                    content = (
+                        f"#!/usr/bin/env sh\n# managed-by: ledgermind\nexec {command}\n"
+                    )
                 before = _preserved_before_state(previous_files, script)
-                content = (
-                    f"#!/usr/bin/env sh\n# managed-by: ledgermind\nexec {command}\n"
-                )
                 temporary = script.with_name(f".{script.name}.{uuid4().hex}.tmp")
                 temporary.write_text(content, encoding="utf-8")
-                os.chmod(temporary, 0o700)
+                if not IS_WINDOWS:
+                    os.chmod(temporary, 0o700)
                 temporary.replace(script)
                 record["files"][str(script)] = {
                     "before": before,
@@ -620,11 +656,11 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
                 raise AdapterError(f"{self.label} integration files are missing")
             actual = 0
             for host_event, _, _ in self.spec.events:
-                script = agent_config / host_event
+                script = agent_config / (f"{host_event}.ps1" if IS_WINDOWS else host_event)
                 if (
                     script.is_file()
-                    and os.access(script, os.X_OK)
-                    and " integration-hook " in script.read_text(encoding="utf-8")
+                    and (IS_WINDOWS or os.access(script, os.X_OK))
+                    and "integration-hook" in script.read_text(encoding="utf-8")
                 ):
                     actual += 1
             expected = len(self.spec.events)
@@ -822,12 +858,12 @@ class PluginTargetAdapter(LifecycleTargetAdapter):
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             before = _preserved_before_state(previous_files, destination)
             content = source.read_text(encoding="utf-8")
-            content = content.replace(
-                "__LEDGERMIND_COMMAND__", str(context.paths.bin_link)
-            )
-            content = content.replace("__LEDGERMIND_CONFIG__", str(config_path))
+            escaped_cmd = json.dumps(str(context.paths.bin_link))[1:-1]
+            escaped_cfg = json.dumps(str(config_path))[1:-1]
+            content = content.replace("__LEDGERMIND_COMMAND__", escaped_cmd)
+            content = content.replace("__LEDGERMIND_CONFIG__", escaped_cfg)
             destination.write_text(content, encoding="utf-8")
-            os.chmod(destination, 0o600)
+            set_private_file_mode(destination)
             record["files"][str(destination)] = {
                 "before": before,
                 "after": base64.b64encode(destination.read_bytes()).decode("ascii"),

@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..platform import set_private_dir_mode, set_private_file_mode
+
 
 def load_state(path: str | Path) -> dict[str, Any]:
     target = Path(path)
@@ -27,19 +29,20 @@ def load_state(path: str | Path) -> dict[str, Any]:
 def write_state(path: str | Path, payload: dict[str, Any]) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    set_private_dir_mode(target.parent)
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=target.parent, delete=False
         ) as handle:
             temporary = Path(handle.name)
-            os.fchmod(handle.fileno(), 0o600)
+            set_private_file_mode(temporary)
             json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(target)
-        os.chmod(target, 0o600)
+        set_private_file_mode(target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

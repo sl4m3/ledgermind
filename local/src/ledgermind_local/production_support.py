@@ -91,14 +91,17 @@ def free_port() -> int:
 def copy_signed_core(binary: Path, paths: ServicePaths) -> None:
     """Install one signed Core binary into Local's private runtime directory."""
 
-    if not binary.is_file() or not os.access(binary, os.X_OK):
+    from .platform import IS_WINDOWS, executable_name
+
+    if not binary.is_file() or (not IS_WINDOWS and not os.access(binary, os.X_OK)):
         raise ProductionSupportError(
             f"real Core binary is missing or not executable: {binary}"
         )
-    target = paths.core_data_dir / "bin" / "ledgermind-core"
+    target = paths.core_data_dir / "bin" / executable_name("ledgermind-core")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copy2(binary, target)
-    os.chmod(target, 0o700)
+    if not IS_WINDOWS:
+        os.chmod(target, 0o700)
     private_key = Ed25519PrivateKey.generate()
     target.with_suffix(".sig").write_bytes(private_key.sign(target.read_bytes()))
     target.with_suffix(".pub").write_bytes(

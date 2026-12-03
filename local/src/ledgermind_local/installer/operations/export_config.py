@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ...platform import set_private_dir_mode, set_private_file_mode
 from ..config_writer import load_installer_config, select_secret_backend
 from ..paths import InstallerPaths
 from ..secret_refs import (
@@ -36,19 +37,20 @@ def export_config(
         payload["secrets"] = secrets
     target = Path(out).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    set_private_dir_mode(target.parent)
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=target.parent, delete=False
         ) as handle:
             temporary = Path(handle.name)
-            os.fchmod(handle.fileno(), 0o600)
+            set_private_file_mode(temporary)
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(target)
-        os.chmod(target, 0o600)
+        set_private_file_mode(target, restrict_acl=include_secrets)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

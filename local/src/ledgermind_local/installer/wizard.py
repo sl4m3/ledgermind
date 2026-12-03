@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import getpass
 import os
-import select
 import shutil
 import sys
-import termios
 import textwrap
-import tty
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO, cast
 
 from ..model_defaults import load_model_defaults
+from ..platform import IS_WINDOWS
+
+if not IS_WINDOWS:
+    import select
+    import termios
+    import tty
+else:  # pragma: no cover - Windows CLI uses msvcrt
+    select = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 from .errors import UserCancelledError
 from .models import (
     AdvancedConfig,
@@ -177,14 +185,90 @@ class _TerminalWizard:
             return "*" * len(token)
         return f"{token[:4]}{'*' * min(12, len(token) - 8)}{token[-4:]}"
 
+    @staticmethod
+    def _escape_tail(descriptor: int) -> bytes:
+        """Read a bounded arrow-key suffix without blocking on a bare Escape."""
+
+        assert select is not None
+        tail = bytearray()
+        for _ in range(2):
+            readable, _, _ = select.select((descriptor,), (), (), 0.05)
+            if not readable:
+                break
+            tail.extend(os.read(descriptor, 1))
+        return bytes(tail)
+
+    @contextmanager
+    def _raw_keyboard(self) -> Iterator[Callable[[], str]]:
+        """Yield a non-line-buffered key reader (`up`, `down`, `enter`, `space`, `esc`, `quit`, `other`)."""
+        if IS_WINDOWS:
+            import msvcrt
+
+            def _read_win() -> str:
+                ch = msvcrt.getwch()
+                if ch in {"\x00", "\xe0"}:
+                    code = msvcrt.getwch()
+                    if code == "H":
+                        return "up"
+                    if code == "P":
+                        return "down"
+                    return "other"
+                if ch == "\x1b":
+                    return "esc"
+                if ch in {"\r", "\n"}:
+                    return "enter"
+                if ch == " ":
+                    return "space"
+                if ch in {"q", "Q"}:
+                    return "quit"
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                return "other"
+
+            self.output.write("\033[?25l")
+            try:
+                yield _read_win
+            finally:
+                self.output.write("\033[?25h")
+                self.output.flush()
+            return
+
+        assert select is not None and termios is not None and tty is not None
+        descriptor = sys.stdin.fileno()
+        previous = termios.tcgetattr(descriptor)
+
+        def _read_posix() -> str:
+            key = os.read(descriptor, 1)
+            if key == b"\x1b":
+                tail = self._escape_tail(descriptor)
+                if tail == b"[A":
+                    return "up"
+                if tail == b"[B":
+                    return "down"
+                return "esc"
+            if key in {b"\r", b"\n"}:
+                return "enter"
+            if key == b" ":
+                return "space"
+            if key in {b"q", b"Q"}:
+                return "quit"
+            if key == b"\x03":
+                raise KeyboardInterrupt
+            return "other"
+
+        try:
+            tty.setraw(descriptor)
+            yield _read_posix
+        finally:
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
+            self.output.write("\033[?25h")
+            self.output.flush()
+
     def _navigation_choice(
         self, prompt: str, choices: Sequence[_Choice], *, default: int
     ) -> str:
         selected = max(0, min(default - 1, len(choices) - 1))
-        descriptor = sys.stdin.fileno()
-        previous = termios.tcgetattr(descriptor)
-        try:
-            tty.setraw(descriptor)
+        with self._raw_keyboard() as read_key:
             while True:
                 self.output.write("\033[?25l")
                 rows = self._choice_panel_lines(
@@ -196,44 +280,22 @@ class _TerminalWizard:
                 for row in rows:
                     self._menu_line(row)
                 self.output.flush()
-                key = os.read(descriptor, 1)
-                if key == b"\x1b":
-                    tail = self._escape_tail(descriptor)
-                    if tail == b"[A":
-                        selected = (selected - 1) % len(choices)
-                    elif tail == b"[B":
-                        selected = (selected + 1) % len(choices)
-                    else:
-                        raise UserCancelledError("installation cancelled by user")
-                elif key in {b"\r", b"\n"}:
+                action = read_key()
+                if action == "up":
+                    selected = (selected - 1) % len(choices)
+                elif action == "down":
+                    selected = (selected + 1) % len(choices)
+                elif action == "enter":
                     return choices[selected].value
-                elif key in {b"q", b"Q"}:
+                elif action in {"esc", "quit"}:
                     raise UserCancelledError("installation cancelled by user")
-                elif key == b"\x03":
-                    raise KeyboardInterrupt
                 # Redraw only this compact selector.
                 self.output.write(f"\r\033[{len(rows)}A\033[J")
-        finally:
-            termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
-            self.output.write("\033[?25h")
-            self.output.flush()
 
     def _menu_line(self, text: str) -> None:
         """Render a selector row independently of raw-terminal newline rules."""
 
         self.output.write(f"\r\033[2K{text}\r\n")
-
-    @staticmethod
-    def _escape_tail(descriptor: int) -> bytes:
-        """Read a bounded arrow-key suffix without blocking on a bare Escape."""
-
-        tail = bytearray()
-        for _ in range(2):
-            readable, _, _ = select.select((descriptor,), (), (), 0.05)
-            if not readable:
-                break
-            tail.extend(os.read(descriptor, 1))
-        return bytes(tail)
 
     def ask(self, prompt: str, *, default: str | None = None) -> str:
         suffix = f" [{default}]" if default else ""
@@ -321,10 +383,7 @@ class _TerminalWizard:
         if self.navigation:
             selected = set(range(len(discovered)))
             cursor = 0
-            descriptor = sys.stdin.fileno()
-            previous = termios.tcgetattr(descriptor)
-            try:
-                tty.setraw(descriptor)
+            with self._raw_keyboard() as read_key:
                 while True:
                     self.output.write("\033[?25l")
                     choices = tuple(
@@ -345,35 +404,25 @@ class _TerminalWizard:
                     for row in rows:
                         self._menu_line(row)
                     self.output.flush()
-                    key = os.read(descriptor, 1)
-                    if key == b"\x1b":
-                        tail = self._escape_tail(descriptor)
-                        if tail == b"[A":
-                            cursor = (cursor - 1) % len(discovered)
-                        elif tail == b"[B":
-                            cursor = (cursor + 1) % len(discovered)
-                        else:
-                            raise UserCancelledError("installation cancelled by user")
-                    elif key == b" ":
+                    action = read_key()
+                    if action == "up":
+                        cursor = (cursor - 1) % len(discovered)
+                    elif action == "down":
+                        cursor = (cursor + 1) % len(discovered)
+                    elif action == "space":
                         if cursor in selected:
                             selected.remove(cursor)
                         else:
                             selected.add(cursor)
-                    elif key in {b"\r", b"\n"}:
+                    elif action == "enter":
                         return tuple(
                             identifier
                             for index, (identifier, _) in enumerate(discovered)
                             if index in selected
                         )
-                    elif key in {b"q", b"Q"}:
+                    elif action in {"esc", "quit"}:
                         raise UserCancelledError("installation cancelled by user")
-                    elif key == b"\x03":
-                        raise KeyboardInterrupt
                     self.output.write(f"\r\033[{len(rows)}A\033[J")
-            finally:
-                termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
-                self.output.write("\033[?25h")
-                self.output.flush()
         self.line("  Detected agents")
         for index, (_, label) in enumerate(discovered, start=1):
             self.line(f"    {self._style(str(index), '1;36')}. {label}")

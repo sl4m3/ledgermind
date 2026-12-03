@@ -18,6 +18,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -61,6 +62,12 @@ def _parser() -> argparse.ArgumentParser:
         "--runtime-executable",
         default="bin/python3",
         help="runtime executable relative to --runtime-root",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("auto", "sh", "zip"),
+        default="auto",
+        help="installer container format when --runtime-root is supplied",
     )
     return parser
 
@@ -151,6 +158,31 @@ __LEDGERMIND_PAYLOAD_BELOW__
 """
 
 
+def _windows_cmd_launcher(*, runtime_executable: str, public_key: str) -> str:
+    win_runtime = runtime_executable.replace("/", "\\")
+    lines = ["@echo off", "setlocal"]
+    if public_key:
+        lines.append(f"if not defined LEDGERMIND_INSTALLER_PUBLIC_KEY set LEDGERMIND_INSTALLER_PUBLIC_KEY={public_key}")
+    lines.append('set "ROOT=%~dp0"')
+    lines.append('set "PYTHONPATH=%ROOT%python;%ROOT%python\\site-packages;%PYTHONPATH%"')
+    lines.append(f'"%ROOT%runtime\\{win_runtime}" -m ledgermind_local.installer.cli %*')
+    lines.append("exit /b %ERRORLEVEL%")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _write_zip_bundle(payload_root: Path, output: Path) -> None:
+    staging = output.with_name(f".{output.name}.tmp")
+    with zipfile.ZipFile(staging, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(payload_root.rglob("*")):
+            if path.is_dir():
+                continue
+            relative = path.relative_to(payload_root).as_posix()
+            info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, path.read_bytes())
+    staging.replace(output)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     source = args.source.expanduser().resolve()
@@ -222,6 +254,11 @@ raise SystemExit(main(sys.argv[1:]))
         os.chmod(staging, 0o700)
         staging.replace(output)
     else:
+        bundle_format = (
+            "zip"
+            if (args.format == "zip" or (args.format == "auto" and output.suffix.lower() == ".zip"))
+            else "sh"
+        )
         with tempfile.TemporaryDirectory(prefix="ledgermind-installer-") as temporary:
             payload_root = Path(temporary) / "payload"
             _copy_tree(source, payload_root / "python")
@@ -231,27 +268,41 @@ raise SystemExit(main(sys.argv[1:]))
                 args.site_packages, payload_root / "python" / "site-packages"
             )
             _copy_tree(runtime_root, payload_root / "runtime")
-            archive = _payload_archive(payload_root)
-            payload_id = hashlib.sha256(archive).hexdigest()[:32]
-            launcher = _self_extracting_launcher(
-                payload_id=payload_id,
-                runtime_executable=runtime_executable.as_posix(),
-                public_key=public_key,
-            ).encode("utf-8")
-            staging = output.with_name(f".{output.name}.tmp")
-            with staging.open("wb") as handle:
-                handle.write(launcher)
-                handle.write(archive)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(staging, 0o700)
-            staging.replace(output)
+            if bundle_format == "zip":
+                (payload_root / "ledgermind-installer.cmd").write_text(
+                    _windows_cmd_launcher(
+                        runtime_executable=runtime_executable.as_posix(),
+                        public_key=public_key,
+                    ),
+                    encoding="ascii",
+                )
+                _write_zip_bundle(payload_root, output)
+                payload_digest = hashlib.sha256(output.read_bytes()).hexdigest()
+            else:
+                archive = _payload_archive(payload_root)
+                payload_id = hashlib.sha256(archive).hexdigest()[:32]
+                launcher = _self_extracting_launcher(
+                    payload_id=payload_id,
+                    runtime_executable=runtime_executable.as_posix(),
+                    public_key=public_key,
+                ).encode("utf-8")
+                staging = output.with_name(f".{output.name}.tmp")
+                with staging.open("wb") as handle:
+                    handle.write(launcher)
+                    handle.write(archive)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(staging, 0o700)
+                staging.replace(output)
+                payload_digest = hashlib.sha256(archive).hexdigest()
             payload = {
                 **payload,
-                "payload_sha256": hashlib.sha256(archive).hexdigest(),
+                "format": bundle_format,
+                "payload_sha256": payload_digest,
                 "runtime_executable": runtime_executable.as_posix(),
             }
-    os.chmod(output, 0o700)
+    if not (runtime_root is not None and output.suffix.lower() == ".zip"):
+        os.chmod(output, 0o700)
     metadata = output.with_suffix(output.suffix + ".json")
     metadata.write_text(
         json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8"

@@ -17,11 +17,13 @@ from types import TracebackType
 from typing_extensions import Self
 from ledgermind_inference.semantic_contract import RESOLUTION_PIPELINES
 
+from ..platform import IS_LINUX, IS_MACOS, IS_WINDOWS
 from .isolation import IsolationCapabilities, IsolationPlan, IsolationRequirements
 from .security_policy import (
     CORE_ALLOWED_RUNTIME_INJECTED_ENVIRONMENT_KEYS,
     CORE_ALLOWED_STATIC_ENVIRONMENT_KEYS,
 )
+from .windows_sandbox import build_appcontainer_command, is_appcontainer_supported
 
 
 class SandboxLevel(str, Enum):
@@ -95,10 +97,14 @@ finally:
     write_marker.unlink(missing_ok=True)
 
 environment_sanitized = set(os.environ).issubset(expected_environment)
-try:
-    sentinel_inherited = os.path.exists(f"/proc/self/fd/{sentinel_fd}")
-except OSError:
+if sentinel_fd < 0:
     sentinel_inherited = False
+else:
+    try:
+        os.fstat(sentinel_fd)
+        sentinel_inherited = True
+    except OSError:
+        sentinel_inherited = False
 file_descriptors_closed = not sentinel_inherited
 
 print(json.dumps({
@@ -176,68 +182,167 @@ def build_sandbox_plan(
     attempts: list[str] = []
 
     with probe_context:
-        bwrap = shutil.which("bwrap")
-        if bwrap:
-            bwrap_environment = _sandbox_environment(
+        if IS_LINUX:
+            bwrap = shutil.which("bwrap")
+            if bwrap:
+                bwrap_environment = _sandbox_environment(
+                    core_dir,
+                    original,
+                    semantic_language=semantic_language,
+                    resolution_pipeline=resolution_pipeline,
+                )
+                bwrap_prefix = _build_bwrap_prefix(
+                    bwrap,
+                    original,
+                    core_dir,
+                    blocked_dirs,
+                    runtime_paths=explicit_runtime_paths,
+                    extra_runtime_paths=_probe_runtime_paths(),
+                    environment=bwrap_environment,
+                )
+                bwrap_probe = _probe_command(
+                    _build_probe_invocation(
+                        bwrap_prefix,
+                        probe_context,
+                        expected_environment=bwrap_environment,
+                    ),
+                    core_dir,
+                )
+                if bwrap_probe:
+                    capabilities = _capabilities_from_probe(
+                        bwrap_probe,
+                        backend="bwrap",
+                        detail="bwrap verified the available independent guarantees",
+                        binary_signature_verified=binary_signature_verified,
+                    )
+                    plan = SandboxPlan(
+                        command=bwrap_prefix + ("--",) + original,
+                        capabilities=capabilities,
+                    )
+                    return _finish_plan(
+                        plan,
+                        requirements=isolation_requirements,
+                        strict=strict_mode,
+                    )
+                attempts.append("bwrap probe failed")
+
+            unshare = shutil.which("unshare")
+            if unshare:
+                unshare_prefix = (unshare, "--net")
+                unshare_probe = _probe_command(
+                    _build_probe_invocation(unshare_prefix, probe_context),
+                    core_dir,
+                )
+                if unshare_probe:
+                    capabilities = _capabilities_from_probe(
+                        unshare_probe,
+                        backend="unshare",
+                        detail=(
+                            "unshare verified network isolation; filesystem, rounds database, "
+                            "and child-process guarantees are not provided"
+                        ),
+                        binary_signature_verified=binary_signature_verified,
+                    )
+                    plan = SandboxPlan(
+                        command=unshare_prefix + ("--",) + original,
+                        capabilities=capabilities,
+                    )
+                    return _finish_plan(
+                        plan,
+                        requirements=isolation_requirements,
+                        strict=strict_mode,
+                    )
+                attempts.append("unshare probe failed")
+
+        if IS_MACOS:
+            sandbox_exec = _find_sandbox_exec()
+            if sandbox_exec:
+                seatbelt_environment = _sandbox_environment(
+                    core_dir,
+                    original,
+                    semantic_language=semantic_language,
+                    resolution_pipeline=resolution_pipeline,
+                )
+                probe_prefix = _build_seatbelt_prefix(
+                    sandbox_exec,
+                    original,
+                    core_dir,
+                    blocked_dirs,
+                    rounds_database_path=probe_context.rounds_database_path,
+                    runtime_paths=explicit_runtime_paths,
+                    extra_runtime_paths=_probe_runtime_paths(),
+                    environment=_sanitized_environment(core_dir),
+                )
+                seatbelt_probe = _probe_command(
+                    _build_probe_invocation(
+                        probe_prefix,
+                        probe_context,
+                        expected_environment=_sanitized_environment(core_dir),
+                        separator=None,
+                    ),
+                    core_dir,
+                )
+                if seatbelt_probe:
+                    capabilities = _capabilities_from_probe(
+                        seatbelt_probe,
+                        backend="seatbelt",
+                        detail="sandbox-exec verified the available independent guarantees",
+                        binary_signature_verified=binary_signature_verified,
+                    )
+                    runtime_prefix = _build_seatbelt_prefix(
+                        sandbox_exec,
+                        original,
+                        core_dir,
+                        blocked_dirs,
+                        rounds_database_path=probe_context.rounds_database_path,
+                        runtime_paths=explicit_runtime_paths,
+                        extra_runtime_paths=(),
+                        environment=seatbelt_environment,
+                    )
+                    plan = SandboxPlan(
+                        command=runtime_prefix + original,
+                        capabilities=capabilities,
+                    )
+                    return _finish_plan(
+                        plan,
+                        requirements=isolation_requirements,
+                        strict=strict_mode,
+                    )
+                attempts.append("seatbelt probe failed")
+
+        if IS_WINDOWS and is_appcontainer_supported():
+            ac_environment = _sandbox_environment(
                 core_dir,
                 original,
                 semantic_language=semantic_language,
                 resolution_pipeline=resolution_pipeline,
             )
-            bwrap_prefix = _build_bwrap_prefix(
-                bwrap,
-                original,
-                core_dir,
-                blocked_dirs,
-                runtime_paths=explicit_runtime_paths,
-                extra_runtime_paths=_probe_runtime_paths(),
-                environment=bwrap_environment,
-            )
-            bwrap_probe = _probe_command(
+            probe_env = _sanitized_environment(core_dir)
+            probe_command = build_appcontainer_command(
                 _build_probe_invocation(
-                    bwrap_prefix,
+                    (),
                     probe_context,
-                    expected_environment=bwrap_environment,
+                    expected_environment=probe_env,
                 ),
                 core_dir,
+                runtime_paths=_probe_runtime_paths(),
+                environment=probe_env,
             )
-            if bwrap_probe:
+            ac_probe = _probe_command(probe_command, core_dir)
+            if ac_probe:
                 capabilities = _capabilities_from_probe(
-                    bwrap_probe,
-                    backend="bwrap",
-                    detail="bwrap verified the available independent guarantees",
+                    ac_probe,
+                    backend="appcontainer",
+                    detail="AppContainer verified the available independent guarantees",
                     binary_signature_verified=binary_signature_verified,
                 )
                 plan = SandboxPlan(
-                    command=bwrap_prefix + ("--",) + original,
-                    capabilities=capabilities,
-                )
-                return _finish_plan(
-                    plan,
-                    requirements=isolation_requirements,
-                    strict=strict_mode,
-                )
-            attempts.append("bwrap probe failed")
-
-        unshare = shutil.which("unshare")
-        if unshare:
-            unshare_prefix = (unshare, "--net")
-            unshare_probe = _probe_command(
-                _build_probe_invocation(unshare_prefix, probe_context),
-                core_dir,
-            )
-            if unshare_probe:
-                capabilities = _capabilities_from_probe(
-                    unshare_probe,
-                    backend="unshare",
-                    detail=(
-                        "unshare verified network isolation; filesystem, rounds database, "
-                        "and child-process guarantees are not provided"
+                    command=build_appcontainer_command(
+                        original,
+                        core_dir,
+                        runtime_paths=explicit_runtime_paths,
+                        environment=ac_environment,
                     ),
-                    binary_signature_verified=binary_signature_verified,
-                )
-                plan = SandboxPlan(
-                    command=unshare_prefix + ("--",) + original,
                     capabilities=capabilities,
                 )
                 return _finish_plan(
@@ -245,7 +350,7 @@ def build_sandbox_plan(
                     requirements=isolation_requirements,
                     strict=strict_mode,
                 )
-            attempts.append("unshare probe failed")
+            attempts.append("appcontainer probe failed")
 
         direct_probe = _probe_command(
             _build_probe_invocation((), probe_context),
@@ -394,6 +499,7 @@ def _build_probe_invocation(
     context: _ProbeContext,
     *,
     expected_environment: Mapping[str, str] | None = None,
+    separator: str | None = "--",
 ) -> tuple[str, ...]:
     expected = sorted(
         (expected_environment or _sanitized_environment(context.core_data_dir)).keys()
@@ -416,8 +522,136 @@ def _build_probe_invocation(
         str(context.sentinel_fd if context.sentinel_fd is not None else -1),
     )
     if prefix:
-        return tuple(prefix) + ("--",) + probe
+        if separator is not None:
+            return tuple(prefix) + (separator,) + probe
+        return tuple(prefix) + probe
     return probe
+
+
+def _find_sandbox_exec() -> str | None:
+    found = shutil.which("sandbox-exec")
+    if found:
+        return found
+    system_path = Path("/usr/bin/sandbox-exec")
+    return str(system_path) if system_path.is_file() else None
+
+
+def _seatbelt_escape(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _path_variants(path: Path) -> tuple[str, ...]:
+    expanded = path.expanduser()
+    variants: list[str] = [str(expanded)]
+    try:
+        resolved = str(expanded.resolve())
+        if resolved not in variants:
+            variants.append(resolved)
+    except OSError:
+        pass
+    return tuple(variants)
+
+
+def _build_seatbelt_profile(
+    command: Sequence[str],
+    core_data_dir: Path,
+    blocked_data_dirs: Sequence[Path],
+    *,
+    rounds_database_path: Path | None = None,
+    runtime_paths: Sequence[Path] = (),
+    extra_runtime_paths: Sequence[Path] = (),
+) -> str:
+    read_paths: list[Path] = []
+    executable = Path(command[0]).expanduser()
+    if executable.exists():
+        read_paths.append(executable.parent)
+    for path in (
+        *_allowed_runtime_paths(runtime_paths, blocked_data_dirs),
+        *extra_runtime_paths,
+        *_command_file_paths(command, blocked_data_dirs, core_data_dir),
+    ):
+        if path.exists():
+            read_paths.append(path)
+    python_home = _python_runtime_home(command)
+    if python_home is not None and python_home.exists():
+        read_paths.append(python_home)
+
+    system_subpaths = (
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library",
+        "/opt",
+        "/private/var/db/dyld",
+        "/dev",
+        "/etc",
+        "/private/etc",
+    )
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(deny network*)",
+        "(allow process-exec*)",
+        "(allow process-fork)",
+        "(allow sysctl-read)",
+        "(allow mach-lookup)",
+        "(allow file-read-metadata)",
+    ]
+    for sys_path in system_subpaths:
+        lines.append(f'(allow file-read* (subpath "{_seatbelt_escape(sys_path)}"))')
+
+    seen_read: set[str] = set()
+    for path in read_paths:
+        kind = "subpath" if path.is_dir() else "literal"
+        for variant in _path_variants(path):
+            if variant in seen_read:
+                continue
+            seen_read.add(variant)
+            lines.append(f'(allow file-read* ({kind} "{_seatbelt_escape(variant)}"))')
+
+    for variant in _path_variants(core_data_dir):
+        lines.append(
+            f'(allow file-read* file-write* (subpath "{_seatbelt_escape(variant)}"))'
+        )
+
+    for blocked_dir in blocked_data_dirs:
+        for variant in _path_variants(blocked_dir):
+            lines.append(
+                f'(deny file-read* file-write* (subpath "{_seatbelt_escape(variant)}"))'
+            )
+
+    if rounds_database_path is not None:
+        for variant in _path_variants(rounds_database_path):
+            lines.append(
+                f'(deny file-read* file-write* (literal "{_seatbelt_escape(variant)}"))'
+            )
+
+    return "\n".join(lines)
+
+
+def _build_seatbelt_prefix(
+    sandbox_exec: str,
+    command: Sequence[str],
+    core_data_dir: Path,
+    blocked_data_dirs: Sequence[Path],
+    *,
+    rounds_database_path: Path | None = None,
+    runtime_paths: Sequence[Path] = (),
+    extra_runtime_paths: Sequence[Path] = (),
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    profile = _build_seatbelt_profile(
+        command,
+        core_data_dir,
+        blocked_data_dirs,
+        rounds_database_path=rounds_database_path,
+        runtime_paths=runtime_paths,
+        extra_runtime_paths=extra_runtime_paths,
+    )
+    sandbox_environment = environment or _sandbox_environment(core_data_dir, command)
+    env_args = [f"{name}={value}" for name, value in sorted(sandbox_environment.items())]
+    return (sandbox_exec, "-p", profile, "/usr/bin/env", "-i", *env_args)
 
 
 def _build_bwrap_prefix(
@@ -630,7 +864,16 @@ def _python_runtime_paths(python_home: Path) -> tuple[Path, ...]:
 
 def _probe_runtime_paths() -> tuple[Path, ...]:
     paths = _runtime_paths_for_command((sys.executable,))
-    paths.append(Path(sys.executable).expanduser().resolve())
+    exe = Path(sys.executable).expanduser().resolve()
+    paths.append(exe)
+    if not IS_LINUX:
+        if exe.parent.is_dir():
+            paths.append(exe.parent)
+        for prefix_raw in (sys.prefix, sys.base_prefix):
+            if prefix_raw:
+                prefix_path = Path(prefix_raw).expanduser()
+                if prefix_path.is_dir():
+                    paths.append(prefix_path)
     for key in ("stdlib", "platstdlib"):
         value = sysconfig.get_paths().get(key)
         if value:
@@ -658,7 +901,7 @@ def _shebang_interpreter(executable: Path) -> Path | None:
 
 
 def _ldd_dependencies(executable: Path) -> list[Path]:
-    if not executable.is_file():
+    if not IS_LINUX or not executable.is_file():
         return []
     try:
         completed = subprocess.run(

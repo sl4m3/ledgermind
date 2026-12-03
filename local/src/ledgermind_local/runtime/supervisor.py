@@ -366,6 +366,8 @@ class RuntimeSupervisor:
 
     @staticmethod
     def _live_records(records: object) -> dict[str, object]:
+        from ..platform import is_pid_running
+
         if not isinstance(records, dict):
             return {}
         live: dict[str, object] = {}
@@ -374,20 +376,16 @@ class RuntimeSupervisor:
                 continue
             try:
                 pid = int(raw["pid"])
-                os.kill(pid, 0)
+                if not is_pid_running(pid):
+                    continue
                 expected_ticks = raw.get("start_ticks")
-                if expected_ticks is not None and process_start_ticks(pid) != int(
-                    expected_ticks
+                if expected_ticks is not None and process_start_ticks(pid) != (
+                    int(expected_ticks)
+                    if isinstance(expected_ticks, int)
+                    else expected_ticks
                 ):
                     continue
-            except (
-                KeyError,
-                TypeError,
-                ValueError,
-                ProcessLookupError,
-                PermissionError,
-                OSError,
-            ):
+            except (KeyError, TypeError, ValueError, OSError):
                 continue
             live[str(name)] = dict(raw)
         return live
