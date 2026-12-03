@@ -24,6 +24,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: pytest
+        # Windows default shell is PowerShell; the backslash continuations
+        # below need Git Bash.
+        shell: bash
         run: |
           uv run --no-project \
             --with-editable ./protocol/python \
@@ -59,3 +62,35 @@ jobs:
         env:
           LEDGERMIND_INFERENCE_WHEEL: ${{ github.workspace }}/wheels/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl
         run: ./tools/test-all.sh
+
+  local-unit:
+    # The tests mock Windows/macOS paths, so Linux covers all three branches.
+    # Native macOS/Windows runners need their own ledgermind-inference wheels;
+    # only linux-x86_64 is published today.
+    name: local unit tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: install bwrap on Linux
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bubblewrap
+      - name: fetch ledgermind-inference wheel
+        run: |
+          mkdir -p wheels
+          curl -fsSL -o wheels/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v5.0.0/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl"
+      - name: local cross-platform unit tests
+        shell: bash
+        run: |
+          uv run --no-project \
+            --with-editable ./protocol/python \
+            --with-editable ./integrations \
+            --with-editable ./local \
+            --with ./wheels/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl \
+            --with pytest --with httpx --with pydantic --with fastapi --with uvicorn --with cryptography --with jsonschema \
+            python -m pytest -q local/tests/unit/local/test_cross_platform.py local/tests/unit/local/test_paths.py local/tests/unit/local/test_token_permissions.py local/tests/unit/core_gateway/test_platform_support.py
