@@ -143,7 +143,7 @@ def test_recall_scope_matches_captured_round_and_trace_is_private(tmp_path, monk
     if os.name != "nt":
         assert trace.stat().st_mode & 0o777 == 0o600
     assert (
-        json.loads(trace.read_text().splitlines()[0])["additional_context"]
+        json.loads(trace.read_text(encoding="utf-8").splitlines()[0])["additional_context"]
         == response["additional_context"]
     )
     handle_hook(config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "next"})
