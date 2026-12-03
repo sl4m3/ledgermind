@@ -12,6 +12,7 @@ import pytest
 from ledgermind_integrations.adapters.hermes.config import HermesConfig
 from ledgermind_integrations.adapters.hermes.hooks import HermesRoundCapture, PendingCaptureWorker
 from ledgermind_integrations.adapters.hermes.runtime import HermesPluginRuntime
+from ledgermind_integrations.runtime.platform import file_lock
 from ledgermind_integrations.runtime.spool import FileSpool, SpoolFullError
 
 
@@ -540,11 +541,6 @@ def test_runtime_can_restart_after_worker_stop(tmp_path: Path) -> None:
 def test_hermes_skips_migration_when_lock_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if os.name == "nt":
-        pytest.skip("fcntl is POSIX-only")
-
-    import fcntl
-
     from ledgermind_integrations.adapters.hermes import runtime as runtime_module
 
     spool = FileSpool(tmp_path / "spool")
@@ -553,15 +549,12 @@ def test_hermes_skips_migration_when_lock_is_held(
     monkeypatch.setattr(runtime_module, "migrate_spool", lambda target: calls.append(target.root))
 
     lock_path = spool.root / "spool-migration.lock"
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            first = HermesPluginRuntime(
-                config=_config(tmp_path), client=cast(Any, object()), spool=spool
-            )
-            first.stop()
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with file_lock(lock_path, blocking=False) as acquired:
+        assert acquired, "test must own the migration lock"
+        first = HermesPluginRuntime(
+            config=_config(tmp_path), client=cast(Any, object()), spool=spool
+        )
+        first.stop()
     assert calls == []
 
     second = HermesPluginRuntime(config=_config(tmp_path), client=cast(Any, object()), spool=spool)

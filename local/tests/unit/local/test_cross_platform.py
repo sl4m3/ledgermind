@@ -200,12 +200,15 @@ def test_hardware_macos_mps_and_ram_bytes() -> None:
         assert kinds["mps"].memory_bytes == 17179869184
 
 
+@pytest.mark.parametrize("home_name", ["home", "Иван Петров"])
 def test_windows_lifecycle_hooks_copilot_and_cline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home_name: str
 ) -> None:
     from ledgermind_local.installer.targets import lifecycle as lc_mod
 
-    paths = installer_paths_mod.InstallerPaths(home_override=tmp_path / "home")
+    home = tmp_path / home_name
+    home.mkdir(parents=True, exist_ok=True)
+    paths = installer_paths_mod.InstallerPaths(home_override=home)
     win_bin = tmp_path / "bin" / "ledgermind.exe"
     win_bin.parent.mkdir(parents=True)
     win_bin.write_text("exe", encoding="utf-8")
@@ -254,7 +257,8 @@ def test_windows_lifecycle_hooks_copilot_and_cline(
         cline.install(context)
         ps_hook = tmp_path / "cline" / "hooks" / "UserPromptSubmit.ps1"
         assert ps_hook.is_file()
-        assert "ledgermind.exe" in ps_hook.read_text(encoding="utf-8")
+        assert ps_hook.read_bytes().startswith(b"\xef\xbb\xbf")
+        assert "ledgermind.exe" in ps_hook.read_text(encoding="utf-8-sig")
         assert cline.verify(context)["status"] == "passed"
         cline.uninstall(context)
         assert not ps_hook.exists()

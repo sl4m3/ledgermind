@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from ledgermind_local.bootstrap import bootstrap_local_service, initialize_local_layout
 from ledgermind_local.config import LocalConfig
 from ledgermind_local.paths import ServicePaths
@@ -14,23 +13,37 @@ from ledgermind_local.paths import ServicePaths
 
 def test_default_home_uses_explicit_constant() -> None:
     os.environ.pop("LEDGERMIND_HOME", None)
+    # ServicePaths deliberately prefers LOCALAPPDATA/APPDATA on Windows; the
+    # "~/.ledgermind/local" default is the POSIX contract. Assert the value the
+    # product is supposed to use on the current OS, not a POSIX-only one.
+    if os.name == "nt":
+        windows_root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        expected = (
+            Path(windows_root) / "ledgermind" / "local"
+            if windows_root
+            else Path("~/.ledgermind/local").expanduser()
+        )
+    else:
+        expected = Path("~/.ledgermind/local").expanduser()
     paths = ServicePaths()
-    assert paths.home == Path("~/.ledgermind/local").expanduser()
+    assert paths.home == expected
 
 
 def test_env_home_is_respected_when_not_overridden(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    home = "/tmp/ledgermind-env-home"
-    monkeypatch.setenv("LEDGERMIND_HOME", home)
+    # tmp_path is absolute on every OS; a literal "/tmp/..." has no drive on
+    # Windows and would be normalised relative to the current drive.
+    home = tmp_path / "env-home"
+    monkeypatch.setenv("LEDGERMIND_HOME", str(home))
     paths = ServicePaths()
-    assert paths.home == Path(home)
+    assert paths.home == home
 
 
 def test_explicit_home_has_precedence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("LEDGERMIND_HOME", "/tmp/ledgermind-env-home")
+    monkeypatch.setenv("LEDGERMIND_HOME", str(tmp_path / "env-home"))
     explicit = tmp_path / "explicit"
     paths = ServicePaths(home=explicit)
     assert paths.home == explicit.absolute()
@@ -53,10 +66,14 @@ def test_bootstrap_creates_private_directories(tmp_path: Path) -> None:
     assert paths.home.exists()
     assert paths.logs_dir.exists()
 
-    home_mode = paths.home.stat().st_mode & 0o777
-    logs_mode = paths.logs_dir.stat().st_mode & 0o777
-    assert home_mode <= 0o700
-    assert logs_mode <= 0o700
+    # Windows directory privacy comes from ACLs on the user profile, not
+    # POSIX mode bits: st_mode reports 0777 for directories regardless of ACL.
+    # Keep the strict POSIX check unchanged on POSIX.
+    if os.name != "nt":
+        home_mode = paths.home.stat().st_mode & 0o777
+        logs_mode = paths.logs_dir.stat().st_mode & 0o777
+        assert home_mode <= 0o700
+        assert logs_mode <= 0o700
 
 
 def test_configured_database_path_is_resolved_under_service_home(

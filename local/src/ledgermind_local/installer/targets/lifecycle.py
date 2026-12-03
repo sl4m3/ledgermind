@@ -8,7 +8,7 @@ import os
 import shlex
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -369,7 +369,9 @@ def _merge_hooks(
         raise AdapterError("agent hooks configuration must be an object")
 
     if spec.hook_format in {"cursor", "copilot", "windsurf"}:
-        cmd_keys = ("bash", "powershell") if spec.hook_format == "copilot" else ("command",)
+        cmd_keys = (
+            ("bash", "powershell") if spec.hook_format == "copilot" else ("command",)
+        )
         for host_event, (command, timeout) in commands.items():
             entries = hooks.setdefault(host_event, [])
             if not isinstance(entries, list):
@@ -618,7 +620,10 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
                     )
                 before = _preserved_before_state(previous_files, script)
                 temporary = script.with_name(f".{script.name}.{uuid4().hex}.tmp")
-                temporary.write_text(content, encoding="utf-8")
+                # PowerShell 5.1 needs a UTF-8 BOM to decode non-ASCII paths.
+                temporary.write_text(
+                    content, encoding="utf-8-sig" if IS_WINDOWS else "utf-8"
+                )
                 if not IS_WINDOWS:
                     os.chmod(temporary, 0o700)
                 temporary.replace(script)
@@ -656,11 +661,14 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
                 raise AdapterError(f"{self.label} integration files are missing")
             actual = 0
             for host_event, _, _ in self.spec.events:
-                script = agent_config / (f"{host_event}.ps1" if IS_WINDOWS else host_event)
+                script = agent_config / (
+                    f"{host_event}.ps1" if IS_WINDOWS else host_event
+                )
                 if (
                     script.is_file()
                     and (IS_WINDOWS or os.access(script, os.X_OK))
-                    and "integration-hook" in script.read_text(encoding="utf-8")
+                    # utf-8-sig tolerates the BOM written for PowerShell 5.1.
+                    and "integration-hook" in script.read_text(encoding="utf-8-sig")
                 ):
                     actual += 1
             expected = len(self.spec.events)

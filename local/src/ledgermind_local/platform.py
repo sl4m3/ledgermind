@@ -12,6 +12,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,44 @@ WINDOWS_BASE_ENV_KEYS: tuple[str, ...] = (
     "USERNAME",
     "USERDOMAIN",
 )
+
+
+class _FileTime(ctypes.Structure):
+    """Win32 FILETIME; module-level so GetProcessTimes argtypes stay stable."""
+
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def _win_kernel32():
+    """Return kernel32 with explicit signatures, or None when unavailable.
+
+    ctypes.windll defaults to 32-bit c_int for handles and arguments. On
+    64-bit Windows that truncates HANDLE values and corrupts process queries,
+    so every function used below gets an explicit restype/argtypes exactly
+    once, before the first call.
+    """
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel32 = windll.kernel32
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+    file_time_ptr = ctypes.POINTER(_FileTime)
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        file_time_ptr,
+        file_time_ptr,
+        file_time_ptr,
+        file_time_ptr,
+    ]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetLastError.restype = wintypes.DWORD
+    kernel32.GetLastError.argtypes = []
+    return kernel32
 
 
 def current_platform_id() -> str:
@@ -244,22 +283,22 @@ def is_pid_running(pid: int) -> bool:
         except PermissionError:
             return True
 
-    kernel32 = getattr(ctypes, "windll", None)
+    kernel32 = _win_kernel32()
     if kernel32 is None:
         return False
     access = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
     still_active = 259
-    handle = kernel32.kernel32.OpenProcess(access, False, int(pid))
+    handle = kernel32.OpenProcess(access, False, int(pid))
     if not handle:
-        err = kernel32.kernel32.GetLastError()
+        err = kernel32.GetLastError()
         return err == 5  # ERROR_ACCESS_DENIED means process exists
     try:
-        exit_code = ctypes.c_ulong(0)
-        if not kernel32.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
             return False
         return exit_code.value == still_active
     finally:
-        kernel32.kernel32.CloseHandle(handle)
+        kernel32.CloseHandle(handle)
 
 
 def process_start_token(pid: int) -> int | str | None:
@@ -286,22 +325,19 @@ def process_start_token(pid: int) -> int | str | None:
         except (OSError, subprocess.SubprocessError):
             return None
     if IS_WINDOWS:
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
+        kernel32 = _win_kernel32()
+        if kernel32 is None:
             return None
         access = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
-        handle = windll.kernel32.OpenProcess(access, False, int(pid))
+        handle = kernel32.OpenProcess(access, False, int(pid))
         if not handle:
             return None
         try:
-            class _FileTime(ctypes.Structure):
-                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
-
             creation = _FileTime()
             exit_t = _FileTime()
             kernel_t = _FileTime()
             user_t = _FileTime()
-            if not windll.kernel32.GetProcessTimes(
+            if not kernel32.GetProcessTimes(
                 handle,
                 ctypes.byref(creation),
                 ctypes.byref(exit_t),
@@ -311,7 +347,7 @@ def process_start_token(pid: int) -> int | str | None:
                 return None
             return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
         finally:
-            windll.kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
     return None
 
 

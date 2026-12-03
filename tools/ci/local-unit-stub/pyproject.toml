@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ledgermind-inference"
+version = "0.1.0"
+description = "CI-only import stub for ledgermind-inference (no inference logic)"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ledgermind_inference*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100

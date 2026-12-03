@@ -32,7 +32,7 @@ jobs:
             --with-editable ./protocol/python \
             --with-editable ./integrations \
             --with pytest --with jsonschema \
-            python -m pytest -q protocol/python/tests integrations/tests
+            python -m pytest -ra protocol/python/tests integrations/tests
       # Appendix A guard: no empty runtime directories in the repository root.
       - name: no empty runtime directories
         shell: bash
@@ -93,4 +93,35 @@ jobs:
             --with-editable ./local \
             --with ./wheels/ledgermind_inference-0.1.0-cp310-abi3-linux_x86_64.whl \
             --with pytest --with httpx --with pydantic --with fastapi --with uvicorn --with cryptography --with jsonschema \
-            python -m pytest -q local/tests/unit/local/test_cross_platform.py local/tests/unit/local/test_paths.py local/tests/unit/local/test_token_permissions.py local/tests/unit/core_gateway/test_platform_support.py
+            python -m pytest -ra local/tests/unit/local/test_cross_platform.py local/tests/unit/local/test_paths.py local/tests/unit/local/test_token_permissions.py local/tests/unit/core_gateway/test_platform_support.py
+
+  local-unit-windows:
+    # Native Windows run of the platform-path unit tests. No inference wheel is
+    # published for Windows, so the CI-only import stub satisfies the
+    # ledgermind-inference==0.1.0 dependency; it provides no inference logic.
+    name: local unit tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: local cross-platform unit tests
+        shell: bash
+        run: |
+          uv run --no-project \
+            --with-editable ./tools/ci/local-unit-stub \
+            --with-editable ./protocol/python \
+            --with-editable ./integrations \
+            --with-editable ./local \
+            --with pytest --with httpx --with pydantic --with fastapi --with uvicorn --with cryptography --with jsonschema --with pyyaml --with zstandard \
+            python -m pytest -ra \
+              local/tests/unit/local/test_platform_winapi.py \
+              local/tests/unit/local/test_cross_platform.py \
+              local/tests/unit/local/test_paths.py \
+              local/tests/unit/local/test_token_permissions.py \
+              local/tests/unit/core_gateway/test_platform_support.py
