@@ -43,6 +43,17 @@ def test_delivery_sends_only_request_and_completes(tmp_path: Path) -> None:
     assert spool.stats().ready_delivery == 0
 
 
+def test_spool_file_names_are_windows_safe(tmp_path: Path) -> None:
+    spool = FileSpool(tmp_path / "spool")
+    key = "sha256:" + "b" * 64
+    path = spool.enqueue_ready(key, {"idempotency_key": key})
+
+    # ':' is an NTFS alternate-data-stream separator, so the durable file
+    # cannot use the raw idempotency key on Windows.
+    assert ":" not in path.name
+    assert path.is_file()
+
+
 def test_committed_local_receipt_completes_delivery_without_repeating(tmp_path):
     class QueuedClient:
         def submit_round(self, _payload):
@@ -91,7 +102,8 @@ def test_unconfirmed_round_stays_queued_and_new_round_is_added(tmp_path: Path) -
     DeliveryWorker(spool, UnconfirmedClient()).run_once()
     spool.enqueue_ready("second", {"idempotency_key": "second"})
     assert sorted(path.name for path in spool.ready_dir.glob("*.json")) == [
-        "first.json", "second.json"
+        "first.json",
+        "second.json",
     ]
     assert spool.stats().failed == 0
 

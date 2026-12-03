@@ -60,9 +60,7 @@ class FileSpool:
         self.max_files = max(int(max_files), 1)
         self.inflight_ttl_seconds = max(float(inflight_ttl_seconds), 0.1)
         self.retryable_failed_max_attempts = max(int(retryable_failed_max_attempts), 1)
-        self.retryable_failed_max_age_seconds = max(
-            float(retryable_failed_max_age_seconds), 1.0
-        )
+        self.retryable_failed_max_age_seconds = max(float(retryable_failed_max_age_seconds), 1.0)
         self.worker_id = worker_id or f"worker-{uuid4().hex}"
         self.delivery_status_path = self.root / "delivery-status.json"
 
@@ -175,8 +173,12 @@ class FileSpool:
 
     @staticmethod
     def _safe_key(key: str) -> str:
+        # ':' is valid in POSIX file names but is an NTFS alternate-data-stream
+        # separator on Windows: a spool file such as 'sha256:<digest>.json'
+        # cannot be renamed into place there. The idempotency key is kept in
+        # the payload, so the file name only needs to stay unique/stable.
         cleaned = "".join(
-            character if character.isalnum() or character in "._-:" else "_"
+            character if character.isalnum() or character in "._-" else "_"
             for character in str(key)
         )
         if cleaned in {"", ".", ".."}:
@@ -230,10 +232,7 @@ class FileSpool:
             if next_attempt_at <= now:
                 due_items.append((next_attempt_at, path, payload))
         due_items.sort(key=lambda item: (item[0], item[1].name))
-        return [
-            (path.name, payload)
-            for _, path, payload in due_items[: max(int(limit), 1)]
-        ]
+        return [(path.name, payload) for _, path, payload in due_items[: max(int(limit), 1)]]
 
     def retry_pending(self, item_name: str, payload: Mapping[str, Any]) -> None:
         self._write(self.pending_dir / item_name, self._copy(payload))
@@ -404,8 +403,10 @@ class FileSpool:
     def stats(self) -> SpoolStats:
         self._ensure()
         return SpoolStats(
-            pending_capture=(len(list(self.pending_dir.glob("*.json")))
-                             + len(list((self.root / "completed-capture").glob("*.json")))),
+            pending_capture=(
+                len(list(self.pending_dir.glob("*.json")))
+                + len(list((self.root / "completed-capture").glob("*.json")))
+            ),
             ready_delivery=len(list(self.ready_dir.glob("*.json"))),
             inflight=len(list(self.inflight_dir.glob("*.json"))),
             failed=len(list(self.failed_dir.glob("*.json"))),
