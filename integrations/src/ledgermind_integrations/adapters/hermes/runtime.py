@@ -73,11 +73,13 @@ def _append_hook_trace(event: Mapping[str, Any]) -> None:
         "ready_files": int(event.get("ready_files", 0) or 0),
     }
     try:
+        from ...runtime.platform import set_private_dir_mode, set_private_file_mode
+
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target.parent.chmod(0o700)
+        set_private_dir_mode(target.parent)
         with target.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
-        target.chmod(0o600)
+        set_private_file_mode(target)
     except OSError:
         # Certification evidence must never change the host's hook behavior.
         logger.debug("cannot write Hermes hook trace", exc_info=True)
@@ -143,23 +145,14 @@ def _migrate_spool_locked(spool: FileSpool) -> None:
     the two roles must not share a lock file.
     """
 
+    from ...runtime.platform import file_lock
+
     spool.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = spool.root / "spool-migration.lock"
-    try:
-        import fcntl
-    except ImportError:  # pragma: no cover - non-POSIX hosts
-        _safe_migrate_spool(spool)
-        return
-    with lock_path.open("a+b") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with file_lock(lock_path, blocking=False) as acquired:
+        if not acquired:
             return  # another process is migrating this queue right now
-        try:
-            _safe_migrate_spool(spool)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        _safe_migrate_spool(spool)
 
 
 class HermesPluginRuntime:

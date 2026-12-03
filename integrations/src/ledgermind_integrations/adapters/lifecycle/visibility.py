@@ -6,10 +6,8 @@ It deliberately distinguishes hook return from a host-confirmed model input.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -17,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ...runtime.defaults import DEFAULT_VISIBILITY_MAX_AGE_TOKENS
+from ...runtime.platform import file_lock, set_private_dir_mode, set_private_file_mode
 from ..hermes.config import HermesConfig
 from .config import LifecycleConfig
 
@@ -41,29 +40,24 @@ def _path(config: VisibilityConfig, session_id: str) -> Path:
 def _ledger(config: VisibilityConfig, session_id: str) -> Iterator[dict]:
     path = _path(config, session_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    with path.with_suffix(".lock").open("a+b") as lock:
-        os.chmod(path.with_suffix(".lock"), 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    set_private_dir_mode(path.parent)
+    with file_lock(path.with_suffix(".lock")):
         try:
-            try:
-                state = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                state = {}
-            if not isinstance(state, dict):
-                state = {}
-            state.setdefault("schema_version", 1)
-            state.setdefault("epoch", 0)
-            state.setdefault("cursor", 0)
-            state.setdefault("entries", {})
-            state.setdefault("seen_events", [])
-            yield state
-            temp = path.with_suffix(f".{uuid4().hex}.tmp")
-            temp.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")), encoding="utf-8")
-            os.chmod(temp, 0o600)
-            temp.replace(path)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("schema_version", 1)
+        state.setdefault("epoch", 0)
+        state.setdefault("cursor", 0)
+        state.setdefault("entries", {})
+        state.setdefault("seen_events", [])
+        yield state
+        temp = path.with_suffix(f".{uuid4().hex}.tmp")
+        temp.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        set_private_file_mode(temp)
+        temp.replace(path)
 
 
 def visible_ids(config: VisibilityConfig, session_id: str) -> list[str]:

@@ -67,9 +67,11 @@ class FileSpool:
         self.delivery_status_path = self.root / "delivery-status.json"
 
     def _ensure(self) -> None:
+        from .platform import set_private_dir_mode
+
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self.root.chmod(0o700)
+            set_private_dir_mode(self.root)
             for directory in (
                 self.pending_dir,
                 self.ready_dir,
@@ -77,7 +79,7 @@ class FileSpool:
                 self.failed_dir,
             ):
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                directory.chmod(0o700)
+                set_private_dir_mode(directory)
         except OSError as exc:
             raise SpoolPermissionError("cannot create private spool directories") from exc
 
@@ -150,13 +152,15 @@ class FileSpool:
             self._check_limits(destination, len(encoded), exclude=exclude)
         temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
         try:
+            from .platform import set_private_file_mode
+
             with temporary.open("wb") as handle:
-                temporary.chmod(0o600)
+                set_private_file_mode(temporary)
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
             temporary.replace(destination)
-            destination.chmod(0o600)
+            set_private_file_mode(destination)
         except PermissionError as exc:
             temporary.unlink(missing_ok=True)
             raise SpoolPermissionError("cannot write private spool file") from exc

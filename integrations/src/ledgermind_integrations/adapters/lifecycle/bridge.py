@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -23,6 +22,12 @@ from ...runtime.client import LedgerMindClient, LedgerMindClientError
 from ...runtime.delivery import DeliveryWorker, RoundSubmitter
 from ...runtime.endpoint import resolve_runtime_endpoint, runtime_state_running
 from ...runtime.lease import RuntimeLease
+from ...runtime.platform import (
+    detached_popen_kwargs,
+    file_lock,
+    set_private_dir_mode,
+    set_private_file_mode,
+)
 from ...runtime.spool import FileSpool, SpoolFullError
 from ...runtime.spool_migration import SpoolMigrationError, migrate_spool
 from ..hermes.round_capture import build_raw_round
@@ -299,31 +304,26 @@ def _safe(value: str) -> str:
 def _locked_state(config: LifecycleConfig, session_id: str) -> Iterator[dict[str, Any]]:
     root = _state_root(config)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
+    set_private_dir_mode(root)
     stem = _safe(session_id)
     lock_path = root / f"{stem}.lock"
     state_path = root / f"{stem}.json"
-    with lock_path.open("a+b") as lock:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with file_lock(lock_path):
         try:
-            try:
-                payload = json.loads(state_path.read_text(encoding="utf-8"))
-            except (FileNotFoundError, OSError, json.JSONDecodeError):
-                payload = {}
-            state = payload if isinstance(payload, dict) else {}
-            yield state
-            temporary = state_path.with_suffix(f".{uuid4().hex}.tmp")
-            temporary.write_text(
-                json.dumps(state, ensure_ascii=False, sort_keys=True), encoding="utf-8"
-            )
-            os.chmod(temporary, 0o600)
-            with temporary.open("rb") as handle:
-                os.fsync(handle.fileno())
-            temporary.replace(state_path)
-            sync_directory(root)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            payload = {}
+        state = payload if isinstance(payload, dict) else {}
+        yield state
+        temporary = state_path.with_suffix(f".{uuid4().hex}.tmp")
+        temporary.write_text(
+            json.dumps(state, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+        set_private_file_mode(temporary)
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
+        temporary.replace(state_path)
+        sync_directory(root)
 
 
 def _client(config: LifecycleConfig) -> LedgerMindClient:
@@ -381,15 +381,13 @@ def _record_recall_trace(
         "additional_context": context,
     }
     # No credentials, HTTP headers, provider responses or configuration secrets.
-    with (root / "retrieval-trace.lock").open("a") as lock:
-        os.chmod(lock.name, 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with file_lock(root / "retrieval-trace.lock"):
         path = root / "retrieval-trace.jsonl"
         if path.exists() and path.stat().st_size >= 5_000_000:
             path.replace(root / "retrieval-trace.previous.jsonl")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            set_private_file_mode(path)
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -764,11 +762,8 @@ def drain_ready(config: LifecycleConfig, *, max_seconds: float | None = None) ->
     spool.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = spool.root / "delivery-worker.lock"
     delivered = 0
-    with lock_path.open("a+b") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with file_lock(lock_path, blocking=False) as acquired:
+        if not acquired:
             return 0
         # Return deferred retryable permanent failures back to ready/ so a fixed
         # key/limit/payload is retried on the next drain instead of waiting for a
@@ -805,8 +800,6 @@ def drain_ready(config: LifecycleConfig, *, max_seconds: float | None = None) ->
                     spool.note_delivery_failure("delivery_pending_retry")
         except (LedgerMindClientError, OSError, RuntimeError, ValueError) as exc:
             spool.note_delivery_failure(type(exc).__name__)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     return delivered
 
 
@@ -823,8 +816,27 @@ def _launch_delivery_drain(config: LifecycleConfig) -> None:
     environment = {
         key: value
         for key in (
-            "HOME", "PATH", "LANG", "LC_ALL", "PYTHONPATH",
-            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "PYTHONPATH",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERNAME",
+            "USERDOMAIN",
         )
         if (value := os.environ.get(key)) is not None
     }
@@ -837,9 +849,8 @@ def _launch_delivery_drain(config: LifecycleConfig) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
             env=environment,
+            **detached_popen_kwargs(),
         )
     except OSError:
         _spool(config).note_delivery_failure("delivery_worker_start_failed")

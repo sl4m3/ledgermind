@@ -9,8 +9,12 @@ permissions:
 
 jobs:
   contracts:
-    name: protocol and integrations
-    runs-on: ubuntu-latest
+    name: protocol and integrations (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -28,6 +32,7 @@ jobs:
             python -m pytest -q protocol/python/tests integrations/tests
       # Appendix A guard: no empty runtime directories in the repository root.
       - name: no empty runtime directories
+        shell: bash
         run: test -z "$(find . -maxdepth 1 -type d -empty)"
 
   local:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ...runtime.platform import set_private_dir_mode, sync_directory
 from .config import LifecycleConfig
 
 
@@ -67,7 +68,7 @@ def persist_capture(
     """Commit a private snapshot before allowing active capture to be cleared."""
     root = backlog_dir(config)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root.chmod(0o700)
+    set_private_dir_mode(root)
     path = root / f"{_identity(session_id, state)}.json"
     snapshot = json.loads(json.dumps(dict(state), ensure_ascii=False))
     snapshot.pop("runtime_lease_id", None)
@@ -94,14 +95,6 @@ def persist_capture(
     finally:
         temporary.unlink(missing_ok=True)
     return path, capture
-
-
-def sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def complete_capture(path: Path) -> None:
