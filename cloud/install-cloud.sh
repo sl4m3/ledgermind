@@ -8,7 +8,7 @@ DEFAULT_AGENT=""
 DEFAULT_MEMORY="shared"
 DEFAULT_LANGUAGE="en"
 
-VERSION="${LEDGERMIND_CLOUD_VERSION:-0.4.0}"
+VERSION="${LEDGERMIND_CLOUD_VERSION:-0.5.0}"
 BASE_URL="${LEDGERMIND_CLOUD_RELEASE_URL:-https://github.com/sl4m3/ledgermind/releases/download/cloud-v${VERSION}}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ledgermind/cloud"
 BIN_DIR="${HOME}/.local/bin"
@@ -163,13 +163,23 @@ fi
 
 command -v python3 >/dev/null 2>&1 || { echo "LedgerMind Cloud requires Python 3.10+." >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "LedgerMind Cloud requires curl." >&2; exit 1; }
-command -v sha256sum >/dev/null 2>&1 || { echo "LedgerMind Cloud requires sha256sum." >&2; exit 1; }
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  echo "LedgerMind Cloud requires sha256sum or shasum." >&2
+  exit 1
+fi
+verify_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$1"
+  else
+    shasum -a 256 -c "$1"
+  fi
+}
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || { echo "LedgerMind Cloud requires Python 3.10+." >&2; exit 1; }
-python3 -c 'import ensurepip, venv' >/dev/null 2>&1 || { echo "LedgerMind Cloud requires the Python venv and ensurepip modules (Debian/Ubuntu: apt install python3-venv)." >&2; exit 1; }
+python3 -c 'import ensurepip, venv' >/dev/null 2>&1 || { echo "LedgerMind Cloud requires the Python venv and ensurepip modules (Debian/Ubuntu: apt install python3-venv; macOS: brew install python)." >&2; exit 1; }
 mkdir -p "$DATA_DIR" "$BIN_DIR"
 curl -fsSL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE" -o "$TMP_DIR/$ARCHIVE"
 curl -fsSL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE.sha256" -o "$TMP_DIR/$ARCHIVE.sha256"
-(cd "$TMP_DIR" && sha256sum -c "$ARCHIVE.sha256")
+(cd "$TMP_DIR" && verify_sha256 "$ARCHIVE.sha256")
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 python3 -m venv "$DATA_DIR/venv"
 # The archive ships pinned dependency wheels, but pydantic-core is compiled per
@@ -248,4 +258,8 @@ else
   echo "Supported agents: codex, claude-code, hermes, opencode, openclaw, antigravity, cursor, copilot, windsurf, kiro, factory-droid, cline, kilocode"
 fi
 
-echo "Ensure $BIN_DIR is on your PATH. Then run ledgermind-cloud doctor to check connectivity."
+if [ "$(uname -s)" = "Darwin" ]; then
+  echo "Ensure $BIN_DIR is on your PATH (for zsh: export PATH=\"$BIN_DIR:\$PATH\" in ~/.zshrc). Then run ledgermind-cloud doctor to check connectivity."
+else
+  echo "Ensure $BIN_DIR is on your PATH. Then run ledgermind-cloud doctor to check connectivity."
+fi
