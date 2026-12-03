@@ -45,9 +45,11 @@ def _pending(tmp_path: Path) -> tuple[HermesRoundCapture, FileSpool]:
 def test_spool_is_private_and_claims_ready_atomically(tmp_path: Path) -> None:
     spool = FileSpool(tmp_path / "spool", inflight_ttl_seconds=0.1)
     ready = spool.enqueue_ready("round-1", {"id": "round-1"})
-    assert stat.S_IMODE(spool.root.stat().st_mode) == 0o700
-    assert stat.S_IMODE(spool.ready_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(ready.stat().st_mode) == 0o600
+    # Windows does not reflect POSIX permission bits.
+    if os.name != "nt":
+        assert stat.S_IMODE(spool.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(spool.ready_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(ready.stat().st_mode) == 0o600
 
     claimed = spool.pop_ready()
     assert [name for name, _ in claimed] == ["round-1.json"]
@@ -383,9 +385,7 @@ def test_hooks_without_turn_id_share_one_active_round(tmp_path: Path) -> None:
             assistant_response="world",
         )
 
-        payload = json.loads(next((runtime.spool.ready_dir).glob("*.json")).read_text())[
-            "request"
-        ]
+        payload = json.loads(next((runtime.spool.ready_dir).glob("*.json")).read_text())["request"]
         assert payload["source"]["round_id"] == round_id
         assert [event["kind"] for event in payload["round"]["events"]] == [
             "message",
@@ -536,9 +536,13 @@ def test_runtime_can_restart_after_worker_stop(tmp_path: Path) -> None:
     finally:
         runtime.shutdown()
 
+
 def test_hermes_skips_migration_when_lock_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if os.name == "nt":
+        pytest.skip("fcntl is POSIX-only")
+
     import fcntl
 
     from ledgermind_integrations.adapters.hermes import runtime as runtime_module
@@ -546,9 +550,7 @@ def test_hermes_skips_migration_when_lock_is_held(
     spool = FileSpool(tmp_path / "spool")
     spool.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     calls: list[Path] = []
-    monkeypatch.setattr(
-        runtime_module, "migrate_spool", lambda target: calls.append(target.root)
-    )
+    monkeypatch.setattr(runtime_module, "migrate_spool", lambda target: calls.append(target.root))
 
     lock_path = spool.root / "spool-migration.lock"
     with lock_path.open("a+b") as lock:
@@ -562,9 +564,7 @@ def test_hermes_skips_migration_when_lock_is_held(
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     assert calls == []
 
-    second = HermesPluginRuntime(
-        config=_config(tmp_path), client=cast(Any, object()), spool=spool
-    )
+    second = HermesPluginRuntime(config=_config(tmp_path), client=cast(Any, object()), spool=spool)
     second.stop()
     assert calls == [spool.root]
 

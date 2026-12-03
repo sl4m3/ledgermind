@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -28,8 +29,10 @@ def test_installer_writes_plugin_manifest(tmp_path: Path) -> None:
         "spool_dir",
     }
     assert "key" not in json.dumps(config).lower()
-    assert stat.S_IMODE(plugin_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE((plugin_dir / "config.json").stat().st_mode) == 0o600
+    # Windows does not reflect POSIX permission bits.
+    if os.name != "nt":
+        assert stat.S_IMODE(plugin_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((plugin_dir / "config.json").stat().st_mode) == 0o600
 
 
 def test_uninstaller_is_idempotent_and_does_not_remove_extra_files(tmp_path: Path) -> None:

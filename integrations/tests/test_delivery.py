@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from collections.abc import Mapping
 from pathlib import Path
@@ -291,7 +292,9 @@ def test_spool_delivery_status_is_content_free_and_clearable(tmp_path: Path) -> 
     assert payload["status"] == "pending"
     assert payload["reason"] == "RuntimeError"
     assert "TOP_SECRET" not in spool.delivery_status_path.read_text(encoding="utf-8")
-    assert stat.S_IMODE(spool.delivery_status_path.stat().st_mode) == 0o600
+    # Windows does not reflect POSIX permission bits.
+    if os.name != "nt":
+        assert stat.S_IMODE(spool.delivery_status_path.stat().st_mode) == 0o600
     spool.clear_delivery_failure()
     assert not spool.delivery_status_path.exists()
 

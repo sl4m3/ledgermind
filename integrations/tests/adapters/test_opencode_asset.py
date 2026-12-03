@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,7 +24,7 @@ def test_opencode_injection_is_persisted_once_in_message_parts() -> None:
     asset = _asset()
 
     assert '"experimental.chat.system.transform"' not in asset
-    assert 'firstTextPart.text += ' in asset
+    assert "firstTextPart.text += " in asset
     assert 'event.type === "session.compacted"' in asset
     assert 'bridge("Stop", { session_id: sessionID, cwd: directory })' in asset
     assert 'bridge("SessionEnd", { session_id: sessionID, cwd: directory })' not in asset
@@ -51,12 +52,12 @@ def _materialized(tmp_path: Path) -> Path:
     bridge = tmp_path / "bridge"
     bridge.write_text(
         "#!/bin/sh\n"
-        "event=\"$5\"\n"
+        'event="$5"\n'
         "payload=$(cat)\n"
         f"log={json.dumps(str(tmp_path / 'calls.tsv'))}\n"
-        "printf '%s\\t%s\\n' \"$event\" \"$payload\" >> \"$log\"\n"
-        "if [ \"$event\" = \"UserPromptSubmit\" ]; then\n"
-        "  printf '%s' '{\"hookSpecificOutput\":{\"additionalContext\":\"MEMORY\"}}'\n"
+        'printf \'%s\\t%s\\n\' "$event" "$payload" >> "$log"\n'
+        'if [ "$event" = "UserPromptSubmit" ]; then\n'
+        '  printf \'%s\' \'{"hookSpecificOutput":{"additionalContext":"MEMORY"}}\'\n'
         "else\n"
         "  printf '%s' '{}'\n"
         "fi\n",
@@ -79,6 +80,8 @@ def test_opencode_context_is_persisted_without_repeated_system_injection(
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required for the OpenCode adapter contract test")
+    if os.name == "nt":
+        pytest.skip("the POSIX sh bridge shim cannot execute on Windows")
 
     _materialized(tmp_path)
     runner = tmp_path / "runner.mjs"
@@ -107,6 +110,8 @@ def test_opencode_setup_bridges_hooks_and_events(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required for the OpenCode adapter contract test")
+    if os.name == "nt":
+        pytest.skip("the POSIX sh bridge shim cannot execute on Windows")
 
     _materialized(tmp_path)
     call_log = tmp_path / "calls.tsv"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -147,9 +148,12 @@ def test_no_context_omits_raw_round_extension(tmp_path: Path) -> None:
     spool = FileSpool(tmp_path / "spool")
     runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
     try:
-        assert runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        ) is None
+        assert (
+            runtime.on_pre_llm_call(
+                session_id="session-1", turn_id="turn-1", user_message="question"
+            )
+            is None
+        )
         state = runtime.get_active_round("session-1", "turn-1")
         assert state is not None
         assert state.retrieval_request_id is None
@@ -208,9 +212,7 @@ def test_pre_delivery_snapshot_preserves_context_extension(
     spool = FileSpool(tmp_path / "spool")
     runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
     try:
-        runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        )
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="question")
         _complete(runtime, "session-1", "turn-1")
 
         payload = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -219,7 +221,9 @@ def test_pre_delivery_snapshot_preserves_context_extension(
             "retrieval_request_id": "retrieval-1",
             "delivered_value_ids": ["value-1"],
         }
-        assert snapshot.stat().st_mode & 0o077 == 0
+        # Windows does not reflect POSIX permission bits.
+        if os.name != "nt":
+            assert snapshot.stat().st_mode & 0o077 == 0
     finally:
         runtime.shutdown()
 
@@ -259,7 +263,9 @@ def test_new_user_turn_refreshes_context_snapshot(tmp_path: Path) -> None:
         ]
     )
     runtime = HermesPluginRuntime(
-        config=_config(tmp_path), client=client, spool=FileSpool(tmp_path / "spool")  # type: ignore[arg-type]
+        config=_config(tmp_path),
+        client=client,
+        spool=FileSpool(tmp_path / "spool"),  # type: ignore[arg-type]
     )
     try:
         first = runtime.on_pre_llm_call(
@@ -281,22 +287,32 @@ def test_new_user_turn_refreshes_context_snapshot(tmp_path: Path) -> None:
 
 
 def test_hermes_reset_allows_previous_value_to_be_retrieved_again(tmp_path: Path) -> None:
-    client = _Client([
-        _response("retrieval-1", ["value-1"]),
-        _response("retrieval-2", ["value-1"]),
-    ])
+    client = _Client(
+        [
+            _response("retrieval-1", ["value-1"]),
+            _response("retrieval-2", ["value-1"]),
+        ]
+    )
     runtime = HermesPluginRuntime(
-        config=_config(tmp_path), client=client, spool=FileSpool(tmp_path / "spool")  # type: ignore[arg-type]
+        config=_config(tmp_path),
+        client=client,
+        spool=FileSpool(tmp_path / "spool"),  # type: ignore[arg-type]
     )
     try:
-        assert runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        ) is not None
+        assert (
+            runtime.on_pre_llm_call(
+                session_id="session-1", turn_id="turn-1", user_message="question"
+            )
+            is not None
+        )
         _complete(runtime, "session-1", "turn-1")
         runtime.on_session_end(session_id="session-1", reason="reset")
-        assert runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-2", user_message="question again"
-        ) is not None
+        assert (
+            runtime.on_pre_llm_call(
+                session_id="session-1", turn_id="turn-2", user_message="question again"
+            )
+            is not None
+        )
         assert client.context_requests[1]["visible_value_ids"] == []
     finally:
         runtime.shutdown()
@@ -307,12 +323,12 @@ def test_context_ids_are_deduplicated_and_capped_at_one_hundred(tmp_path: Path) 
     response_ids = value_ids
     client = _Client([_response("retrieval-1", response_ids)])
     runtime = HermesPluginRuntime(
-        config=_config(tmp_path), client=client, spool=FileSpool(tmp_path / "spool")  # type: ignore[arg-type]
+        config=_config(tmp_path),
+        client=client,
+        spool=FileSpool(tmp_path / "spool"),  # type: ignore[arg-type]
     )
     try:
-        runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        )
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="question")
         state = runtime.get_active_round("session-1", "turn-1")
         assert state is not None
         assert state.delivered_value_ids == value_ids
@@ -326,9 +342,7 @@ def test_context_ids_are_deduplicated_and_capped_at_one_hundred(tmp_path: Path) 
 
 
 def test_context_refs_are_isolated_between_sessions(tmp_path: Path) -> None:
-    client = _Client(
-        [_response("retrieval-1", ["value-1"]), _response("retrieval-2", ["value-2"])]
-    )
+    client = _Client([_response("retrieval-1", ["value-1"]), _response("retrieval-2", ["value-2"])])
     spool = FileSpool(tmp_path / "spool")
     runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
     try:
@@ -344,9 +358,7 @@ def test_context_refs_are_isolated_between_sessions(tmp_path: Path) -> None:
             if len(observed) >= 2:
                 break
             time.sleep(0.01)
-        payloads = {
-            payload["source"]["session_id"]: payload for payload in observed
-        }
+        payloads = {payload["source"]["session_id"]: payload for payload in observed}
         assert payloads["session-1"]["extensions"]["ledgermind_context"] == {
             "schema_version": 1,
             "retrieval_request_id": "retrieval-1",
@@ -362,9 +374,7 @@ def test_context_refs_are_isolated_between_sessions(tmp_path: Path) -> None:
 
 
 def test_context_refs_do_not_cross_rounds_in_one_session(tmp_path: Path) -> None:
-    client = _Client(
-        [_response("retrieval-1", ["value-1"]), _response("retrieval-2", ["value-2"])]
-    )
+    client = _Client([_response("retrieval-1", ["value-1"]), _response("retrieval-2", ["value-2"])])
     spool = FileSpool(tmp_path / "spool")
     runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
     try:
@@ -396,9 +406,7 @@ def test_pending_recovery_preserves_context_refs_and_clears_active_state(tmp_pat
     spool = FileSpool(tmp_path / "spool")
     runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
     try:
-        runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        )
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="question")
         state = runtime.get_active_round("session-1", "turn-1")
         assert state is not None
 
@@ -451,9 +459,7 @@ def test_delivery_retry_preserves_context_extension(tmp_path: Path) -> None:
 
     client.submit_round = fail_once
     try:
-        runtime.on_pre_llm_call(
-            session_id="session-1", turn_id="turn-1", user_message="question"
-        )
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="question")
         _complete(runtime, "session-1", "turn-1")
         assert runtime.delivery.run_once() is True
 

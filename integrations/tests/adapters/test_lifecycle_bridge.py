@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 from ledgermind_integrations.adapters.lifecycle import LifecycleConfig, handle_hook
 from ledgermind_integrations.adapters.lifecycle import bridge as bridge_module
 from ledgermind_integrations.adapters.lifecycle.config import load_lifecycle_config
+from ledgermind_integrations.runtime.platform import detached_popen_kwargs
 
 
 class _Client:
@@ -101,15 +103,28 @@ def test_recall_scope_matches_captured_round_and_trace_is_private(tmp_path, monk
 
         def retrieve_context(self, **kwargs):
             self.queries.append(kwargs)
-            return {**super().retrieve_context(), "retrieval_request_id": "retrieval-1",
-                    "delivered_value_ids": ["value-one"], "selection_diagnostics": {"status": "reranked"}}
+            return {
+                **super().retrieve_context(),
+                "retrieval_request_id": "retrieval-1",
+                "delivered_value_ids": ["value-one"],
+                "selection_diagnostics": {"status": "reranked"},
+            }
 
     client = Client()
     config = _config(tmp_path)
     monkeypatch.setattr(bridge_module, "_client", lambda config: client)
-    response = handle_hook(config, "UserPromptSubmit", {"session_id": "session-1",
-        "prompt": "continue", "project_id": "p", "repository_id": "r", "task_id": "t",
-        "task_description": "Release service"})
+    response = handle_hook(
+        config,
+        "UserPromptSubmit",
+        {
+            "session_id": "session-1",
+            "prompt": "continue",
+            "project_id": "p",
+            "repository_id": "r",
+            "task_id": "t",
+            "task_description": "Release service",
+        },
+    )
     assert client.queries[0]["query"] == "continue"
     assert client.queries[0]["conversation_id"] == "session-1"
     assert client.queries[0]["repository_id"] == "r"
@@ -124,12 +139,19 @@ def test_recall_scope_matches_captured_round_and_trace_is_private(tmp_path, monk
     assert resolution["repository_id"] == "r"
     assert raw["extensions"]["ledgermind_context"]["delivered_value_ids"] == ["value-one"]
     trace = Path(config.spool_dir) / "retrieval-trace.jsonl"
-    assert trace.stat().st_mode & 0o777 == 0o600
-    assert json.loads(trace.read_text().splitlines()[0])["additional_context"] == response["additional_context"]
+    # Windows does not reflect POSIX permission bits.
+    if os.name != "nt":
+        assert trace.stat().st_mode & 0o777 == 0o600
+    assert (
+        json.loads(trace.read_text().splitlines()[0])["additional_context"]
+        == response["additional_context"]
+    )
     handle_hook(config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "next"})
     assert client.queries[-1]["visible_value_ids"] == ["value-one"]
     handle_hook(config, "PostCompact", {"session_id": "session-1"})
-    handle_hook(config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "after compaction"})
+    handle_hook(
+        config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "after compaction"}
+    )
     assert client.queries[-1]["visible_value_ids"] == []
     handle_hook(config, "UserPromptSubmit", {"session_id": "session-2", "prompt": "other task"})
     assert "repository_id" not in client.queries[-1]
@@ -138,16 +160,21 @@ def test_recall_scope_matches_captured_round_and_trace_is_private(tmp_path, monk
 
 def test_recall_trace_failure_does_not_suppress_injection(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_module, "_client", lambda config: _Client())
+
     def fail(*args):
         raise OSError("disk full")
+
     monkeypatch.setattr(bridge_module, "_record_recall_trace", fail)
-    assert handle_hook(_config(tmp_path), "UserPromptSubmit", {
-        "session_id": "s", "prompt": "query"})["additional_context"]
+    assert handle_hook(
+        _config(tmp_path), "UserPromptSubmit", {"session_id": "s", "prompt": "query"}
+    )["additional_context"]
 
 
 @pytest.mark.parametrize("target", ["codex", "opencode"])
 def test_native_hook_scope_tracks_repository_changes_without_invented_task_context(
-    tmp_path, monkeypatch, target,
+    tmp_path,
+    monkeypatch,
+    target,
 ):
     class Client(_Client):
         def __init__(self):
@@ -184,11 +211,11 @@ def test_native_hook_scope_tracks_repository_changes_without_invented_task_conte
         assert handle_hook(config, "UserPromptSubmit", project_payload)["additional_context"]
         project_query = client.queries[-1]
         assert project_query["project_id"] == f"proj-{index}"
-        assert project_query["repository_id"] == str(repository)
+        assert project_query["repository_id"] == repository.as_posix()
         handle_hook(config, "Stop", {**project_payload, "last_assistant_message": "done"})
         project_resolution = client.submitted[-1]["source"]["extensions"]["ledgermind_resolution"]
         assert project_resolution["project_id"] == f"proj-{index}"
-        assert project_resolution["repository_id"] == str(repository)
+        assert project_resolution["repository_id"] == repository.as_posix()
 
 
 def test_background_drain_delivers_every_queued_round(tmp_path: Path, monkeypatch) -> None:
@@ -229,7 +256,9 @@ def test_hook_launches_detached_drain_for_remaining_queue(tmp_path: Path, monkey
     bridge_module._launch_delivery_drain(config)
     assert len(launches) == 1
     assert launches[0][0][-3:] == ["drain", "--config", str(config_file)]
-    assert launches[0][1]["start_new_session"] is True
+    kwargs = launches[0][1]
+    for key, value in detached_popen_kwargs().items():
+        assert kwargs[key] == value
 
 
 def test_managed_runtime_skips_local_lease(tmp_path: Path, monkeypatch) -> None:
@@ -725,7 +754,9 @@ def test_full_queue_preserves_completed_turn_without_mixing_next_prompt(tmp_path
     handle_hook(config, "Stop", {"session_id": "s", "last_assistant_message": "first answer"})
     paths = bridge_module.pending_captures(config)
     assert len(paths) == 1
-    assert paths[0].stat().st_mode & 0o777 == 0o600
+    # Windows does not reflect POSIX permission bits.
+    if os.name != "nt":
+        assert paths[0].stat().st_mode & 0o777 == 0o600
     original = paths[0].read_bytes()
     assert json.loads((tmp_path / "spool/sessions/s.json").read_text()) == {}
     handle_hook(config, "UserPromptSubmit", {"session_id": "s", "prompt": "second turn"})
@@ -751,11 +782,15 @@ def test_full_queue_preserves_completed_turn_without_mixing_next_prompt(tmp_path
 def test_protocol_failure_retains_original_capture_and_clears_active_state(tmp_path, monkeypatch):
     config = replace(_config(tmp_path), config_file="test-config")
     monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda _: None)
-    state = {"round_id": "invalid", "started_at": bridge_module._now(), "events": [
-        {"kind": "message", "role": "user", "content": "test"},
-        {"kind": "message", "role": "assistant", "content": "a", "final": True},
-        {"kind": "message", "role": "assistant", "content": "b", "final": True},
-    ]}
+    state = {
+        "round_id": "invalid",
+        "started_at": bridge_module._now(),
+        "events": [
+            {"kind": "message", "role": "user", "content": "test"},
+            {"kind": "message", "role": "assistant", "content": "a", "final": True},
+            {"kind": "message", "role": "assistant", "content": "b", "final": True},
+        ],
+    }
     assert bridge_module._enqueue_finished_round(config, "s", state)
     assert state == {}
     paths = bridge_module.pending_captures(config)
@@ -774,37 +809,79 @@ def test_codex_background_stop_isolated_by_native_turn_id(tmp_path, monkeypatch)
     monkeypatch.setattr(bridge_module, "_client", lambda _: client)
     monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda _: None)
     for turn, prompt in [("old", "first turn"), ("new", "second turn")]:
-        handle_hook(config, "UserPromptSubmit", {"session_id": "s", "turn_id": turn, "prompt": prompt})
-        handle_hook(config, "PreToolUse", {"session_id": "s", "turn_id": turn,
-                    "tool_name": "shell", "tool_use_id": f"tool-{turn}", "tool_input": {}})
-        handle_hook(config, "PostToolUse", {"session_id": "s", "turn_id": turn,
-                    "tool_name": "shell", "tool_use_id": f"tool-{turn}", "tool_response": "result"})
+        handle_hook(
+            config, "UserPromptSubmit", {"session_id": "s", "turn_id": turn, "prompt": prompt}
+        )
+        handle_hook(
+            config,
+            "PreToolUse",
+            {
+                "session_id": "s",
+                "turn_id": turn,
+                "tool_name": "shell",
+                "tool_use_id": f"tool-{turn}",
+                "tool_input": {},
+            },
+        )
+        handle_hook(
+            config,
+            "PostToolUse",
+            {
+                "session_id": "s",
+                "turn_id": turn,
+                "tool_name": "shell",
+                "tool_use_id": f"tool-{turn}",
+                "tool_response": "result",
+            },
+        )
     # The old Stop runs only after the new prompt and must leave its evidence
     # and runtime lease intact. Delivery is detached, not on the hook path.
-    handle_hook(config, "Stop", {"session_id": "s", "turn_id": "old", "last_assistant_message": "old answer"})
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "s", "turn_id": "old", "last_assistant_message": "old answer"},
+    )
     assert released == []
     with bridge_module._locked_capture_state(config, "s", {"turn_id": "new"}) as state:
         assert state["events"][0]["content"] == "second turn"
         assert len(state["events"]) == 3
-    handle_hook(config, "Stop", {"session_id": "s", "turn_id": "new", "last_assistant_message": "new answer"})
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "s", "turn_id": "new", "last_assistant_message": "new answer"},
+    )
     assert released == ["lease-1"]
-    requests = [json.loads(path.read_text())["request"]
-                for path in (tmp_path / "spool/ready-delivery").glob("*.json")]
+    requests = [
+        json.loads(path.read_text())["request"]
+        for path in (tmp_path / "spool/ready-delivery").glob("*.json")
+    ]
     assert len(requests) == 2
-    assert sorted(request["round"]["events"][0]["content"][0]["text"]
-                  for request in requests) == ["first turn", "second turn"]
-    handle_hook(config, "Stop", {"session_id": "s", "turn_id": "old", "last_assistant_message": "old answer"})
+    assert sorted(request["round"]["events"][0]["content"][0]["text"] for request in requests) == [
+        "first turn",
+        "second turn",
+    ]
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "s", "turn_id": "old", "last_assistant_message": "old answer"},
+    )
     assert len(list((tmp_path / "spool/ready-delivery").glob("*.json"))) == 2
 
 
 def test_restart_after_enqueue_before_cleanup_does_not_change_capture_digest(tmp_path, monkeypatch):
     config = _config(tmp_path)
-    state = {"round_id": "r", "started_at": bridge_module._now(), "events": [
-        {"kind": "message", "role": "user", "content": "test"},
-        {"kind": "message", "role": "assistant", "content": "done", "final": True},
-    ]}
+    state = {
+        "round_id": "r",
+        "started_at": bridge_module._now(),
+        "events": [
+            {"kind": "message", "role": "user", "content": "test"},
+            {"kind": "message", "role": "assistant", "content": "done", "final": True},
+        ],
+    }
     original_cleanup = bridge_module.complete_capture
-    monkeypatch.setattr(bridge_module, "complete_capture", lambda _: (_ for _ in ()).throw(OSError("crash")))
+    monkeypatch.setattr(
+        bridge_module, "complete_capture", lambda _: (_ for _ in ()).throw(OSError("crash"))
+    )
     with pytest.raises(OSError, match="crash"):
         bridge_module._enqueue_finished_round(config, "s", state)
     path = next((tmp_path / "spool/ready-delivery").glob("*.json"))
@@ -819,10 +896,14 @@ def test_restart_after_enqueue_before_cleanup_does_not_change_capture_digest(tmp
 
 def test_receipt_survives_crash_before_active_state_commit(tmp_path):
     config = _config(tmp_path)
-    state = {"round_id": "r", "started_at": bridge_module._now(), "events": [
-        {"kind": "message", "role": "user", "content": "test"},
-        {"kind": "message", "role": "assistant", "content": "done", "final": True},
-    ]}
+    state = {
+        "round_id": "r",
+        "started_at": bridge_module._now(),
+        "events": [
+            {"kind": "message", "role": "user", "content": "test"},
+            {"kind": "message", "role": "assistant", "content": "done", "final": True},
+        ],
+    }
     before = json.loads(json.dumps(state))
     assert bridge_module._enqueue_finished_round(config, "s", state)
     assert state == {}
@@ -915,10 +996,16 @@ def test_stop_drops_orphan_tool_result_after_process_restart(tmp_path: Path, mon
 
 
 def test_empty_selection_does_not_inject_legend_only() -> None:
-    assert bridge_module._format_context({
-        "items": [],
-        "memory_injection": {"text": "How to read memory: ...", "item_count": 0},
-    }) == ""
+    assert (
+        bridge_module._format_context(
+            {
+                "items": [],
+                "memory_injection": {"text": "How to read memory: ...", "item_count": 0},
+            }
+        )
+        == ""
+    )
+
 
 def test_lifecycle_config_reads_failed_promotion_limits(tmp_path: Path) -> None:
     from ledgermind_integrations.runtime.spool import (
@@ -942,10 +1029,7 @@ def test_lifecycle_config_reads_failed_promotion_limits(tmp_path: Path) -> None:
 
     defaults = load_lifecycle_config(config_path)
     assert defaults.retryable_failed_max_attempts == DEFAULT_RETRYABLE_FAILED_MAX_ATTEMPTS
-    assert (
-        defaults.retryable_failed_max_age_seconds
-        == DEFAULT_RETRYABLE_FAILED_MAX_AGE_SECONDS
-    )
+    assert defaults.retryable_failed_max_age_seconds == DEFAULT_RETRYABLE_FAILED_MAX_AGE_SECONDS
 
 
 def test_lifecycle_config_reads_visibility_and_delivery_limits(tmp_path: Path) -> None:
@@ -1131,9 +1215,7 @@ def test_antigravity_lifecycle_dedups_preinvocation_and_reads_transcript(
     assert events[-1]["content"] == [{"type": "text", "text": "Patched and verified."}]
 
 
-def test_windsurf_copilot_kiro_cline_cursor_hook_lifecycle(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_windsurf_copilot_kiro_cline_cursor_hook_lifecycle(tmp_path: Path, monkeypatch) -> None:
     client = _Client()
     monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
 
@@ -1213,7 +1295,9 @@ def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
         "workspaceInfo": {"rootPath": str(repo), "hint": "repo"},
     }
 
-    handle_hook(cl, "TaskStart", {**base, "hookName": "agent_start", "taskStart": {"taskMetadata": {}}})
+    handle_hook(
+        cl, "TaskStart", {**base, "hookName": "agent_start", "taskStart": {"taskMetadata": {}}}
+    )
     prompt_res = handle_hook(
         cl,
         "UserPromptSubmit",
@@ -1237,15 +1321,22 @@ def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
     )
     assert "Use canary first." in pre_res["additional_context"]
     # Consumed once so subsequent tool calls in the same turn don't repeat it.
-    assert handle_hook(
-        cl,
-        "PreToolUse",
-        {
-            **base,
-            "hookName": "tool_call",
-            "tool_call": {"id": "call-100", "name": "read_files", "input": {"path": "README.md"}},
-        },
-    ) == {}
+    assert (
+        handle_hook(
+            cl,
+            "PreToolUse",
+            {
+                **base,
+                "hookName": "tool_call",
+                "tool_call": {
+                    "id": "call-100",
+                    "name": "read_files",
+                    "input": {"path": "README.md"},
+                },
+            },
+        )
+        == {}
+    )
 
     handle_hook(
         cl,
@@ -1253,8 +1344,18 @@ def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
         {
             **base,
             "hookName": "tool_result",
-            "tool_result": {"id": "call-99", "name": "run_commands", "input": {"command": "ls"}, "output": "README.md"},
-            "postToolUse": {"toolName": "run_commands", "parameters": {"command": "ls"}, "result": "README.md", "success": True},
+            "tool_result": {
+                "id": "call-99",
+                "name": "run_commands",
+                "input": {"command": "ls"},
+                "output": "README.md",
+            },
+            "postToolUse": {
+                "toolName": "run_commands",
+                "parameters": {"command": "ls"},
+                "result": "README.md",
+                "success": True,
+            },
         },
     )
     handle_hook(
@@ -1294,11 +1395,17 @@ def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
     )
     assert (
         client.submitted[-1]["source"]["extensions"]["ledgermind_resolution"]["repository_id"]
-        == str(repo)
+        == repo.as_posix()
     )
     raw = client.submitted[0]
     events = raw["round"]["events"]
-    assert [e["kind"] for e in events] == ["message", "tool_call", "tool_call", "tool_result", "message"]
+    assert [e["kind"] for e in events] == [
+        "message",
+        "tool_call",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
     assert events[0]["content"] == [{"type": "text", "text": "Check deploy rules"}]
     assert events[1]["tool_name"] == "run_commands"
     assert events[1]["tool_call_id"] == "call-99"
