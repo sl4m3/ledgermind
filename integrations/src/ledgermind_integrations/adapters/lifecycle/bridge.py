@@ -320,7 +320,9 @@ def _locked_state(config: LifecycleConfig, session_id: str) -> Iterator[dict[str
             json.dumps(state, ensure_ascii=False, sort_keys=True), encoding="utf-8"
         )
         set_private_file_mode(temporary)
-        with temporary.open("rb") as handle:
+        # Windows _commit() needs a writable descriptor; a read-only fd raises
+        # EBADF there even though fsync() on a read-only fd is fine on POSIX.
+        with temporary.open("rb+") as handle:
             os.fsync(handle.fileno())
         temporary.replace(state_path)
         sync_directory(root)
@@ -365,16 +367,26 @@ def _spool(config: LifecycleConfig) -> FileSpool:
 
 
 def _record_recall_trace(
-    config: LifecycleConfig, session_id: str, round_id: str, query: str,
-    scope: Mapping[str, Any], response: Mapping[str, Any], context: str,
+    config: LifecycleConfig,
+    session_id: str,
+    round_id: str,
+    query: str,
+    scope: Mapping[str, Any],
+    response: Mapping[str, Any],
+    context: str,
 ) -> None:
     """Private bounded delivery trace; not a claim that the host used the context."""
     root = Path(config.spool_dir).expanduser()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     record = {
-        "schema_version": 1, "recorded_at": _now(), "stage": "hook_response_prepared",
-        "session_id": session_id, "round_id": round_id, "query": query,
-        "scope": dict(scope), "retrieval_request_id": response.get("retrieval_request_id"),
+        "schema_version": 1,
+        "recorded_at": _now(),
+        "stage": "hook_response_prepared",
+        "session_id": session_id,
+        "round_id": round_id,
+        "query": query,
+        "scope": dict(scope),
+        "retrieval_request_id": response.get("retrieval_request_id"),
         "delivered_value_ids": response.get("delivered_value_ids", []),
         "selection_diagnostics": response.get("selection_diagnostics"),
         "visibility_diagnostics": visibility_diagnostics(config, session_id),
@@ -392,9 +404,8 @@ def _record_recall_trace(
 
 
 def _prefer_runtime_bootstrap(config: LifecycleConfig) -> bool:
-    return (
-        Path(config.runtime_command).is_absolute()
-        and not runtime_state_running(config.runtime_state_file)
+    return Path(config.runtime_command).is_absolute() and not runtime_state_running(
+        config.runtime_state_file
     )
 
 
@@ -646,7 +657,8 @@ def _enqueue_capture_snapshot(
             adapter_version=config.adapter_version,
             resolution=state.get("resolution"),
             extensions={"ledgermind_context": state["delivered_context"]}
-            if state.get("delivered_context") else None,
+            if state.get("delivered_context")
+            else None,
         )
 
     candidate_events = _compact_tool_events(
@@ -677,8 +689,10 @@ def _enqueue_finished_round(
     """
     events = state.get("events")
     if not isinstance(events, list) or not any(
-        isinstance(event, Mapping) and event.get("kind") == "message"
-        and event.get("role") == "user" for event in events
+        isinstance(event, Mapping)
+        and event.get("kind") == "message"
+        and event.get("role") == "user"
+        for event in events
     ):
         state.clear()
         return False
@@ -843,8 +857,12 @@ def _launch_delivery_drain(config: LifecycleConfig) -> None:
     try:
         subprocess.Popen(
             [
-                sys.executable, "-m", "ledgermind_integrations.cli",
-                "drain", "--config", config.config_file,
+                sys.executable,
+                "-m",
+                "ledgermind_integrations.cli",
+                "drain",
+                "--config",
+                config.config_file,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -894,9 +912,7 @@ def _last_assistant_from_transcript(path_value: object) -> str:
         if not isinstance(entry, Mapping):
             continue
         if entry.get("role") == "assistant":
-            text = _extract_part_text(entry.get("content")) or _extract_part_text(
-                entry.get("text")
-            )
+            text = _extract_part_text(entry.get("content")) or _extract_part_text(entry.get("text"))
             if text:
                 return text
         message = entry.get("message")
@@ -918,9 +934,7 @@ def _last_assistant_from_transcript(path_value: object) -> str:
     return ""
 
 
-def format_hook_output(
-    target: str | None, event: str, result: Mapping[str, Any]
-) -> str:
+def format_hook_output(target: str | None, event: str, result: Mapping[str, Any]) -> str:
     """Serialize a host-neutral hook result into the target host's stdout format."""
 
     normalized = event.lower().replace("_", "").replace("-", "")
@@ -930,9 +944,7 @@ def format_hook_output(
     if target == "antigravity":
         if normalized == "preinvocation":
             payload: dict[str, Any] = (
-                {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
-                if context
-                else {}
+                {"injectSteps": [{"systemMessage": {"systemMessage": context}}]} if context else {}
             )
         elif normalized in {"pretooluse", "stop"}:
             payload = {"decision": "allow"}
@@ -945,9 +957,7 @@ def format_hook_output(
             payload = {"permission": "allow"}
         elif normalized == "beforesubmitprompt":
             payload = (
-                {"continue": True, "additional_context": context}
-                if context
-                else {"continue": True}
+                {"continue": True, "additional_context": context} if context else {"continue": True}
             )
         elif normalized == "sessionstart":
             payload = {"additional_context": context} if context else {}
@@ -980,9 +990,7 @@ def format_hook_output(
 
     if target == "cline":
         payload = (
-            {"cancel": False, "contextModification": context}
-            if context
-            else {"cancel": False}
+            {"cancel": False, "contextModification": context} if context else {"cancel": False}
         )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -1061,7 +1069,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         if skip_turn:
             return {}
         if prompt:
-            note_content(config, session_id, f"{round_id}:user:{hashlib.sha256(prompt.encode()).hexdigest()}", prompt)
+            note_content(
+                config,
+                session_id,
+                f"{round_id}:user:{hashlib.sha256(prompt.encode()).hexdigest()}",
+                prompt,
+            )
         # OpenClaw's prependContext is turn-scoped; suppressing it on later
         # turns would remove knowledge from the model rather than deduplicate.
         persistent_hook = config.target in {
@@ -1076,8 +1089,11 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
             "kiro",
         }
         already_visible = visible_ids(config, session_id) if persistent_hook else []
-        recall_context = {key: value for key, value in resolution.items()
-                          if key != "schema_version" and value is not None}
+        recall_context = {
+            key: value
+            for key, value in resolution.items()
+            if key != "schema_version" and value is not None
+        }
         # Only explicit host-supplied task context. Never guess a task from
         # "continue", carry an old subject into a new task, or copy chat history.
         task_description = payload.get("task_description", payload.get("task_summary"))
@@ -1108,7 +1124,9 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     )
             context = _format_context(response)
             try:
-                _record_recall_trace(config, session_id, round_id, prompt, recall_context, response, context)
+                _record_recall_trace(
+                    config, session_id, round_id, prompt, recall_context, response, context
+                )
             except OSError:
                 # Optional diagnostic I/O must not suppress a valid injection.
                 pass
@@ -1130,16 +1148,24 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                             }
             if context and isinstance(retrieval_id, str) and isinstance(delivered_ids, list):
                 if persistent_hook:
-                    assume_hook_returned(config, session_id, retrieval_id, [str(value) for value in delivered_ids])
+                    assume_hook_returned(
+                        config, session_id, retrieval_id, [str(value) for value in delivered_ids]
+                    )
                 try:
                     report_event = getattr(_client(config), "report_injection_event", None)
                     if callable(report_event):
                         report_event(
-                            event_id=hashlib.sha256(f"{config.target}:{config.memory_space_id}:{session_id}:{retrieval_id}".encode()).hexdigest(),
+                            event_id=hashlib.sha256(
+                                f"{config.target}:{config.memory_space_id}:{session_id}:{retrieval_id}".encode()
+                            ).hexdigest(),
                             retrieval_request_id=retrieval_id,
                             memory_space_id=config.memory_space_id,
                             session_id=session_id,
-                            stage=("hook_returned_assumed_visible" if persistent_hook else "hook_returned_turn_scoped"),
+                            stage=(
+                                "hook_returned_assumed_visible"
+                                if persistent_hook
+                                else "hook_returned_turn_scoped"
+                            ),
                             value_ids=[str(value) for value in delivered_ids],
                         )
                 except LedgerMindClientError:
@@ -1153,7 +1179,13 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
             context = ""
         _launch_delivery_drain(config)
         return {"additional_context": context} if context else {}
-    if normalized in {"pretooluse", "beforetoolcall", "preruncommand", "prewritecode", "premcptooluse"}:
+    if normalized in {
+        "pretooluse",
+        "beforetoolcall",
+        "preruncommand",
+        "prewritecode",
+        "premcptooluse",
+    }:
         _refresh_session_lease(config, session_id)
         pending_context = ""
         with _locked_capture_state(config, session_id, payload) as state:
@@ -1169,7 +1201,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     "arguments": _sanitize_inline_binary(arguments),
                 },
             )
-            note_content(config, session_id, f"{state['round_id']}:tool-call:{call_id or len(state.get('events', []))}", arguments)
+            note_content(
+                config,
+                session_id,
+                f"{state['round_id']}:tool-call:{call_id or len(state.get('events', []))}",
+                arguments,
+            )
             if config.target == "cline":
                 pending_context = _text(state.pop("pending_cline_context", ""))
         return {"additional_context": pending_context} if pending_context else {}
@@ -1197,7 +1234,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     "content": _sanitize_inline_binary(value),
                 },
             )
-            note_content(config, session_id, f"{state['round_id']}:tool-result:{call_id or len(state.get('events', []))}", value)
+            note_content(
+                config,
+                session_id,
+                f"{state['round_id']}:tool-result:{call_id or len(state.get('events', []))}",
+                value,
+            )
         return {}
     if normalized in {"afteragentresponse", "assistant", "llmoutput"}:
         with _locked_capture_state(config, session_id, payload) as state:
@@ -1212,7 +1254,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     state,
                     {"kind": "message", "role": "assistant", "content": answer, "final": True},
                 )
-                note_content(config, session_id, f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}", answer)
+                note_content(
+                    config,
+                    session_id,
+                    f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}",
+                    answer,
+                )
         return {}
     if normalized in {
         "stop",
@@ -1244,7 +1291,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     state,
                     {"kind": "message", "role": "assistant", "content": answer, "final": True},
                 )
-                note_content(config, session_id, f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}", answer)
+                note_content(
+                    config,
+                    session_id,
+                    f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}",
+                    answer,
+                )
             enqueued = _enqueue_finished_round(config, session_id, state)
         turn_id = _text(payload.get("turn_id"))
         if config.target == "codex" and turn_id:
@@ -1256,9 +1308,7 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         # SessionEnd has a host-enforced maximum of three seconds. Its job is
         # the durable local handoff; a normal background Stop performs delivery.
         if enqueued:
-            if normalized != "sessionend" and not (
-                config.target == "codex" and config.config_file
-            ):
+            if normalized != "sessionend" and not (config.target == "codex" and config.config_file):
                 _deliver_ready(config, session_id)
             _launch_delivery_drain(config)
         _release_session_lease(config, runtime_lease_id)
