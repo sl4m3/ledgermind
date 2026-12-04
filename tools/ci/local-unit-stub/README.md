@@ -1,10 +1,10 @@
-# CI-only `ledgermind-inference` stub
+# Test-only `ledgermind-inference` stub
 
 **This is NOT the inference package.** It contains no models, providers, embeddings,
-reranking, secrets handling or decision logic. It exists only so that the
-`local-unit-windows` CI job can install `ledgermind-local` (which declares
-`ledgermind-inference==0.1.0`) on Windows, where no binary inference wheel is
-published, and import the platform-path unit tests:
+reranking, secrets handling or decision logic. It exists only so platform-path
+and adapter unit tests can install/import `ledgermind-local` (which declares
+`ledgermind-inference==0.1.0`) in environments without the prebuilt private
+inference wheel (for example Windows):
 
 - `local/tests/unit/local/test_cross_platform.py`
 - `local/tests/unit/local/test_paths.py`
@@ -14,5 +14,5 @@ published, and import the platform-path unit tests:
 
 Every exported symbol is a placeholder that only satisfies imports and type
 annotations. Calling any of them must not be interpreted as a working inference
-result. Do not install this package outside that CI job; production installations
+result. Do not install this package for production use; production installations
 must use the real wheel described in `local/release/dependency-wheels.json`.

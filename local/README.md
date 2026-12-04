@@ -75,10 +75,12 @@ healthy while inference or Core is temporarily unavailable.
 
 Local does not import a Python implementation of Core. For the process
 boundary, build the Rust binary from the adjacent private `ledgermind-core`
-workspace and place the signed bundle in `$LEDGERMIND_HOME/../core/bin/`:
+workspace and place the signed bundle in `<core_data_dir>/bin/`
+(`~/.ledgermind/core/bin/` on Linux/macOS by default, or
+`%LOCALAPPDATA%\ledgermind\core\bin\` on Windows):
 
 ```text
-ledgermind-core
+ledgermind-core       # ledgermind-core.exe on Windows
 ledgermind-core.sig   # raw Ed25519 signature over the exact binary
 ledgermind-core.pub   # raw 32-byte Ed25519 public key
 ```
@@ -108,7 +110,12 @@ the repository or include it in a public release artifact.
 ```bash
 pip install -e .[dev]
 pytest -q
+
+# Or run unit tests directly from a monorepo checkout without prebuilt inference wheels:
+PYTHONPATH=../inference/src:../protocol/python/src:../integrations/src:src pytest -q tests/unit/
 ```
+
+Platform isolation backends in `core_gateway`: `bubblewrap` (`bwrap`) / `unshare` on Linux, Seatbelt `sandbox-exec` on macOS, and Win32 `AppContainer` on Windows. Installer and runtime directories use XDG paths on Linux/macOS (`~/.config/ledgermind`, `~/.local/share/ledgermind`) and `%APPDATA%\ledgermind` / `%LOCALAPPDATA%\ledgermind` on Windows (with NTFS directory junctions on Windows when symlink creation is unprivileged).
 
 ## Optional retrieval reranker
 
@@ -363,7 +370,8 @@ instead of claiming that the integration is active. A failed agent connection
 returns a partial result and never rolls back a successfully verified platform
 installation.
 
-Install data follows XDG directories. Signed manifests, bundle artifacts,
+Install data uses XDG directories on Linux/macOS and `%APPDATA%` /
+`%LOCALAPPDATA%` on Windows. Signed manifests, bundle artifacts,
 Core, model files, embedding runtimes, and the signed reranker model/runtime are
 verified before `current` is switched. The installer asks how local embedding and reranker models should
 remain resident. `Session` (the default) holds one crash-safe lease from prompt

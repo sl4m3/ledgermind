@@ -89,9 +89,9 @@ LedgerMind ships as two separated products sharing the same protocol and agent i
 
 | | **LedgerMind Cloud** | **LedgerMind Local (`5.3.0`)** |
 |---|---|---|
-| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector | Self-hosted on your Linux `x86_64` host next to your agents |
+| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector (Linux, macOS, Windows) | Self-hosted next to your agents (Linux `x86_64` prebuilt `5.3.0` release; cross-platform source for Linux, macOS, Windows) |
 | **Models & endpoints** | Managed by LedgerMind Cloud | Configured by you (OpenAI-compatible API or local embeddings / GPU reranker) |
-| **Root / Docker** | Not required | Not required (installs into user XDG directories; Docker is unsupported) |
+| **Root / Docker** | Not required | Not required (user XDG directories on Linux/macOS, `%APPDATA%`/`%LOCALAPPDATA%` on Windows; Docker is unsupported) |
 | **Best for** | Zero-setup hosted memory across workspaces | Full local control over models, keys, storage, and retention |
 
 ---
@@ -103,14 +103,20 @@ LedgerMind ships as two separated products sharing the same protocol and agent i
 Create a workspace at [ledgermind.org](https://ledgermind.org) and install the Cloud Connector:
 
 ```bash
+# Linux / macOS
 curl -fsSL https://ledgermind.org/install-cloud.sh | sh
 ```
 
-### LedgerMind Local (`5.3.0`, Linux `x86_64`)
+```powershell
+# Windows (PowerShell)
+irm https://ledgermind.org/install-cloud.ps1 | iex
+```
+
+### LedgerMind Local (`5.3.0`, Linux `x86_64` release / cross-platform source)
 
 **Requirements:**
-- Linux `x86_64` with `glibc >= 2.34`
-- `bubblewrap` (`bwrap`) available to the current user (Core startup fails closed if sandboxing is unavailable)
+- Prebuilt `5.3.0` installer: Linux `x86_64` with `glibc >= 2.34` (`bubblewrap` / `bwrap`)
+- Source builds (`local/` + `ledgermind-core`): Linux (`bubblewrap`/`unshare`), macOS (Seatbelt `sandbox-exec`), Windows (Win32 `AppContainer`) — Core startup fails closed if platform sandboxing is unavailable
 - At least one supported agent installed
 - An OpenAI-compatible generation model supporting **strict JSON Schema structured outputs** (120B+ parameters recommended; benchmark used `meta/muse-ember`, integration checks used `deepseek/deepseek-v4-flash-0731`)
 - An OpenAI-compatible embedding API or the signed local embedding runtime (CPU, NVIDIA CUDA, or AMD ROCm)
@@ -222,7 +228,7 @@ All 13 agent integrations live in [`integrations/`](integrations) and share the 
 
 ## Security and data boundaries
 
-In **LedgerMind Local**, the proprietary Core runs as a network-isolated process inside `bubblewrap` and owns the private SQLite database:
+In **LedgerMind Local**, the proprietary Core runs as a network-isolated process (via `bubblewrap` on Linux, Seatbelt `sandbox-exec` on macOS, or `AppContainer` on Windows) and owns the private SQLite database:
 
 - Core contains no HTTP, TLS, DNS, or cloud client.
 - Core never receives API keys, provider credentials, or endpoint URLs.
