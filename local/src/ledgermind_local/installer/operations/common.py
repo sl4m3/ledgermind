@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
+from ...platform import IS_WINDOWS, executable_name, set_private_dir_mode, set_private_file_mode
 from ..config_writer import load_installer_config
 from ..download import download_artifact
 from ..errors import ConfigurationError, InstallerError, TransactionError
@@ -208,19 +209,31 @@ def unpack_bundle(source: str | Path, destination: str | Path) -> Path:
 
 def write_install_history(paths: InstallerPaths, event: dict[str, Any]) -> None:
     paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    set_private_dir_mode(paths.state_dir)
     with paths.install_history.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
-    os.chmod(paths.install_history, 0o600)
+    set_private_file_mode(paths.install_history)
 
 
 def install_bin_link(paths: InstallerPaths) -> None:
-    target = paths.current_link / "bin" / "ledgermind"
+    target = paths.current_link / "bin" / executable_name("ledgermind")
+    if not target.exists():
+        fallback = paths.current_link / "bin" / "ledgermind"
+        if fallback.exists():
+            target = fallback
     if not target.exists():
         raise TransactionError(f"bundle does not contain executable: {target}")
     paths.bin_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    set_private_dir_mode(paths.bin_home)
     temporary = paths.bin_link.with_name(f".{paths.bin_link.name}.tmp")
     temporary.unlink(missing_ok=True)
-    temporary.symlink_to(target)
+    if IS_WINDOWS:
+        try:
+            temporary.symlink_to(target)
+        except OSError:
+            hardlink_or_copy(target, temporary)
+    else:
+        temporary.symlink_to(target)
     temporary.replace(paths.bin_link)
 
 

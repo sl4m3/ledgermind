@@ -18,6 +18,7 @@ from typing import Any
 from ledgermind_local.runtime.supervisor import RuntimeSupervisor
 
 from ..model_defaults import load_model_defaults
+from ..platform import IS_WINDOWS, executable_name
 from .errors import (
     ConfigurationError,
     ExitCode,
@@ -670,15 +671,22 @@ def _runtime(paths: InstallerPaths) -> RuntimeSupervisor:
                 max_session_ttl_seconds=settings["max_session_ttl_seconds"],
                 residency_mode="idle",
             )
-    local = paths.current_link / "bin" / "ledgermind-local"
+    local_names = (
+        ("ledgermind-local.cmd", executable_name("ledgermind-local"), "ledgermind-local")
+        if IS_WINDOWS
+        else ("ledgermind-local",)
+    )
     commands: dict[str, Sequence[str]] = {}
-    if local.is_file() and local.stat().st_mode & 0o111:
-        commands["local"] = (
-            str(local),
-            "--home",
-            str(paths.data_dir / "local"),
-            "serve",
-        )
+    for local_name in local_names:
+        local = paths.current_link / "bin" / local_name
+        if local.is_file() and (IS_WINDOWS or (local.stat().st_mode & 0o111)):
+            commands["local"] = (
+                str(local),
+                "--home",
+                str(paths.data_dir / "local"),
+                "serve",
+            )
+            break
     # The model service serves local embeddings and a local GPU reranker.  A 5.0.x
     # CPU reranker is never run, so by itself it does not need the service.
     if config is not None and (
@@ -1974,6 +1982,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     operation = args.command
     try:
         if operation == "integration-hook":
+            stdin_reconfigure = getattr(sys.stdin, "reconfigure", None)
+            if stdin_reconfigure is not None:
+                stdin_reconfigure(encoding="utf-8-sig")
+            for stream in (sys.stdout, sys.stderr):
+                reconfigure = getattr(stream, "reconfigure", None)
+                if reconfigure is not None:
+                    reconfigure(encoding="utf-8")
             lifecycle = None
             target: str | None = None
             try:
@@ -1982,7 +1997,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 config = lifecycle.load_lifecycle_config(args.config)
                 target = config.target
-                payload = json.load(sys.stdin)
+                raw_stdin = sys.stdin.read()
+                stripped_stdin = raw_stdin.lstrip("\ufeff").strip()
+                payload = json.loads(stripped_stdin) if stripped_stdin else {}
                 if not isinstance(payload, dict):
                     payload = {}
                 response = lifecycle.handle_hook(config, args.event, payload)

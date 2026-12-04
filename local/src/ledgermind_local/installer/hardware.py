@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import subprocess
+from ctypes import wintypes
 from dataclasses import dataclass
 
 from ..platform import IS_LINUX, IS_MACOS, IS_WINDOWS
@@ -109,7 +110,10 @@ def _ram_bytes() -> int | None:
 
             status = _MemoryStatusEx()
             status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            global_memory_status = windll.kernel32.GlobalMemoryStatusEx
+            global_memory_status.argtypes = [ctypes.POINTER(_MemoryStatusEx)]
+            global_memory_status.restype = wintypes.BOOL
+            if global_memory_status(ctypes.byref(status)):
                 return int(status.ullTotalPhys)
         return None
     if IS_MACOS:

@@ -610,22 +610,46 @@ def _build_seatbelt_profile(
             seen_read.add(variant)
             lines.append(f'(allow file-read* ({kind} "{_seatbelt_escape(variant)}"))')
 
+    ancestor_blocked = [
+        blocked_dir
+        for blocked_dir in blocked_data_dirs
+        if _is_path_within(core_data_dir, blocked_dir)
+        and not _is_path_within(blocked_dir, core_data_dir)
+    ]
+    other_blocked = [
+        blocked_dir
+        for blocked_dir in blocked_data_dirs
+        if blocked_dir not in ancestor_blocked
+    ]
+
+    for blocked_dir in ancestor_blocked:
+        for variant in _path_variants(blocked_dir):
+            lines.append(
+                f'(deny file-read* file-write* (subpath "{_seatbelt_escape(variant)}"))'
+            )
+
     for variant in _path_variants(core_data_dir):
         lines.append(
             f'(allow file-read* file-write* (subpath "{_seatbelt_escape(variant)}"))'
         )
 
-    for blocked_dir in blocked_data_dirs:
+    for blocked_dir in other_blocked:
         for variant in _path_variants(blocked_dir):
             lines.append(
                 f'(deny file-read* file-write* (subpath "{_seatbelt_escape(variant)}"))'
             )
 
     if rounds_database_path is not None:
-        for variant in _path_variants(rounds_database_path):
-            lines.append(
-                f'(deny file-read* file-write* (literal "{_seatbelt_escape(variant)}"))'
-            )
+        sidecar_paths = (
+            rounds_database_path,
+            rounds_database_path.with_name(rounds_database_path.name + "-wal"),
+            rounds_database_path.with_name(rounds_database_path.name + "-shm"),
+        )
+        for db_artifact in sidecar_paths:
+            for variant in _path_variants(db_artifact):
+                lines.append(
+                    f'(deny file-read* file-write* (literal "{_seatbelt_escape(variant)}"))'
+                )
 
     return "\n".join(lines)
 

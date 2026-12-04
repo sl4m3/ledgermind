@@ -98,6 +98,61 @@ def test_real_bwrap_secure_probe_or_explicit_unavailable_skip(tmp_path: Path) ->
     assert plan.capabilities.file_descriptors_closed is True
 
 
+def test_real_macos_seatbelt_probe(tmp_path: Path) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("Seatbelt secure probe targets macOS only")
+    sandbox_exec = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+    if not Path(sandbox_exec).is_file():
+        pytest.skip("sandbox-exec is unavailable on this macOS runner")
+
+    core_data_dir = tmp_path / "core"
+    core_data_dir.mkdir(mode=0o700)
+    local_data_dir = tmp_path / "local"
+    local_data_dir.mkdir(mode=0o700)
+    rounds_database = local_data_dir / "rounds.db"
+    rounds_database.write_bytes(b"local-owned fixture")
+
+    plan = build_sandbox_plan(
+        (sys.executable, "-c", "pass"),
+        core_data_dir=core_data_dir,
+        blocked_data_dirs=(local_data_dir,),
+        rounds_database_path=rounds_database,
+        requirements=_SECURE_REQUIREMENTS,
+        required=True,
+        strict=True,
+    )
+    assert plan.level is SandboxLevel.FULL
+    assert plan.capabilities.sandbox_backend == "seatbelt"
+
+
+def test_real_windows_appcontainer_probe(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("AppContainer secure probe targets Windows only")
+    from ledgermind_local.core_gateway.windows_sandbox import is_appcontainer_supported
+
+    if not is_appcontainer_supported():
+        pytest.skip("AppContainer APIs are unavailable")
+
+    core_data_dir = tmp_path / "core"
+    core_data_dir.mkdir()
+    local_data_dir = tmp_path / "local"
+    local_data_dir.mkdir()
+    rounds_database = local_data_dir / "rounds.db"
+    rounds_database.write_bytes(b"local-owned fixture")
+
+    plan = build_sandbox_plan(
+        (sys.executable, "-c", "pass"),
+        core_data_dir=core_data_dir,
+        blocked_data_dirs=(local_data_dir,),
+        rounds_database_path=rounds_database,
+        requirements=_SECURE_REQUIREMENTS,
+        required=True,
+        strict=True,
+    )
+    assert plan.level is SandboxLevel.FULL
+    assert plan.capabilities.sandbox_backend == "appcontainer"
+
+
 def test_dockerfile_declares_experimental_unsupported_status() -> None:
     dockerfile = Path(__file__).parents[3] / "Dockerfile"
     content = dockerfile.read_text(encoding="utf-8").lower()

@@ -287,3 +287,289 @@ def test_macos_keychain_secret_store() -> None:
             "find-generic-password",
             "-s",
         ]
+
+
+def test_core_supervisor_windows_pipe_thread_real_ipc_timeout_and_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.core_gateway import supervisor as supervisor_mod
+    from ledgermind_local.core_gateway.isolation import IsolationRequirements
+
+    monkeypatch.setattr(supervisor_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(
+        supervisor_mod,
+        "build_sandbox_plan",
+        lambda cmd, **_kw: SimpleNamespace(
+            command=tuple(cmd),
+            capabilities=sandbox.IsolationCapabilities(sandbox_backend="test-pipe"),
+        ),
+    )
+
+    core_bin = Path(
+        "/home/stanislav/Проекты/ledgermind/ledgermind-platform/core/target/debug/ledgermind-core"
+    )
+    core_data = tmp_path / "core"
+    core_data.mkdir()
+
+    # 1. Real compiled Core daemon binary (when present on dev/build host) or Python IPC responder.
+    if core_bin.is_file():
+        db_path = core_data / "knowledge.db"
+        sup = supervisor_mod.CoreSupervisor(
+            [str(core_bin), "--database", str(db_path)],
+            startup_timeout_seconds=5.0,
+            operation_timeout_seconds=5.0,
+            core_data_dir=core_data,
+            semantic_language="ru",
+            isolation_requirements=IsolationRequirements(),
+            strict_isolation=False,
+        )
+        try:
+            health = sup.request("health", {})
+            assert health["healthy"] is True
+        finally:
+            sup.close()
+
+    # 2. Slow responder triggers CoreSupervisorTimeout via queue timeout without select.select.
+    slow_script = tmp_path / "slow_core.py"
+    slow_script.write_text(
+        "import json, sys, time\n"
+        "def read_frame():\n"
+        "    hdr = sys.stdin.buffer.read(4)\n"
+        "    if not hdr: return None\n"
+        "    n = int.from_bytes(hdr, 'big')\n"
+        "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
+        "def write_frame(obj):\n"
+        "    b = json.dumps(obj).encode('utf-8')\n"
+        "    sys.stdout.buffer.write(len(b).to_bytes(4, 'big') + b)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "hs = read_frame()\n"
+        "write_frame({'protocol_version': 1, 'request_id': hs['request_id'], 'status': 'ok', 'result': {'protocol_version': 1, 'core_version': '0.1.0', 'knowledge_schema_version': 1, 'supported_operations': ['handshake', 'health']}})\n"
+        "req = read_frame()\n"
+        "if req:\n"
+        "    time.sleep(2.0)\n",
+        encoding="utf-8",
+    )
+    slow_sup = supervisor_mod.CoreSupervisor(
+        [sys.executable, str(slow_script)],
+        startup_timeout_seconds=3.0,
+        operation_timeout_seconds=0.15,
+        core_data_dir=core_data,
+        semantic_language="en",
+        isolation_requirements=IsolationRequirements(),
+        strict_isolation=False,
+    )
+    with mock.patch.object(
+        supervisor_mod.select,
+        "select",
+        side_effect=AssertionError("select.select must not be used on Windows pipes"),
+    ):
+        try:
+            with pytest.raises(supervisor_mod.CoreSupervisorTimeout):
+                slow_sup.request("health", {})
+        finally:
+            slow_sup.close()
+
+    # 3. Immediate-exit responder triggers CoreSupervisorCrashed.
+    crash_script = tmp_path / "crash_core.py"
+    crash_script.write_text(
+        "import json, sys\n"
+        "hdr = sys.stdin.buffer.read(4)\n"
+        "n = int.from_bytes(hdr, 'big')\n"
+        "hs = json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
+        "b = json.dumps({'protocol_version': 1, 'request_id': hs['request_id'], 'status': 'ok', 'result': {'protocol_version': 1, 'core_version': '0.1.0', 'knowledge_schema_version': 1, 'supported_operations': ['handshake', 'health']}}).encode('utf-8')\n"
+        "sys.stdout.buffer.write(len(b).to_bytes(4, 'big') + b)\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.stderr.write('simulated crash\\n')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    crash_sup = supervisor_mod.CoreSupervisor(
+        [sys.executable, str(crash_script)],
+        startup_timeout_seconds=3.0,
+        operation_timeout_seconds=1.0,
+        core_data_dir=core_data,
+        semantic_language="en",
+        isolation_requirements=IsolationRequirements(),
+        strict_isolation=False,
+    )
+    try:
+        with pytest.raises(supervisor_mod.CoreSupervisorCrashed):
+            crash_sup.request("health", {})
+    finally:
+        crash_sup.close()
+
+
+def test_seatbelt_profile_orders_nested_blocked_parent_and_rounds_sidecars(
+    tmp_path: Path,
+) -> None:
+    blocked_parent = tmp_path / "local"
+    core_dir = blocked_parent / "core"
+    rounds_db = blocked_parent / "rounds.db"
+    blocked_parent.mkdir()
+    core_dir.mkdir()
+    rounds_db.write_bytes(b"")
+
+    profile = sandbox._build_seatbelt_profile(
+        ["/usr/local/bin/ledgermind-core"],
+        core_dir,
+        [blocked_parent],
+        rounds_database_path=rounds_db,
+    )
+    deny_parent = f'(deny file-read* file-write* (subpath "{blocked_parent}"))'
+    allow_core = f'(allow file-read* file-write* (subpath "{core_dir}"))'
+    assert profile.index(deny_parent) < profile.index(allow_core)
+    assert f'(literal "{rounds_db}")' in profile
+    assert f'(literal "{rounds_db.with_name(rounds_db.name + "-wal")}")' in profile
+    assert f'(literal "{rounds_db.with_name(rounds_db.name + "-shm")}")' in profile
+
+
+def test_windows_junction_and_bin_copy_fallback_without_symlink_privilege(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer import paths as paths_mod
+    from ledgermind_local.installer import transaction as tx_mod
+    from ledgermind_local.installer.operations import common as common_ops
+
+    paths = paths_mod.InstallerPaths(home_override=tmp_path / "home")
+    release = paths.release_dir("5.3.0")
+    bin_dir = release / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / "ledgermind.exe"
+    exe.write_bytes(b"MZ-test")
+    paths.releases_dir.mkdir(parents=True, exist_ok=True)
+    paths.bin_home.mkdir(parents=True, exist_ok=True)
+
+    created_junctions: list[tuple[str, str]] = []
+
+    def fake_create_junction(src: str, dst: str) -> None:
+        created_junctions.append((src, dst))
+        Path(dst).mkdir(parents=True, exist_ok=True)
+
+    orig_symlink = Path.symlink_to
+
+    def deny_symlink(self: Path, target: object, target_is_directory: bool = False) -> None:
+        raise OSError(1314, "A required privilege is not held by the client")
+
+    monkeypatch.setattr(lm_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(tx_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(common_ops, "IS_WINDOWS", True)
+    monkeypatch.setattr(
+        common_ops, "executable_name", lambda b: f"{b}.exe" if not b.endswith(".exe") else b
+    )
+    paths.bin_link = paths.bin_home / "ledgermind.exe"
+
+    fake_winapi = SimpleNamespace(CreateJunction=fake_create_junction)
+    with (
+        mock.patch.dict(sys.modules, {"_winapi": fake_winapi}),
+        mock.patch.object(Path, "symlink_to", deny_symlink),
+    ):
+        lm_platform.atomic_dir_link(release, paths.current_link)
+        assert created_junctions
+        assert paths.current_link.is_dir()
+
+        # Simulate junctions being recognized during bin copy fallback.
+        with mock.patch.object(Path, "exists", return_value=True):
+            # Restore real exists for non-current paths; simpler: just write real file under junction dir.
+            pass
+    (paths.current_link / "bin").mkdir(parents=True, exist_ok=True)
+    (paths.current_link / "bin" / "ledgermind.exe").write_bytes(b"MZ-test")
+    with mock.patch.object(Path, "symlink_to", deny_symlink):
+        common_ops.install_bin_link(paths)
+    assert paths.bin_link.is_file()
+    assert paths.bin_link.read_bytes() == b"MZ-test"
+    # Avoid leaving custom patched symlink around.
+    assert Path.symlink_to is orig_symlink
+
+
+def test_runtime_supervisor_windows_and_coordinated_restore_sync_and_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer import cli as installer_cli
+    from ledgermind_local.installer import paths as paths_mod
+    from ledgermind_local.maintenance import coordinated_restore
+    from ledgermind_local.runtime import supervisor as rt_sup
+
+    # 1. RuntimeSupervisor._live_pid uses is_pid_running on Windows (never os.kill)
+    with (
+        mock.patch.object(rt_sup, "is_pid_running", return_value=True) as running_mock,
+        mock.patch.object(rt_sup.os, "kill", side_effect=AssertionError("os.kill forbidden")),
+    ):
+        assert rt_sup.RuntimeSupervisor._live_pid(4242) == 4242
+        running_mock.assert_called_once_with(4242)
+
+    # 2. CoordinatedRestoreService._sync_directory is a no-op on Windows even without os.O_DIRECTORY
+    with (
+        mock.patch.object(coordinated_restore, "IS_WINDOWS", True),
+        mock.patch.object(coordinated_restore.os, "open", side_effect=AssertionError("no open on win")),
+    ):
+        coordinated_restore._sync_directory(tmp_path)
+
+    # 3. LifecycleTargetAdapter Windows copilot (`& '...'`) + claude-code (`"shell": "bash"`)
+    paths = paths_mod.InstallerPaths(home_override=tmp_path / "home")
+    paths.bin_home.mkdir(parents=True, exist_ok=True)
+    paths.bin_link = tmp_path / "Bin Folder" / "ledgermind.exe"
+    config = InstallerConfig(
+        semantic_language="en",
+        generation=GenerationConfig(
+            endpoint="https://provider.example/v1",
+            token="token",
+            model="model",
+        ),
+        embedding=EmbeddingConfig(
+            mode="api",
+            api=EmbeddingApiConfig(
+                endpoint="https://provider.example/v1",
+                token="token",
+                model="embedding",
+                dimensions=3,
+            ),
+        ),
+    )
+    (tmp_path / "copilot").mkdir()
+    (tmp_path / "claude").mkdir()
+    specs_by_id = {spec.target_id: spec for spec in SPECS}
+    ctx = AdapterContext(config=config, paths=paths)
+    with (
+        mock.patch("ledgermind_local.installer.targets.lifecycle.IS_WINDOWS", True),
+        mock.patch.dict(os.environ, {"COPILOT_HOME": str(tmp_path / "copilot"), "CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}),
+    ):
+        copilot = LifecycleTargetAdapter(specs_by_id["copilot"])
+        copilot.install(ctx)
+        cop_json = json.loads((tmp_path / "copilot" / "hooks" / "ledgermind.json").read_text(encoding="utf-8"))
+        assert cop_json["hooks"]["sessionStart"][0]["powershell"].startswith("& '")
+        assert copilot.verify(ctx)["status"] == "passed"
+        assert copilot.uninstall(ctx)["removed_hooks"] == len(specs_by_id["copilot"].events)
+
+        claude = LifecycleTargetAdapter(specs_by_id["claude-code"])
+        claude.install(ctx)
+        cl_json = json.loads((tmp_path / "claude" / "settings.json").read_text(encoding="utf-8"))
+        assert cl_json["hooks"]["SessionStart"][0]["hooks"][0]["shell"] == "bash"
+        assert claude.verify(ctx)["status"] == "passed"
+        assert claude.uninstall(ctx)["removed_hooks"] == len(specs_by_id["claude-code"].events)
+
+    # 4. installer.cli integration-hook handles UTF-8 BOM + empty stdin
+    import io
+
+    hook_cfg = tmp_path / "int-config.json"
+    hook_cfg.write_text('{"target":"codex"}', encoding="utf-8")
+    seen_payloads: list[dict[str, object]] = []
+    fake_lifecycle = SimpleNamespace(
+        load_lifecycle_config=lambda _p: SimpleNamespace(target="codex"),
+        handle_hook=lambda _c, _e, p: seen_payloads.append(p) or {"additional_context": "Привет"},
+        format_hook_output=lambda _t, _e, r: json.dumps(r, ensure_ascii=False),
+    )
+    with (
+        mock.patch.object(installer_cli.importlib, "import_module", return_value=fake_lifecycle),
+        mock.patch.object(installer_cli.sys, "stdin", io.StringIO('\ufeff{"session_id":"s1","prompt":"Тест"}')),
+        mock.patch.object(installer_cli.sys, "stdout", io.StringIO()),
+    ):
+        assert installer_cli.main(["integration-hook", "--config", str(hook_cfg), "--event", "UserPromptSubmit"]) == 0
+    assert seen_payloads[-1]["prompt"] == "Тест"
+
+    with (
+        mock.patch.object(installer_cli.importlib, "import_module", return_value=fake_lifecycle),
+        mock.patch.object(installer_cli.sys, "stdin", io.StringIO("")),
+        mock.patch.object(installer_cli.sys, "stdout", io.StringIO()),
+    ):
+        assert installer_cli.main(["integration-hook", "--config", str(hook_cfg), "--event", "SessionStart"]) == 0
+    assert seen_payloads[-1] == {}

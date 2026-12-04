@@ -27,6 +27,8 @@ from ledgermind_local.core_gateway.maintenance import (
     RollbackRestoreResult,
 )
 
+from ledgermind_local.platform import IS_WINDOWS
+
 from .core_backup import (
     CoreBackupService,
     PreparedCoreRestore,
@@ -755,8 +757,10 @@ def _remove_sqlite_sidecars(path: Path) -> None:
 
 
 def _sync_directory(path: Path) -> None:
+    if IS_WINDOWS:
+        return
     try:
-        descriptor = os.open(path, os.O_DIRECTORY)
+        descriptor = os.open(path, getattr(os, "O_DIRECTORY", 0))
     except OSError:
         return
     try:

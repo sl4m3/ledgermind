@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import select
 import subprocess
 import threading
@@ -23,6 +24,7 @@ from ledgermind_protocol.core_ipc import (
 )
 
 from .. import __version__
+from ..platform import IS_WINDOWS
 from .compatibility import SUPPORTED_PROTOCOL_MAX
 from .framing import MAX_FRAME_BYTES, FrameError, read_frame, write_frame
 from .isolation import IsolationCapabilities, IsolationRequirements
@@ -138,6 +140,9 @@ class CoreSupervisor:
         self._process: subprocess.Popen[bytes] | None = None
         self._stderr_lines: deque[str] = deque(maxlen=100)
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._stdout_buffer = bytearray()
+        self._stdout_thread: threading.Thread | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -337,6 +342,22 @@ class CoreSupervisor:
             daemon=True,
         )
         self._stderr_thread.start()
+        self._stdout_queue = queue.Queue()
+        self._stdout_buffer.clear()
+        self._stdout_thread = None
+        if IS_WINDOWS and self._process.stdout is not None:
+            try:
+                stdout_fd = self._process.stdout.fileno()
+            except (AttributeError, OSError, ValueError):
+                stdout_fd = None
+            if stdout_fd is not None:
+                self._stdout_thread = threading.Thread(
+                    target=self._drain_stdout,
+                    args=(stdout_fd, self._stdout_queue),
+                    name="ledgermind-core-stdout",
+                    daemon=True,
+                )
+                self._stdout_thread.start()
 
     def _build_environment(self) -> dict[str, str]:
         environment = {
@@ -347,7 +368,10 @@ class CoreSupervisor:
         }
         if self._resolution_pipeline is not None:
             environment["LEDGERMIND_RESOLUTION_PIPELINE"] = self._resolution_pipeline
-        for name in ("LANG", "LC_ALL"):
+        env_keys: tuple[str, ...] = ("LANG", "LC_ALL")
+        if IS_WINDOWS:
+            env_keys = (*env_keys, "SYSTEMROOT", "WINDIR", "PATHEXT")
+        for name in env_keys:
             value = os.environ.get(name)
             if value:
                 environment[name] = value
@@ -395,6 +419,23 @@ class CoreSupervisor:
         return bytes(chunks)
 
     def _read_exact_with_timeout(self, stream: Any, size: int, deadline: float) -> bytes:
+        if IS_WINDOWS and self._stdout_thread is not None:
+            while len(self._stdout_buffer) < size:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise CoreSupervisorTimeout("Core response timed out")
+                try:
+                    chunk = self._stdout_queue.get(timeout=wait)
+                except queue.Empty as exc:
+                    raise CoreSupervisorTimeout("Core response timed out") from exc
+                if chunk is None:
+                    stderr_text = "\n".join(self._stderr_lines)
+                    raise CoreSupervisorCrashed(f"Core process closed stdout. Stderr:\n{stderr_text}")
+                self._stdout_buffer.extend(chunk)
+            result = bytes(self._stdout_buffer[:size])
+            del self._stdout_buffer[:size]
+            return result
+
         chunks: list[bytes] = []
         remaining = size
         while remaining:
@@ -411,6 +452,19 @@ class CoreSupervisor:
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
+
+    @staticmethod
+    def _drain_stdout(fd: int, target_queue: queue.Queue[bytes | None]) -> None:
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                target_queue.put(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            target_queue.put(None)
 
     def _is_running_locked(self) -> bool:
         return self._process is not None and self._process.poll() is None

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 
+from ..platform import executable_name
 from .errors import SignatureVerificationError
 from .manifest import ArtifactRecord
 
@@ -175,7 +176,9 @@ def verify_bundle_tree(
                 f"bundle artifact verification failed: {relative}"
             )
         checked += 1
-    core = root / "bin" / "ledgermind-core"
+    core = root / "bin" / executable_name("ledgermind-core")
+    if not core.is_file():
+        core = root / "bin" / "ledgermind-core"
     core_signature = root / "signatures" / "ledgermind-core.sig"
     core_public = root / "signatures" / "ledgermind-core.pub"
     if not core.is_file() or not core_signature.is_file() or not core_public.is_file():

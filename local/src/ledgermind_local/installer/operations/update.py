@@ -16,6 +16,7 @@ from ...inference.profile_slots import ProfileSlot
 from ...inference.profile_store import InferenceProfileStore
 from ...inference.profiles import generation_profile_fingerprint
 from ...persistence import open_sqlite_connection
+from ...platform import is_dir_link, read_dir_link
 from ...runtime.supervisor import RuntimeSupervisor
 from ..config_writer import load_installer_config, write_local_config
 from ..errors import ConfigurationError, InstallerError
@@ -235,7 +236,7 @@ def _update_transaction(
     key = public_key or public_key_from_environment()
     previous_version = installed_release_version(paths)
     previous_target = (
-        os.readlink(paths.current_link) if paths.current_link.is_symlink() else None
+        read_dir_link(paths.current_link) if is_dir_link(paths.current_link) else None
     )
     previous_release_path = (
         paths.current_link.resolve() if paths.current_link.exists() else None
@@ -603,8 +604,8 @@ def rollback(
             paths.data_dir / "local" / "config.json",
         )
         previous_target = (
-            os.readlink(paths.current_link)
-            if paths.current_link.is_symlink()
+            read_dir_link(paths.current_link)
+            if is_dir_link(paths.current_link)
             else str(current_dir)
         )
         RuntimeSupervisor(paths).stop(force=True)

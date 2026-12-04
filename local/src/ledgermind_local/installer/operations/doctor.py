@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ledgermind_local.config import LocalConfig
+from ledgermind_local.platform import IS_WINDOWS, executable_name, is_dir_link
 from ledgermind_local.runtime.supervisor import RuntimeSupervisor
 
 from ..config_writer import (
@@ -56,17 +57,28 @@ def doctor(
         report["status"] = "failed"
         report["warnings"].append(str(exc))
     current = paths.current_link
-    if not current.is_symlink() or not current.exists():
+    if not is_dir_link(current) or not current.exists():
         report["status"] = "failed"
         report["delivery"]["current"] = "missing"
     else:
         bundle_manifest = current / "bundle-manifest.json"
+        core_present = (current / "bin" / executable_name("ledgermind-core")).is_file() or (
+            current / "bin" / "ledgermind-core"
+        ).is_file()
+        local_present = (
+            (current / "bin" / "ledgermind-local.cmd").is_file()
+            or (current / "bin" / executable_name("ledgermind-local")).is_file()
+            or (current / "bin" / "ledgermind-local").is_file()
+        )
+        installer_present = (current / "bin" / executable_name("ledgermind")).is_file() or (
+            current / "bin" / "ledgermind"
+        ).is_file()
         report["delivery"] = {
             "current": str(current.resolve()),
             "bundle_manifest": bundle_manifest.is_file(),
-            "core": (current / "bin" / "ledgermind-core").is_file(),
-            "local": (current / "bin" / "ledgermind-local").is_file(),
-            "installer": (current / "bin" / "ledgermind").is_file(),
+            "core": core_present,
+            "local": local_present,
+            "installer": installer_present,
         }
         try:
             report["delivery"]["signature"] = verify_bundle_tree(current)
@@ -148,7 +160,7 @@ def doctor(
                     raise ValueError(
                         "local generation_concurrency does not match installer config"
                     )
-                if current.is_symlink() and current.exists():
+                if is_dir_link(current) and current.exists():
                     core_bin = Path(local_config.core_binary_path).expanduser()
                     core_sig = Path(local_config.core_signature_path).expanduser()
                     core_pub = Path(local_config.core_public_key_path).expanduser()
@@ -157,7 +169,7 @@ def doctor(
                             raise FileNotFoundError(
                                 f"configured Core artifact is missing: {artifact}"
                             )
-                    if not os.access(core_bin, os.X_OK):
+                    if not IS_WINDOWS and not os.access(core_bin, os.X_OK):
                         raise PermissionError(
                             f"configured Core binary is not executable: {core_bin}"
                         )

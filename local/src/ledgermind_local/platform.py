@@ -15,6 +15,7 @@ from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -115,6 +116,91 @@ def executable_name(base: str) -> str:
     if IS_WINDOWS and not base.lower().endswith(".exe"):
         return f"{base}.exe"
     return base
+
+
+def is_dir_link(path: Path) -> bool:
+    """Return True if *path* is a symlink or a Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction())
+        except OSError:
+            return False
+    return False
+
+
+def read_dir_link(path: Path) -> str:
+    """Return the link target string for a symlink or junction."""
+    return os.readlink(path)
+
+
+def remove_dir_link(path: Path) -> None:
+    """Remove a directory symlink or Windows NTFS junction without deleting target contents."""
+    if not is_dir_link(path):
+        return
+    if IS_WINDOWS:
+        try:
+            os.rmdir(path)
+            return
+        except OSError:
+            pass
+    path.unlink(missing_ok=True)
+
+
+def _create_windows_dir_link(target: Path, link_path: Path) -> None:
+    try:
+        link_path.symlink_to(target, target_is_directory=True)
+        return
+    except OSError:
+        pass
+    import _winapi  # type: ignore[import-not-found]
+
+    _winapi.CreateJunction(str(target.resolve()), str(link_path))
+
+
+def atomic_dir_link(target: Path, link: Path) -> None:
+    """Atomically create or replace a directory link (symlink on POSIX, symlink/junction on Windows)."""
+    temporary = link.with_name(f".{link.name}.{uuid4().hex}.tmp")
+    remove_dir_link(temporary)
+    temporary.unlink(missing_ok=True)
+    if not IS_WINDOWS:
+        temporary.symlink_to(target)
+        temporary.replace(link)
+        return
+
+    _create_windows_dir_link(target, temporary)
+    had_existing = is_dir_link(link) or link.exists()
+    backup: Path | None = None
+    try:
+        if had_existing:
+            backup = link.with_name(f".{link.name}.{uuid4().hex}.bak")
+            if is_dir_link(link):
+                previous_target = read_dir_link(link)
+                remove_dir_link(link)
+                _create_windows_dir_link(Path(previous_target), backup)
+            else:
+                os.rename(link, backup)
+        os.rename(temporary, link)
+    except BaseException:
+        remove_dir_link(temporary)
+        temporary.unlink(missing_ok=True)
+        if backup is not None and (is_dir_link(backup) or backup.exists()) and not (
+            is_dir_link(link) or link.exists()
+        ):
+            with suppress(OSError):
+                if is_dir_link(backup):
+                    restored_target = read_dir_link(backup)
+                    remove_dir_link(backup)
+                    _create_windows_dir_link(Path(restored_target), link)
+                else:
+                    os.rename(backup, link)
+        raise
+    else:
+        if backup is not None:
+            remove_dir_link(backup)
+            backup.unlink(missing_ok=True)
 
 
 def set_private_dir_mode(path: Path) -> None:

@@ -24,7 +24,7 @@ from ledgermind_local.config import (
 from ledgermind_local.config import RerankerConfig as LocalRerankerConfig
 
 from ..model_defaults import load_model_defaults
-from ..platform import set_private_file_mode
+from ..platform import IS_WINDOWS, executable_name, set_private_file_mode
 from .models import InstallerConfig
 from .paths import InstallerPaths
 from .permissions import ensure_private_dir
@@ -506,12 +506,17 @@ def build_local_config(
         if config.memory_data_path is not None
         else paths.memory_data_dir
     )
+    core_binary = release / "bin" / executable_name("ledgermind-core")
+    if IS_WINDOWS and not core_binary.exists():
+        legacy_core = release / "bin" / "ledgermind-core"
+        if legacy_core.exists():
+            core_binary = legacy_core
     return LocalConfig(
         config_version=2,
         semantic_language=config.semantic_language,
         rounds_database_path=str(memory_root / "rounds.db"),
         knowledge_database_path=str(memory_root / "core" / "knowledge.db"),
-        core_binary_path=str(release / "bin" / "ledgermind-core"),
+        core_binary_path=str(core_binary),
         core_signature_path=str(release / "signatures" / "ledgermind-core.sig"),
         core_public_key_path=str(release / "signatures" / "ledgermind-core.pub"),
         inference_secrets_path=str(paths.secrets_file),

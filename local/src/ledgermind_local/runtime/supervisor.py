@@ -20,7 +20,22 @@ from ledgermind_inference.provider_telemetry import TELEMETRY_ENV
 from ledgermind_local.installer.lock import InstallerLock, is_update_lock_held
 from ledgermind_local.installer.paths import InstallerPaths
 
+from ..platform import (
+    IS_WINDOWS,
+    WINDOWS_BASE_ENV_KEYS,
+    detached_popen_kwargs,
+    executable_name,
+    is_pid_running,
+)
 from .endpoint import DEFAULT_ENDPOINT, validate_endpoint
+
+
+def _is_managed_local_launcher(command_token: object) -> bool:
+    return Path(str(command_token)).name.lower() in {
+        "ledgermind-local",
+        "ledgermind-local.cmd",
+        "ledgermind-local.exe",
+    }
 from .leases import LeaseStore
 from .process import ProcessManager, process_start_ticks
 from .shutdown import should_shutdown
@@ -144,18 +159,27 @@ class RuntimeSupervisor:
                 pid = int(value)
             else:
                 return None
-            if pid <= 0:
-                return None
-            os.kill(pid, 0)
-        except (TypeError, ValueError, ProcessLookupError, PermissionError, OSError):
+        except (TypeError, ValueError):
+            return None
+        if pid <= 0 or not is_pid_running(pid):
             return None
         return pid
 
     def _idle_reaper_command(self) -> tuple[str, ...] | None:
         """Return the installed CLI command used by the detached idle watcher."""
 
-        installer = self.paths.current_link / "bin" / "ledgermind"
-        if not installer.is_file() or not os.access(installer, os.X_OK):
+        candidates = (
+            (executable_name("ledgermind"), "ledgermind")
+            if IS_WINDOWS
+            else ("ledgermind",)
+        )
+        installer: Path | None = None
+        for name in candidates:
+            candidate = self.paths.current_link / "bin" / name
+            if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)):
+                installer = candidate
+                break
+        if installer is None:
             return None
         command = [str(installer), "runtime", "_idle-reap"]
         if self.paths.home_override is not None:
@@ -171,7 +195,7 @@ class RuntimeSupervisor:
     @staticmethod
     def _reaper_environment() -> dict[str, str]:
         environment: dict[str, str] = {}
-        for name in (
+        keys: list[str] = [
             "PATH",
             "LANG",
             "LC_ALL",
@@ -181,7 +205,12 @@ class RuntimeSupervisor:
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
-        ):
+        ]
+        if IS_WINDOWS:
+            for key in WINDOWS_BASE_ENV_KEYS:
+                if key not in keys:
+                    keys.append(key)
+        for name in keys:
             value = os.environ.get(name)
             if value:
                 environment[name] = value
@@ -205,9 +234,8 @@ class RuntimeSupervisor:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
             env=self._reaper_environment(),
+            **detached_popen_kwargs(),
         )
         state = load_state(self.paths.runtime_state)
         state["idle_reaper_pid"] = process.pid
@@ -268,10 +296,7 @@ class RuntimeSupervisor:
             if self.activity_probe is not None:
                 return self._parse_activity(self.activity_probe())
             local_command = self.commands.get("local")
-            if (
-                not local_command
-                or os.path.basename(str(local_command[0])) != "ledgermind-local"
-            ):
+            if not local_command or not _is_managed_local_launcher(local_command[0]):
                 return RuntimeActivity(known=True)
             token_file = self.paths.data_dir / "local" / "server.token"
             token = token_file.read_text(encoding="utf-8").strip()
@@ -352,14 +377,22 @@ class RuntimeSupervisor:
             commands: dict[str, Sequence[str]] = {"local": tuple(shlex.split(raw))}
         else:
             commands = {}
-        local = self.paths.current_link / "bin" / "ledgermind-local"
-        if "local" not in commands and local.is_file() and os.access(local, os.X_OK):
-            commands["local"] = (
-                str(local),
-                "--home",
-                str(self.paths.data_dir / "local"),
-                "serve",
+        if "local" not in commands:
+            names = (
+                ("ledgermind-local.cmd", executable_name("ledgermind-local"), "ledgermind-local")
+                if IS_WINDOWS
+                else ("ledgermind-local",)
             )
+            for name in names:
+                local = self.paths.current_link / "bin" / name
+                if local.is_file() and (IS_WINDOWS or name.endswith(".cmd") or os.access(local, os.X_OK)):
+                    commands["local"] = (
+                        str(local),
+                        "--home",
+                        str(self.paths.data_dir / "local"),
+                        "serve",
+                    )
+                    break
         if self.embedding_command is not None:
             commands["embedding"] = self.embedding_command
         return commands
@@ -490,7 +523,7 @@ class RuntimeSupervisor:
         """Keep the configured address when free; never displace another listener."""
 
         command = self._local_base_command
-        if not command or os.path.basename(str(command[0])) != "ledgermind-local":
+        if not command or not _is_managed_local_launcher(command[0]):
             return
         parsed = urlparse(self.endpoint)
         host = parsed.hostname
@@ -544,10 +577,7 @@ class RuntimeSupervisor:
         if "local" not in self.commands:
             return
         local_command = self.commands["local"]
-        if (
-            not local_command
-            or os.path.basename(str(local_command[0])) != "ledgermind-local"
-        ):
+        if not local_command or not _is_managed_local_launcher(local_command[0]):
             time.sleep(0.05)
             if self.processes.running():
                 return

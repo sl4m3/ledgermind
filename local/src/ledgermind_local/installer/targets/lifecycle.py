@@ -251,23 +251,31 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _hook_command(
+def _hook_parts(
     context: AdapterContext, target: str, event: str, config: Path
-) -> str:
-    return _format_hook_command(
-        (
-            str(context.paths.bin_link),
-            "integration-hook",
-            "--config",
-            str(config),
-            "--event",
-            event,
-        )
+) -> tuple[str, ...]:
+    return (
+        str(context.paths.bin_link),
+        "integration-hook",
+        "--config",
+        str(config),
+        "--event",
+        event,
     )
 
 
+def _hook_command(
+    context: AdapterContext, target: str, event: str, config: Path
+) -> str:
+    return _format_hook_command(_hook_parts(context, target, event, config))
+
+
 def _owned(command: object) -> bool:
-    return isinstance(command, str) and " integration-hook " in f" {command} "
+    return isinstance(command, str) and (
+        " integration-hook " in f" {command} "
+        or "'integration-hook'" in command
+        or '"integration-hook"' in command
+    )
 
 
 def _record_file_state(path: Path) -> dict[str, Any]:
@@ -418,7 +426,9 @@ def _merge_hooks(
                 copy = dict(group)
                 copy["hooks"] = retained
                 cleaned.append(copy)
-        handler = {"type": "command", "command": command, "timeout": timeout}
+        handler: dict[str, Any] = {"type": "command", "command": command, "timeout": timeout}
+        if IS_WINDOWS and spec.target_id == "claude-code":
+            handler["shell"] = "bash"
         if host_event in spec.background_events:
             handler["async"] = True
         cleaned.append({"hooks": [handler]})
@@ -575,13 +585,16 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             ),
         }
         _write_object(config_path, runtime)
-        commands = {
-            host_event: (
-                _hook_command(context, self.id, bridge_event, config_path),
-                timeout,
-            )
-            for host_event, bridge_event, timeout in self.spec.events
-        }
+        commands: dict[str, tuple[str, int]] = {}
+        for host_event, bridge_event, timeout in self.spec.events:
+            parts = _hook_parts(context, self.id, bridge_event, config_path)
+            if IS_WINDOWS and self.spec.hook_format == "copilot":
+                rendered_command = "& " + " ".join(_ps_quote(part) for part in parts)
+            elif IS_WINDOWS and self.id == "claude-code":
+                rendered_command = shlex.join(parts)
+            else:
+                rendered_command = _format_hook_command(parts)
+            commands[host_event] = (rendered_command, timeout)
         if self.spec.hook_format == "cline":
             target.mkdir(parents=True, exist_ok=True, mode=0o700)
             set_private_dir_mode(target)
@@ -682,7 +695,7 @@ class LifecycleTargetAdapter(BaseTargetAdapter):
             raise AdapterError(f"{self.label} integration files are missing")
         serialized = json.dumps(_read_object(agent_config), ensure_ascii=False)
         expected = len(self.spec.events)
-        actual = serialized.count(" integration-hook ")
+        actual = serialized.count("integration-hook")
         if actual != expected:
             raise AdapterError(
                 f"{self.label} requires {expected} LedgerMind hooks, found {actual}"

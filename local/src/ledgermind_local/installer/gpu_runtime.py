@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from ..platform import IS_WINDOWS
 from .download import download_artifact
 from .errors import ConfigurationError, InstallerError
 from .paths import InstallerPaths
@@ -496,7 +497,12 @@ def remove_runtime_if_unused(
 def bundle_python(bundle_root: str | Path) -> Path:
     """Interpreter shipped in the signed bundle; also used at runtime."""
 
-    return Path(bundle_root) / "python" / "runtime" / "bin" / "python3.12"
+    runtime_dir = Path(bundle_root) / "python" / "runtime"
+    if IS_WINDOWS:
+        win_python = runtime_dir / "python.exe"
+        if win_python.is_file():
+            return win_python
+    return runtime_dir / "bin" / "python3.12"
 
 
 def current_python(paths: InstallerPaths) -> Path:

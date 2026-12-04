@@ -124,4 +124,33 @@ jobs:
               local/tests/unit/local/test_cross_platform.py \
               local/tests/unit/local/test_paths.py \
               local/tests/unit/local/test_token_permissions.py \
-              local/tests/unit/core_gateway/test_platform_support.py
+              local/tests/unit/core_gateway/test_platform_support.py \
+              local/tests/unit/installer/test_lifecycle_adapters.py
+
+  local-unit-macos:
+    name: local unit tests (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: local cross-platform unit tests
+        shell: bash
+        run: |
+          uv run --no-project \
+            --with-editable ./tools/ci/local-unit-stub \
+            --with-editable ./protocol/python \
+            --with-editable ./integrations \
+            --with-editable ./local \
+            --with pytest --with httpx --with pydantic --with fastapi --with uvicorn --with cryptography --with jsonschema --with pyyaml --with zstandard \
+            python -m pytest -ra \
+              local/tests/unit/local/test_cross_platform.py \
+              local/tests/unit/local/test_paths.py \
+              local/tests/unit/local/test_token_permissions.py \
+              local/tests/unit/core_gateway/test_platform_support.py \
+              local/tests/unit/installer/test_lifecycle_adapters.py

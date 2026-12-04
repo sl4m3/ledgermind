@@ -10,8 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from ..platform import (
+    IS_WINDOWS,
+    atomic_dir_link,
+    is_dir_link,
+    read_dir_link,
+    remove_dir_link,
+    set_private_file_mode,
+)
 from .errors import TransactionError
-from .operations.common import hardlink_or_copy
 from .paths import InstallerPaths
 from .permissions import ensure_private_dir
 
@@ -33,10 +40,7 @@ class FileBackup:
 
 
 def _atomic_symlink(target: Path, link: Path) -> None:
-    temporary = link.with_name(f".{link.name}.{uuid4().hex}.tmp")
-    temporary.unlink(missing_ok=True)
-    temporary.symlink_to(target)
-    temporary.replace(link)
+    atomic_dir_link(target, link)
 
 
 class InstallTransaction:
@@ -56,6 +60,8 @@ class InstallTransaction:
         return self
 
     def copy_bundle(self, bundle: str | Path) -> Path:
+        from .operations.common import hardlink_or_copy
+
         source = Path(bundle).expanduser()
         if not source.is_dir():
             raise TransactionError(
@@ -115,8 +121,8 @@ class InstallTransaction:
         if release_dir.exists() and not replace_existing:
             raise TransactionError(f"release already exists: {release_dir}")
         previous_target: str | None = None
-        if self.paths.current_link.is_symlink():
-            previous_target = os.readlink(self.paths.current_link)
+        if is_dir_link(self.paths.current_link):
+            previous_target = read_dir_link(self.paths.current_link)
         moved_aside: Path | None = None
         try:
             release_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -162,7 +168,7 @@ class InstallTransaction:
         try:
             if snapshot is not None and snapshot.current_switched:
                 if snapshot.previous_target is None:
-                    self.paths.current_link.unlink(missing_ok=True)
+                    remove_dir_link(self.paths.current_link)
                 else:
                     _atomic_symlink(
                         Path(snapshot.previous_target), self.paths.current_link
@@ -206,9 +212,12 @@ def atomic_copy_file(
                 shutil.copyfileobj(source_handle, handle)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary, mode)
+        set_private_file_mode(temporary)
         temporary.replace(destination_path)
-        os.chmod(destination_path, mode)
+        if not IS_WINDOWS and mode != 0o600:
+            os.chmod(destination_path, mode)
+        else:
+            set_private_file_mode(destination_path)
         return destination_path
     except OSError as exc:
         raise TransactionError(f"cannot atomically copy {source_path}") from exc

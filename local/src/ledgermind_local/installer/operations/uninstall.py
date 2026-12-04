@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ...platform import remove_dir_link, set_private_dir_mode, set_private_file_mode
 from ...runtime.supervisor import RuntimeSupervisor
 from ..config_writer import select_secret_backend
 from ..paths import InstallerPaths
@@ -34,7 +35,7 @@ def _backup_preserved_memory(
         return None
     backup_dir = paths.state_dir / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(backup_dir, 0o700)
+    set_private_dir_mode(backup_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive = backup_dir / f"ledgermind-memory-uninstall-{stamp}.tar.gz"
     suffix = 1
@@ -43,7 +44,7 @@ def _backup_preserved_memory(
         suffix += 1
     with tarfile.open(archive, "x:gz") as handle:
         handle.add(source, arcname="memory-data", recursive=True)
-    os.chmod(archive, 0o600)
+    set_private_file_mode(archive)
     return archive
 
 
@@ -85,8 +86,7 @@ def uninstall(
                     purge=False,
                 )
     remove_bin_link(paths)
-    if paths.current_link.is_symlink():
-        paths.current_link.unlink(missing_ok=True)
+    remove_dir_link(paths.current_link)
     releases_removed = 0
     if paths.releases_dir.exists():
         for release in paths.releases_dir.iterdir():
