@@ -2158,9 +2158,12 @@ def _atomic_write_text(path: Path, data: str, *, mode: int) -> None:
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp_path = Path(tmp.name)
-            os.chmod(tmp_path, mode)
-            tmp_path.replace(path)
-            os.chmod(path, mode)
+        # Windows cannot replace an open file (WinError 32). Keep the write
+        # atomic: chmod/replace only after the temporary file is closed.
+        assert tmp_path is not None
+        os.chmod(tmp_path, mode)
+        tmp_path.replace(path)
+        os.chmod(path, mode)
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

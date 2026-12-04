@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -104,6 +105,7 @@ def test_windows_paths_and_executables(
         assert ip.bin_link == local / "ledgermind" / "bin" / "ledgermind.exe"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="seatbelt profile is macOS-only")
 def test_seatbelt_profile_isolates_network_and_blocks_rounds_db(tmp_path: Path) -> None:
     core_dir = tmp_path / "core"
     local_dir = tmp_path / "local"
