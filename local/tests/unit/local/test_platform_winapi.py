@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+
 from ledgermind_local import platform as platform_module
 
 

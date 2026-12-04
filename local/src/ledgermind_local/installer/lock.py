@@ -7,7 +7,12 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from ..platform import file_lock, is_file_lock_held, set_private_dir_mode, set_private_file_mode
+from ..platform import (
+    file_lock,
+    is_file_lock_held,
+    set_private_dir_mode,
+    set_private_file_mode,
+)
 from .errors import TransactionError
 
 

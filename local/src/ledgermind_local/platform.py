@@ -22,6 +22,11 @@ IS_LINUX = sys.platform.startswith("linux")
 
 if IS_WINDOWS:  # pragma: no cover - exercised on Windows CI
     import msvcrt
+
+    _msvcrt: Any = msvcrt
+    _win_locking: Any = _msvcrt.locking
+    _WIN_LOCK_NBLCK: int = _msvcrt.LK_NBLCK
+    _WIN_LOCK_UNLCK: int = _msvcrt.LK_UNLCK
 else:
     import fcntl
 
@@ -48,7 +53,7 @@ class _FileTime(ctypes.Structure):
     _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
 
-def _win_kernel32():
+def _win_kernel32() -> Any:
     """Return kernel32 with explicit signatures, or None when unavailable.
 
     ctypes.windll defaults to 32-bit c_int for handles and arguments. On
@@ -206,7 +211,7 @@ def file_lock(
         while True:
             handle.seek(0)
             try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                _win_locking(fd, _WIN_LOCK_NBLCK, 1)
                 acquired = True
                 break
             except OSError as exc:
@@ -228,7 +233,7 @@ def file_lock(
             if acquired:
                 with suppress(OSError):
                     handle.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    _win_locking(fd, _WIN_LOCK_UNLCK, 1)
 
 
 def is_file_lock_held(path: Path) -> bool:
@@ -259,12 +264,12 @@ def is_file_lock_held(path: Path) -> bool:
         fd = handle.fileno()
         handle.seek(0)
         try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            _win_locking(fd, _WIN_LOCK_NBLCK, 1)
         except OSError:
             return True
         with suppress(OSError):
             handle.seek(0)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            _win_locking(fd, _WIN_LOCK_UNLCK, 1)
         return False
     finally:
         handle.close()
@@ -291,7 +296,7 @@ def is_pid_running(pid: int) -> bool:
     handle = kernel32.OpenProcess(access, False, int(pid))
     if not handle:
         err = kernel32.GetLastError()
-        return err == 5  # ERROR_ACCESS_DENIED means process exists
+        return bool(err == 5)  # ERROR_ACCESS_DENIED means process exists
     try:
         exit_code = wintypes.DWORD(0)
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -345,7 +350,7 @@ def process_start_token(pid: int) -> int | str | None:
                 ctypes.byref(user_t),
             ):
                 return None
-            return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return int((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
         finally:
             kernel32.CloseHandle(handle)
     return None

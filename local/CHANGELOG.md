@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.3.0 - 2026-12-04
+
+### Added
+
+- LedgerMind Local now runs natively on Windows 10/11 (x86_64) and on macOS (Apple Silicon and Intel), using each system's own isolation mechanism for the secure profile. Installers for Windows and macOS are not part of this release.
+- On macOS, stored credentials can use the system keychain, and setup checks the required isolation capability before Core starts.
+
+### Changed
+
+- Setup and diagnostics now recognise the current platform and name the missing isolation capability instead of failing later.
+
+### Fixed
+
+- Fixed Windows failures when saving state and queued deliveries: file names are always valid on Windows, state is flushed to disk, and an interrupted write no longer leaves a truncated file.
+- Fixed an update failure on Windows where a file that had just been written could not be replaced, and a restore could fail because the knowledge database was still open.
+- Configuration files saved with a byte-order mark are now read correctly.
+
 ## 5.2.0 - 2026-12-02
 
 ### Added

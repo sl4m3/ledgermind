@@ -24,6 +24,7 @@ from ledgermind_local.config import (
 from ledgermind_local.config import RerankerConfig as LocalRerankerConfig
 
 from ..model_defaults import load_model_defaults
+from ..platform import set_private_file_mode
 from .models import InstallerConfig
 from .paths import InstallerPaths
 from .permissions import ensure_private_dir
@@ -42,7 +43,6 @@ from .secret_refs import (
     RERANKER_SECRET_REF,
 )
 from .secrets.base import SecretBackend
-from ..platform import set_private_file_mode
 from .secrets.file_store import FileSecretStore
 
 LOCAL_MODEL_SERVICE_ENDPOINT = "http://127.0.0.1:8767"

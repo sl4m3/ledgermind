@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from ..platform import IS_WINDOWS, set_private_dir_mode, set_private_file_mode

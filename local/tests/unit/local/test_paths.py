@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+
 from ledgermind_local.bootstrap import bootstrap_local_service, initialize_local_layout
 from ledgermind_local.config import LocalConfig
 from ledgermind_local.paths import ServicePaths

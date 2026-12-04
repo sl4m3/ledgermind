@@ -5,6 +5,7 @@ import stat
 from pathlib import Path
 
 import pytest
+
 from ledgermind_local.cli import _command_init
 
 

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Stable release: 5.2.0" src="https://img.shields.io/badge/stable-5.2.0-2563eb">
+  <img alt="Stable release: 5.3.0" src="https://img.shields.io/badge/stable-5.3.0-2563eb">
   <img alt="Cloud & Local" src="https://img.shields.io/badge/edition-Cloud_%26_Local-16a34a">
   <img alt="13 agent integrations" src="https://img.shields.io/badge/adapters-13_supported-2563eb">
   <img alt="Core network access: none" src="https://img.shields.io/badge/Core_network_access-none-111827">
@@ -87,7 +87,7 @@ See [`BENCHMARK.md`](BENCHMARK.md) and [`benchmarks/memory-lifecycle-2026-11-22/
 
 LedgerMind ships as two separated products sharing the same protocol and agent integrations:
 
-| | **LedgerMind Cloud** | **LedgerMind Local (`5.2.0`)** |
+| | **LedgerMind Cloud** | **LedgerMind Local (`5.3.0`)** |
 |---|---|---|
 | **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector | Self-hosted on your Linux `x86_64` host next to your agents |
 | **Models & endpoints** | Managed by LedgerMind Cloud | Configured by you (OpenAI-compatible API or local embeddings / GPU reranker) |
@@ -106,7 +106,7 @@ Create a workspace at [ledgermind.org](https://ledgermind.org) and install the C
 curl -fsSL https://ledgermind.org/install-cloud.sh | sh
 ```
 
-### LedgerMind Local (`5.2.0`, Linux `x86_64`)
+### LedgerMind Local (`5.3.0`, Linux `x86_64`)
 
 **Requirements:**
 - Linux `x86_64` with `glibc >= 2.34`

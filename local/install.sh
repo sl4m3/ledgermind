@@ -6,10 +6,8 @@ set -eu
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64|Linux:amd64) asset="ledgermind-installer-linux-x86_64" ;;
   Linux:aarch64|Linux:arm64) asset="ledgermind-installer-linux-aarch64" ;;
-  Darwin:arm64|Darwin:aarch64) asset="ledgermind-installer-darwin-arm64" ;;
-  Darwin:x86_64|Darwin:amd64) asset="ledgermind-installer-darwin-x86_64" ;;
   *)
-    printf '%s\n' "LedgerMind supports Linux (x86_64, aarch64) and macOS (arm64, x86_64) via install.sh; use install.ps1 on Windows" >&2
+    printf '%s\n' "LedgerMind supports Linux x86_64 and Linux aarch64 only" >&2
     exit 3
     ;;
 esac

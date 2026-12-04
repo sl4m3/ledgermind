@@ -1,5 +1,5 @@
 """LedgerMind Local service and Core gateway integration."""
 
-__version__ = "5.2.0"
+__version__ = "5.3.0"
 __all__: list[str] = ["__version__"]
 

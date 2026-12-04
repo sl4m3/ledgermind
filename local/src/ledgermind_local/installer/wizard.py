@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TextIO, cast
+from typing import Any, Literal, TextIO, cast
 
 from ..model_defaults import load_model_defaults
 from ..platform import IS_WINDOWS
@@ -204,10 +204,12 @@ class _TerminalWizard:
         if IS_WINDOWS:
             import msvcrt
 
+            _win_msvcrt: Any = msvcrt
+
             def _read_win() -> str:
-                ch = msvcrt.getwch()
+                ch = _win_msvcrt.getwch()
                 if ch in {"\x00", "\xe0"}:
-                    code = msvcrt.getwch()
+                    code = _win_msvcrt.getwch()
                     if code == "H":
                         return "up"
                     if code == "P":
