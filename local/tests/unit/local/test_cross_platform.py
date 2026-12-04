@@ -573,3 +573,39 @@ def test_runtime_supervisor_windows_and_coordinated_restore_sync_and_lifecycle(
     ):
         assert installer_cli.main(["integration-hook", "--config", str(hook_cfg), "--event", "SessionStart"]) == 0
     assert seen_payloads[-1] == {}
+
+
+def test_windows_probe_context_uses_crt_pipe_instead_of_socket_fileno(tmp_path: Path) -> None:
+    """On Windows, WinSock fileno() is not a CRT FD; sentinel_fd must use os.pipe()."""
+
+    class _FakeWinSock:
+        def bind(self, _addr: object) -> None:
+            return None
+
+        def listen(self, _backlog: int) -> None:
+            return None
+
+        def fileno(self) -> int:
+            return 999_999
+
+        def getsockname(self) -> tuple[str, int]:
+            return ("127.0.0.1", 43210)
+
+        def close(self) -> None:
+            return None
+
+    with (
+        mock.patch.object(sandbox, "IS_WINDOWS", True),
+        mock.patch.object(sandbox.socket, "socket", return_value=_FakeWinSock()),
+    ):
+        with sandbox._ProbeContext(
+            core_data_dir=tmp_path,
+            blocked_data_dirs=(),
+            rounds_database_path=None,
+        ) as ctx:
+            assert ctx.sentinel_fd is not None
+            assert ctx.sentinel_fd >= 1000
+            os.fstat(ctx.sentinel_fd)
+            sentinel_fd = ctx.sentinel_fd
+        with pytest.raises(OSError):
+            os.fstat(sentinel_fd)

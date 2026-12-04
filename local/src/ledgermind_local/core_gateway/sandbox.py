@@ -458,6 +458,14 @@ class _ProbeContext:
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.bind(("127.0.0.1", 0))
         self.server.listen(1)
+        if IS_WINDOWS:
+            # WinSock socket.fileno() returns a kernel SOCKET handle, not a CRT FD;
+            # os.dup2() raises EBADF unless given a real CRT descriptor.
+            read_fd, write_fd = os.pipe()
+            os.close(write_fd)
+            source_fd = read_fd
+        else:
+            source_fd = self.server.fileno()
         candidate = 1000
         while True:
             try:
@@ -466,12 +474,16 @@ class _ProbeContext:
                 break
             candidate += 1
         try:
-            self.sentinel_fd = os.dup2(
-                self.server.fileno(), candidate, inheritable=True
-            )
-        except TypeError:
-            self.sentinel_fd = os.dup2(self.server.fileno(), candidate)
-            os.set_inheritable(self.sentinel_fd, True)
+            try:
+                self.sentinel_fd = os.dup2(
+                    source_fd, candidate, inheritable=True
+                )
+            except TypeError:
+                self.sentinel_fd = os.dup2(source_fd, candidate)
+                os.set_inheritable(self.sentinel_fd, True)
+        finally:
+            if IS_WINDOWS:
+                os.close(source_fd)
         return self
 
     def __exit__(
@@ -1011,7 +1023,7 @@ def _probe_command(
             close_fds=True,
             env=_sanitized_environment(core_data_dir),
             text=True,
-            timeout=2.0,
+            timeout=10.0 if IS_WINDOWS else 2.0,
         )
     except (OSError, subprocess.SubprocessError):
         return None
