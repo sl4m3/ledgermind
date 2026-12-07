@@ -8,6 +8,20 @@ import subprocess
 
 from ...platform import IS_MACOS
 
+# Characters that cannot be carried inside a double-quoted `security -i` argument.
+_KEYCHAIN_UNSAFE_CHARACTERS = frozenset('"\\\r\n\x00')
+
+
+def _keychain_argument(value: str, label: str) -> str:
+    """Quote *value* for a `security -i` command line without echoing it."""
+
+    if any(char in _KEYCHAIN_UNSAFE_CHARACTERS for char in value):
+        raise ValueError(
+            f"{label} contains a double quote, backslash, line break, or NUL, "
+            "which the macOS Keychain command line cannot carry"
+        )
+    return f'"{value}"'
+
 
 class SecretServiceStore:
     def __init__(self, *, application: str = "ledgermind") -> None:
@@ -55,23 +69,34 @@ class SecretServiceStore:
         if not self.available():
             raise RuntimeError("Secret Service is unavailable")
         if self._macos_security():
-            subprocess.run(
-                [
-                    "security",
+            # The secret is sent on stdin to `security -i`, not as an argument,
+            # so it never appears in the process list.
+            command = " ".join(
+                (
                     "add-generic-password",
                     "-U",
                     "-s",
-                    self.application,
+                    _keychain_argument(self.application, "service name"),
                     "-a",
-                    key,
+                    _keychain_argument(key, "account name"),
                     "-w",
-                    value,
-                ],
-                check=True,
+                    _keychain_argument(value, "secret"),
+                )
+            )
+            completed = subprocess.run(
+                ["security", "-i"],
+                input=f"{command}\n",
+                check=False,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=5,
             )
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    "macOS Keychain did not store the secret "
+                    f"(security exited with status {completed.returncode})"
+                )
             return
         subprocess.run(
             [

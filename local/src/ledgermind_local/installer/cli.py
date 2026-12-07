@@ -1389,6 +1389,7 @@ def _emit_status_details(result: InstallResult) -> None:
         print(f"  Endpoint:     {_format_runtime_endpoint(runtime)}")
         if runtime.get("endpoint_conflict"):
             print("  Warning:      configured port is occupied by another process")
+        _emit_recall_and_logs(runtime, label_width=14)
         print(f"  Leases:       {lease_summary}")
 
     integrations = data.get("integrations")
@@ -1582,6 +1583,7 @@ def _emit_doctor_details(result: InstallResult) -> None:
             f"  Runtime:       {state_text} at {_format_runtime_endpoint(runtime)} "
             f"(residency={residency}, leases={lease_count})"
         )
+        _emit_recall_and_logs(runtime, label_width=15)
     smoke_line = _status_summary(smoke)
     if smoke.get("writes_user_memory") is False and smoke.get("status") == "passed":
         smoke_line += " (isolated, no user memory modified)"
@@ -1604,6 +1606,30 @@ def _emit_doctor_details(result: InstallResult) -> None:
             )
 
 
+def _emit_recall_and_logs(runtime: dict[str, Any], *, label_width: int) -> None:
+    failure = runtime.get("embedding_failure")
+    conflict = runtime.get("embedding_port_conflict")
+    if isinstance(failure, dict):
+        retry_in = failure.get("next_attempt_in_seconds")
+        if retry_in is None:
+            schedule = ""
+        elif retry_in == 0:
+            schedule = "; next attempt is due"
+        else:
+            schedule = f"; next attempt in {retry_in} s"
+        print(
+            f"  {'Recall:':<{label_width}}unavailable, {failure.get('reason')} "
+            f"(failed attempts: {failure.get('attempts')}{schedule})"
+        )
+    elif isinstance(conflict, dict):
+        print(
+            f"  {'Recall:':<{label_width}}unavailable, port {conflict.get('port')} "
+            "is used by another process"
+        )
+    if runtime.get("logs_dir"):
+        print(f"  {'Logs:':<{label_width}}{runtime['logs_dir']}")
+
+
 def _emit_runtime_details(result: InstallResult) -> None:
     if not result.operation.startswith("runtime ") or not result.steps:
         return
@@ -1623,6 +1649,7 @@ def _emit_runtime_details(result: InstallResult) -> None:
         print(f"  Endpoint:      {_format_runtime_endpoint(data)}")
         if data.get("endpoint_conflict"):
             print("  Warning:       configured port is occupied by another process")
+        _emit_recall_and_logs(data, label_width=15)
         print(f"  Active leases: {len(lease_list)}")
         for lease in lease_list:
             if not isinstance(lease, dict):

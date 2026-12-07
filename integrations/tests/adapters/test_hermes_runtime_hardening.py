@@ -12,7 +12,6 @@ import pytest
 from ledgermind_integrations.adapters.hermes.config import HermesConfig
 from ledgermind_integrations.adapters.hermes.hooks import HermesRoundCapture, PendingCaptureWorker
 from ledgermind_integrations.adapters.hermes.runtime import HermesPluginRuntime
-from ledgermind_integrations.runtime.platform import file_lock
 from ledgermind_integrations.runtime.spool import FileSpool, SpoolFullError
 
 
@@ -60,11 +59,30 @@ def test_spool_is_private_and_claims_ready_atomically(tmp_path: Path) -> None:
     assert claimed[0][1]["delivery"]["claimed_at"]
 
 
-def test_spool_does_not_reclaim_claim_without_claimed_at(tmp_path: Path) -> None:
-    # pop_ready renames ready/->inflight/ before writing claimed_at. Such a record
-    # is a claim in progress; reclaiming it (which pop_ready triggers first) would
-    # let a second worker deliver the same round twice.
-    spool = FileSpool(tmp_path / "spool", inflight_ttl_seconds=0.1)
+def test_spool_does_not_reclaim_fresh_claim_without_claimed_at(tmp_path: Path) -> None:
+    # pop_ready renames ready/->inflight/ before writing claimed_at, and it touches the
+    # mtime right after the rename. A fresh claim without claimed_at is a claim in progress;
+    # reclaiming it (which pop_ready triggers first) would let a second worker deliver the
+    # same round twice.
+    spool = FileSpool(tmp_path / "spool", inflight_ttl_seconds=300.0)
+    spool.enqueue_ready("round-1", {"id": "round-1"})
+    spool.pop_ready()
+    inflight = spool.inflight_dir / "round-1.json"
+    payload = json.loads(inflight.read_text(encoding="utf-8"))
+    payload["delivery"].pop("claimed_at")
+    inflight.write_text(json.dumps(payload), encoding="utf-8")  # the mtime is fresh
+
+    spool._reclaim_expired_inflight()
+
+    assert inflight.exists()
+    assert spool.stats().ready_delivery == 0
+    assert spool.stats().inflight == 1
+
+
+def test_spool_reclaims_claim_without_claimed_at_once_its_mtime_expired(tmp_path: Path) -> None:
+    # Without claimed_at only the mtime can show the age of a claim. A claim whose mtime
+    # is older than the TTL belongs to a dead worker and goes back to ready/.
+    spool = FileSpool(tmp_path / "spool", inflight_ttl_seconds=60.0)
     spool.enqueue_ready("round-1", {"id": "round-1"})
     spool.pop_ready()
     inflight = spool.inflight_dir / "round-1.json"
@@ -72,13 +90,13 @@ def test_spool_does_not_reclaim_claim_without_claimed_at(tmp_path: Path) -> None
     payload["delivery"].pop("claimed_at")
     inflight.write_text(json.dumps(payload), encoding="utf-8")
     old = time.time() - 3_600
-    os.utime(inflight, (old, old))
+    os.utime(inflight, (old, old))  # the claim was taken an hour ago
 
     spool._reclaim_expired_inflight()
 
-    assert inflight.exists()
-    assert spool.stats().ready_delivery == 0
-    assert spool.stats().inflight == 1
+    assert not inflight.exists()
+    assert (spool.ready_dir / "round-1.json").exists()
+    assert spool.stats().inflight == 0
 
 
 def test_pop_ready_leaves_rival_claim_untouched(
@@ -139,6 +157,7 @@ def test_spool_reclaims_expired_inflight(tmp_path: Path) -> None:
     payload = json.loads(inflight.read_text(encoding="utf-8"))
     payload["delivery"]["claimed_at"] = old
     inflight.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(inflight, (old, old))  # the claim was taken 10 s ago, so its mtime says so too
 
     spool._reclaim_expired_inflight()
     assert not inflight.exists()
@@ -548,9 +567,8 @@ def test_hermes_skips_migration_when_lock_is_held(
     calls: list[Path] = []
     monkeypatch.setattr(runtime_module, "migrate_spool", lambda target: calls.append(target.root))
 
-    lock_path = spool.root / "spool-migration.lock"
-    with file_lock(lock_path, blocking=False) as acquired:
-        assert acquired, "test must own the migration lock"
+    with spool.transition_lock() as acquired:
+        assert acquired, "test must own the transition lock"
         first = HermesPluginRuntime(
             config=_config(tmp_path), client=cast(Any, object()), spool=spool
         )
@@ -560,6 +578,41 @@ def test_hermes_skips_migration_when_lock_is_held(
     second = HermesPluginRuntime(config=_config(tmp_path), client=cast(Any, object()), spool=spool)
     second.stop()
     assert calls == [spool.root]
+
+
+def test_hermes_worker_cycle_is_skipped_while_the_transition_lock_is_held(tmp_path: Path) -> None:
+    from ledgermind_integrations.runtime.delivery import DeliveryWorker
+    from ledgermind_integrations.runtime.worker_loop import HermesWorkerLoop
+
+    spool = FileSpool(tmp_path / "spool")
+    spool.enqueue_ready("first", {"idempotency_key": "first"})
+    calls: list[str] = []
+
+    class Client:
+        def submit_round(self, request: Any) -> dict[str, str]:
+            calls.append(str(request["idempotency_key"]))
+            return {"status": "accepted"}
+
+    class Pending:
+        def run_once(self, _resolver: object) -> int:
+            calls.append("pending")
+            return 0
+
+    loop = HermesWorkerLoop(
+        delivery_worker=DeliveryWorker(spool, Client()),
+        pending_worker=cast(Any, Pending()),
+        pending_resolver=lambda _pending: None,
+    )
+    # A drain in another process holds the queue: this cycle neither promotes nor sends.
+    with spool.transition_lock() as acquired:
+        assert acquired, "test must own the transition lock"
+        assert loop.run_once() is False
+    assert calls == []
+    assert spool.stats().ready_delivery == 1
+
+    assert loop.run_once() is True
+    assert calls == ["pending", "first"]
+    assert spool.stats().ready_delivery == 0
 
 
 def test_pending_capture_uses_configured_backoff(tmp_path: Path) -> None:

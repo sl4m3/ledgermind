@@ -18,6 +18,8 @@ from ledgermind_local.core_gateway.compatibility import (
 from ledgermind_local.core_gateway.isolation import IsolationRequirements
 from ledgermind_local.core_gateway.security_policy import (
     build_core_isolation_requirements,
+    classify_core_environment,
+    is_secret_like_environment_name,
 )
 from ledgermind_local.core_gateway.signing import calculate_sha256
 from ledgermind_local.paths import ServicePaths
@@ -180,6 +182,12 @@ def test_core_doctor_uses_shared_policy_and_redacts_environment_violations(
     serialized = json.dumps(report)
     for name in ("OPENAI_API_KEY", "HTTP_PROXY", "TOKEN", "UNEXPECTED_NAME"):
         assert name not in serialized
+
+
+def test_round_semantic_output_budget_is_allowed_and_not_secret_like() -> None:
+    key = "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"
+    assert is_secret_like_environment_name(key) is False
+    assert classify_core_environment([key]) == (0, 0)
 
 
 def test_core_doctor_reports_missing_signature_without_launching(tmp_path: Path) -> None:

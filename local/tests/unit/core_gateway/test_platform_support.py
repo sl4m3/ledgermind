@@ -15,7 +15,7 @@ from ledgermind_local.core_gateway.sandbox import (
     build_sandbox_plan,
 )
 
-_SUPPORTED_LINUX_ARCHITECTURES = frozenset({"x86_64", "aarch64"})
+_SUPPORTED_LINUX_ARCHITECTURES = frozenset({"x86_64"})
 _SECURE_REQUIREMENTS = IsolationRequirements(
     require_network_isolation=True,
     require_rounds_database_hidden=True,
@@ -24,7 +24,7 @@ _SECURE_REQUIREMENTS = IsolationRequirements(
 )
 
 
-def test_secure_release_platform_is_linux_x86_64_or_aarch64() -> None:
+def test_secure_release_platform_is_linux_x86_64() -> None:
     if sys.platform != "linux":
         pytest.skip("secure release policy targets Linux only")
 

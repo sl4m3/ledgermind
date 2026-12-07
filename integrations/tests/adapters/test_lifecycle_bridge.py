@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from ledgermind_integrations.adapters.lifecycle import LifecycleConfig, handle_hook
 from ledgermind_integrations.adapters.lifecycle import bridge as bridge_module
 from ledgermind_integrations.adapters.lifecycle.config import load_lifecycle_config
+from ledgermind_integrations.runtime.client import LedgerMindPlanRequiredError
 from ledgermind_integrations.runtime.platform import detached_popen_kwargs
 
 
@@ -226,13 +228,38 @@ def test_background_drain_delivers_every_queued_round(tmp_path: Path, monkeypatc
     client = _Client()
 
     @contextmanager
-    def leased(_config: LifecycleConfig, _session_id: str):
+    def leased(_config: LifecycleConfig, _session_id: str, **_kwargs: object):
         yield client
 
     monkeypatch.setattr(bridge_module, "_leased_client", leased)
     assert bridge_module.drain_ready(config) == 45
     assert spool.stats().ready_delivery == 0
     assert len(client.submitted) == 45
+
+
+def test_drain_is_skipped_while_the_transition_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path)
+    spool = bridge_module._spool(config)
+    spool.enqueue_ready("round-1", {"round": 1})
+    client = _Client()
+
+    @contextmanager
+    def leased(_config: LifecycleConfig, _session_id: str, **_kwargs: object):
+        yield client
+
+    monkeypatch.setattr(bridge_module, "_leased_client", leased)
+    # Another drain (or a migration) holds the queue: neither entry point claims or sends.
+    with spool.transition_lock() as acquired:
+        assert acquired, "test must own the transition lock"
+        assert bridge_module.drain_ready(config) == 0
+        bridge_module._deliver_ready(config, "cp-1")
+    assert client.submitted == []
+    assert spool.stats().ready_delivery == 1
+
+    assert bridge_module.drain_ready(config) == 1
+    assert len(client.submitted) == 1
 
 
 def test_hook_launches_detached_drain_for_remaining_queue(tmp_path: Path, monkeypatch) -> None:
@@ -259,6 +286,41 @@ def test_hook_launches_detached_drain_for_remaining_queue(tmp_path: Path, monkey
     kwargs = launches[0][1]
     for key, value in detached_popen_kwargs().items():
         assert kwargs[key] == value
+
+
+def test_hook_does_not_start_drain_while_plan_required_pause_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = tmp_path / "ledgermind"
+    executable.touch()
+    config_file = tmp_path / "config.json"
+    config_file.touch()
+    config = replace(
+        _config(tmp_path),
+        runtime_command=str(executable),
+        config_file=str(config_file),
+    )
+    spool = bridge_module._spool(config)
+    spool.enqueue_ready("round-1", {"round": 1})
+    spool.note_plan_required()
+    launches: list[list[str]] = []
+
+    def launch(command: list[str], **_kwargs: Any) -> object:
+        launches.append(command)
+        return object()
+
+    monkeypatch.setattr(bridge_module.subprocess, "Popen", launch)
+    bridge_module._launch_delivery_drain(config)
+    assert launches == []  # a drain started now would exit at once
+
+    # Once the pause window has passed, the next hook starts the drain again.
+    spool.plan_required_path.write_text(
+        json.dumps({"reason": "plan_required", "updated_at": time.time() - 3_600}),
+        encoding="utf-8",
+    )
+    bridge_module._launch_delivery_drain(config)
+    assert len(launches) == 1
+    assert launches[0][-3:] == ["drain", "--config", str(config_file)]
 
 
 def test_managed_runtime_skips_local_lease(tmp_path: Path, monkeypatch) -> None:
@@ -698,7 +760,7 @@ def test_user_prompt_is_persisted_before_recall_starts(tmp_path: Path, monkeypat
     state_path = tmp_path / "spool" / "sessions" / "session-1.json"
 
     @contextmanager
-    def inspected_client(_config: LifecycleConfig, _session_id: str):
+    def inspected_client(_config: LifecycleConfig, _session_id: str, **_kwargs: object):
         state = json.loads(state_path.read_text(encoding="utf-8"))
         assert state["events"][0]["content"] == "Persist this first"
         yield client
@@ -729,7 +791,7 @@ def test_stop_enqueues_and_clears_state_before_delivery(tmp_path: Path, monkeypa
     )
 
     @contextmanager
-    def inspected_client(_config: LifecycleConfig, _session_id: str):
+    def inspected_client(_config: LifecycleConfig, _session_id: str, **_kwargs: object):
         assert json.loads(state_path.read_text(encoding="utf-8")) == {}
         assert len(list((tmp_path / "spool" / "ready-delivery").glob("*.json"))) == 1
         yield client
@@ -1088,7 +1150,7 @@ def test_background_drain_accepts_explicit_deadline(tmp_path: Path, monkeypatch)
     client = _Client()
 
     @contextmanager
-    def leased(_config: LifecycleConfig, _session_id: str):
+    def leased(_config: LifecycleConfig, _session_id: str, **_kwargs: object):
         yield client
 
     monkeypatch.setattr(bridge_module, "_leased_client", leased)
@@ -1411,3 +1473,60 @@ def test_cline_real_cli_payload_shapes_and_pretool_context_handoff(
     assert events[1]["tool_call_id"] == "call-99"
     assert events[3]["status"] == "success"
     assert events[-1]["content"] == [{"type": "text", "text": "Checked deploy rules."}]
+
+
+def test_recall_refused_without_package_returns_empty_context_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnpaidRecallClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.recalls = 0
+
+        def retrieve_context(self, **_kwargs: object) -> dict[str, Any]:
+            self.recalls += 1
+            raise LedgerMindPlanRequiredError(
+                "server returned 402: plan_required", code="plan_required"
+            )
+
+    client = UnpaidRecallClient()
+    config = _config(tmp_path)
+    monkeypatch.setattr(bridge_module, "_client", lambda config: client)
+    response = handle_hook(
+        config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "continue"}
+    )
+    assert response == {}
+    assert client.recalls == 1
+
+
+def test_injection_event_refused_without_package_is_dropped_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnpaidTelemetryClient(_Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reports = 0
+
+        def retrieve_context(self, **_kwargs: object) -> dict[str, Any]:
+            return {
+                **super().retrieve_context(),
+                "retrieval_request_id": "retrieval-1",
+                "delivered_value_ids": ["value-one"],
+            }
+
+        def report_injection_event(self, **_kwargs: object) -> dict[str, Any]:
+            self.reports += 1
+            raise LedgerMindPlanRequiredError(
+                "server returned 402: plan_required", code="plan_required"
+            )
+
+    client = UnpaidTelemetryClient()
+    config = _config(tmp_path)
+    monkeypatch.setattr(bridge_module, "_client", lambda config: client)
+    response = handle_hook(
+        config, "UserPromptSubmit", {"session_id": "session-1", "prompt": "continue"}
+    )
+    # Recall still delivers its context; only the telemetry event is refused.
+    assert response["additional_context"]
+    assert client.reports == 1
+    assert bridge_module._spool(config).stats().ready_delivery == 0

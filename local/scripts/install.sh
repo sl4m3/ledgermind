@@ -5,24 +5,39 @@ set -eu
 # to the signed installer binary.  GitHub HTTPS is the initial trust anchor.
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64|Linux:amd64) asset="ledgermind-installer-linux-x86_64" ;;
-  Linux:aarch64|Linux:arm64) asset="ledgermind-installer-linux-aarch64" ;;
+  Linux:aarch64|Linux:arm64)
+    printf '%s\n' "The LedgerMind Local installer is published for Linux x86_64 only (glibc 2.34+). Linux on ARM (aarch64) is not available yet: https://github.com/sl4m3/ledgermind/blob/main/local/docs/platform-support.md" >&2
+    exit 3
+    ;;
   *)
-    printf '%s\n' "LedgerMind supports Linux x86_64 and Linux aarch64 only" >&2
+    printf '%s\n' "The LedgerMind Local installer is published for Linux x86_64 only (glibc 2.34+). macOS, Windows and Linux on ARM are not available yet: https://github.com/sl4m3/ledgermind/blob/main/local/docs/platform-support.md" >&2
     exit 3
     ;;
 esac
 
 base_url=${LEDGERMIND_RELEASE_BASE_URL:-https://github.com/sl4m3/ledgermind/releases/latest/download}
-destination=${TMPDIR:-/tmp}/"$asset.$$"
+# A fresh mktemp directory keeps the download path unpredictable, so another
+# local user cannot pre-create or replace the installer file.
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ledgermind-install.XXXXXX") || {
+  printf '%s\n' "cannot create a temporary directory under ${TMPDIR:-/tmp}" >&2
+  exit 6
+}
+destination="$tmp_dir/$asset"
 download_pid=
 total_bytes=0
 cleanup() {
   if [ -n "$download_pid" ]; then
     kill "$download_pid" 2>/dev/null || true
   fi
-  rm -f "$destination"
+  if [ -n "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Signals exit explicitly so the script does not continue after Ctrl-C; the
+# EXIT trap then removes the temporary directory.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 download_with_status() {
   "$@" &
@@ -124,17 +139,25 @@ for arg in "$@"; do
   prev_arg="$arg"
 done
 
+# The installer runs as a child instead of replacing this shell, so the EXIT
+# trap still removes the temporary directory. Its exit status is passed on.
 if [ "$needs_tty" -eq 1 ] && [ ! -t 0 ]; then
   if (exec </dev/tty) 2>/dev/null; then
-    exec "$destination" "$@" </dev/tty
+    status=0
+    "$destination" "$@" </dev/tty || status=$?
+    exit "$status"
   fi
   if [ "$force_cli" -eq 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -z "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ]; then
     : "${LEDGERMIND_INSTALLER_UI:=web}"
     export LEDGERMIND_INSTALLER_UI
-    exec "$destination" "$@"
+    status=0
+    "$destination" "$@" || status=$?
+    exit "$status"
   fi
   printf '%s\n' "an interactive terminal is required; use --web, or --non-interactive with --config for piped installs" >&2
   exit 4
 fi
 
-exec "$destination" "$@"
+status=0
+"$destination" "$@" || status=$?
+exit "$status"

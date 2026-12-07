@@ -15,8 +15,9 @@ curl -fsSL https://github.com/sl4m3/ledgermind/releases/latest/download/install.
 This URL is stable and does not change with the two-repository reorganization.
 The bootstrap script selects the platform, downloads the signed installer for
 the current architecture from `releases/latest/download`, and hands the
-installation to it. Supported hosts: Linux x86_64 (5.3.0 publishes x86_64 only;
-the aarch64 package is not part of this release).
+installation to it. Supported host: Linux x86_64 with glibc 2.34+. Builds are
+published for Linux x86_64 only; macOS, Windows and Linux on ARM are not
+available yet, and the bootstrap script stops on them before any download.
 
 ## Updating & Rollback
 
@@ -53,7 +54,10 @@ curl -fsSLO "$base/ledgermind-installer-linux-x86_64.json"
 
 Signed sizes, hashes and signatures are published in the release assets
 (`install-manifest.json`, `install-manifest.sig`, `ledgermind-release.pub`).
-Checksums recorded by this repository live under `checksums/`.
+Checksums recorded by this repository live under `checksums/`: for example
+`checksums/5.3.0.sha256` lists every asset of that release in `sha256sum` format;
+with all assets downloaded into one directory, `sha256sum -c 5.3.0.sha256` checks
+them.
 
 ## Dependency delivery (binary, reproducible per release)
 

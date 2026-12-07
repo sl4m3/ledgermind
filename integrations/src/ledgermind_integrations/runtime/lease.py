@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -19,10 +20,15 @@ from .client import (
     LedgerMindResponseError,
     LedgerMindUnauthorizedError,
 )
+from .platform import detached_popen_kwargs
 
 logger = logging.getLogger(__name__)
 
 RUNTIME_BOOTSTRAP_TIMEOUT_SECONDS = 45.0
+
+
+class RuntimeBootstrapPendingError(RuntimeError):
+    """The runtime is still starting in the background because a hook budget ran out."""
 
 
 @dataclass(slots=True)
@@ -48,7 +54,9 @@ class RuntimeLease:
         ttl_seconds: float | None = None,
         start_heartbeat: bool = True,
         prefer_bootstrap: bool = False,
+        deadline: float | None = None,
     ) -> RuntimeLease:
+        """Acquire a lease. *deadline* is a ``time.monotonic()`` instant a hook must not pass."""
         if prefer_bootstrap:
             response = _bootstrap_runtime(
                 client,
@@ -56,13 +64,14 @@ class RuntimeLease:
                 session_id=session_id,
                 command=bootstrap_command,
                 ttl_seconds=ttl_seconds,
+                deadline=deadline,
             )
         else:
             try:
                 response = client.runtime_acquire(
-                client=client_id,
-                session_id=session_id,
-                ttl_seconds=ttl_seconds,
+                    client=client_id,
+                    session_id=session_id,
+                    ttl_seconds=ttl_seconds,
                 )
             except (
                 LedgerMindNetworkError,
@@ -76,6 +85,7 @@ class RuntimeLease:
                     session_id=session_id,
                     command=bootstrap_command,
                     ttl_seconds=ttl_seconds,
+                    deadline=deadline,
                 )
         lease_id = response.get("lease_id")
         if not isinstance(lease_id, str) or not lease_id:
@@ -85,6 +95,7 @@ class RuntimeLease:
                 session_id=session_id,
                 command=bootstrap_command,
                 ttl_seconds=ttl_seconds,
+                deadline=deadline,
             )
             lease_id = response.get("lease_id")
             if not isinstance(lease_id, str) or not lease_id:
@@ -105,10 +116,16 @@ class RuntimeLease:
         )
         self._thread.start()
 
-    def release(self) -> None:
+    def release(self, *, deadline: float | None = None) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.heartbeat_seconds + 1.0)
+            # A hook passes its deadline, so an in-flight heartbeat cannot hold it past the budget.
+            wait = (
+                self.heartbeat_seconds + 1.0
+                if deadline is None
+                else max(deadline - time.monotonic(), 0.0)
+            )
+            self._thread.join(timeout=wait)
         self._thread = None
         try:
             self.client.runtime_release(self.lease_id)
@@ -123,7 +140,13 @@ class RuntimeLease:
                 logger.debug("runtime lease heartbeat failed: %s", type(exc).__name__)
 
 
-__all__ = ["RuntimeLease"]
+__all__ = ["RuntimeBootstrapPendingError", "RuntimeLease"]
+
+
+def _bootstrap_failed_message(parts: Sequence[str]) -> str:
+    # Reuse the configured command so the hint names the CLI that actually ran.
+    status_command = shlex.join([*parts, "runtime", "status"])
+    return f"LedgerMind runtime bootstrap failed; run `{status_command}` to see the log path"
 
 
 def _bootstrap_runtime(
@@ -133,6 +156,7 @@ def _bootstrap_runtime(
     session_id: str,
     command: str | Sequence[str] | None,
     ttl_seconds: float | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
     if command is None:
         raise RuntimeError("LedgerMind runtime is unavailable")
@@ -153,20 +177,11 @@ def _bootstrap_runtime(
         if ttl_seconds is not None:
             arguments.extend(("--ttl-seconds", str(float(ttl_seconds))))
         arguments.append("--json")
-        completed = subprocess.run(
-            arguments,
-            capture_output=True,
-            text=True,
-            # A cold secure-runtime start verifies the signed Core and waits
-            # for Local readiness.  Killing the supervisor after the normal
-            # HTTP request timeout leaves its detached child untracked.
-            timeout=max(client.timeout, RUNTIME_BOOTSTRAP_TIMEOUT_SECONDS),
-            check=False,
-        )
+        completed = _run_bootstrap(client, arguments, deadline=deadline)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("LedgerMind runtime bootstrap failed") from exc
+        raise RuntimeError(_bootstrap_failed_message(parts)) from exc
     if completed.returncode != 0:
-        raise RuntimeError("LedgerMind runtime bootstrap failed")
+        raise RuntimeError(_bootstrap_failed_message(parts))
     try:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
@@ -180,16 +195,14 @@ def _bootstrap_runtime(
     def rollback() -> None:
         if not isinstance(lease_id, str) or not lease_id:
             return
+        release = [*parts, "runtime", "release", "--lease-id", lease_id, "--json"]
+        if deadline is not None:
+            # A hook never waits for a release: the lease TTL is the fallback.
+            _launch_detached(release)
+            return
         try:
             subprocess.run(
-                [
-                    *parts,
-                    "runtime",
-                    "release",
-                    "--lease-id",
-                    lease_id,
-                    "--json",
-                ],
+                release,
                 capture_output=True,
                 text=True,
                 timeout=max(client.timeout, 5.0),
@@ -201,21 +214,87 @@ def _bootstrap_runtime(
     endpoint = result.get("endpoint")
     if isinstance(endpoint, str) and endpoint:
         client.endpoint = endpoint.rstrip("/")
-        deadline = time.monotonic() + max(client.timeout, 5.0)
+        ready_until = time.monotonic() + max(client.timeout, 5.0)
+        if deadline is not None:
+            ready_until = min(ready_until, deadline)
         ready = False
-        while time.monotonic() < deadline:
-            try:
-                client.health_live()
-                ready = True
-                break
-            except (
-                LedgerMindNetworkError,
-                LedgerMindResponseError,
-                LedgerMindPermanentError,
-                LedgerMindUnauthorizedError,
-            ):
-                time.sleep(0.1)
+        base_timeout = client.timeout
+        try:
+            while time.monotonic() < ready_until:
+                if deadline is not None:
+                    # A probe waits no longer than the budget left, not the full request timeout.
+                    client.timeout = max(min(base_timeout, deadline - time.monotonic()), 0.1)
+                try:
+                    client.health_live()
+                    ready = True
+                    break
+                except (
+                    LedgerMindNetworkError,
+                    LedgerMindResponseError,
+                    LedgerMindPermanentError,
+                    LedgerMindUnauthorizedError,
+                ):
+                    time.sleep(0.1)
+        finally:
+            client.timeout = base_timeout
         if not ready:
             rollback()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeBootstrapPendingError(
+                    "LedgerMind runtime is still starting in the background"
+                )
             raise RuntimeError("LedgerMind runtime did not become ready")
     return dict(result)
+
+
+def _run_bootstrap(
+    client: LedgerMindClient, arguments: list[str], *, deadline: float | None
+) -> subprocess.CompletedProcess[str]:
+    if deadline is None:
+        # A cold secure-runtime start verifies the signed Core and waits
+        # for Local readiness.  Killing the supervisor after the normal
+        # HTTP request timeout leaves its detached child untracked.
+        return subprocess.run(
+            arguments,
+            capture_output=True,
+            text=True,
+            timeout=max(client.timeout, RUNTIME_BOOTSTRAP_TIMEOUT_SECONDS),
+            check=False,
+        )
+    # Inside a hook budget the start is waited for only until the deadline and never
+    # killed. Anonymous files, not pipes, keep the child writing after the hook returns.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            **detached_popen_kwargs(),
+        )
+        try:
+            returncode = process.wait(timeout=max(deadline - time.monotonic(), 0.0))
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeBootstrapPendingError(
+                "LedgerMind runtime is still starting in the background"
+            ) from exc
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(
+            arguments,
+            returncode,
+            stdout=stdout.read().decode("utf-8", errors="replace"),
+            stderr=stderr.read().decode("utf-8", errors="replace"),
+        )
+
+
+def _launch_detached(arguments: list[str]) -> None:
+    try:
+        subprocess.Popen(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **detached_popen_kwargs(),
+        )
+    except OSError:
+        logger.debug("runtime bootstrap lease rollback failed")

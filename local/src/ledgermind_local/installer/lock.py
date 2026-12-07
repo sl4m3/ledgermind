@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -39,10 +38,10 @@ class InstallerLock:
                 raise TransactionError(
                     f"another LedgerMind operation holds {self.path}"
                 )
+            # The lock file is only a lock target and its content is never read.
+            # Do not write through a second handle: on Windows the byte-range
+            # lock held by the first handle rejects writes from other handles.
             set_private_file_mode(self.path)
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(f"pid={os.getpid()}\n")
-                handle.flush()
             self._stack = stack
             return self
         except TransactionError:
@@ -72,9 +71,6 @@ def update_lock(path: str | Path) -> Iterator[Path]:
                 f"another runtime update is already in progress ({lock_path})"
             )
         set_private_file_mode(lock_path)
-        with lock_path.open("w", encoding="utf-8") as handle:
-            handle.write(f"pid={os.getpid()}\n")
-            handle.flush()
         yield lock_path
 
 

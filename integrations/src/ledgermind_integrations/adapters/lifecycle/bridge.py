@@ -8,8 +8,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,9 @@ from uuid import uuid4
 from ledgermind_protocol import build_resolution_extension
 from ledgermind_protocol.validation import RawRoundValidationError
 
+from ...host_hook_timeouts import hook_budget_seconds
 from ...runtime.client import LedgerMindClient, LedgerMindClientError
+from ...runtime.defaults import DEFAULT_PLAN_REQUIRED_RETRY_SECONDS
 from ...runtime.delivery import DeliveryWorker, RoundSubmitter
 from ...runtime.endpoint import resolve_runtime_endpoint, runtime_state_running
 from ...runtime.lease import RuntimeLease
@@ -300,15 +302,87 @@ def _safe(value: str) -> str:
     return cleaned[:160] or "anonymous"
 
 
+# Floor for a request timeout; LedgerMindClient applies the same minimum.
+_MIN_REQUEST_TIMEOUT_SECONDS = 0.1
+_SESSION_LOCK_POLL_SECONDS = 0.05
+
+
+class _BudgetExhausted(RuntimeError):
+    """The hook's time budget is spent, so optional work is skipped rather than started."""
+
+
+def _hook_deadline(config: LifecycleConfig, event: str) -> float | None:
+    """Monotonic instant by which *event* must return, or None when its host budget is unknown."""
+    budget = hook_budget_seconds(config.target, event)
+    return None if budget is None else time.monotonic() + budget
+
+
+def _budget_open(deadline: float | None) -> bool:
+    return deadline is None or time.monotonic() < deadline
+
+
+def _require_budget(deadline: float | None) -> None:
+    if not _budget_open(deadline):
+        raise _BudgetExhausted("the hook time budget is spent")
+
+
+def _request_timeout(config: LifecycleConfig, deadline: float | None) -> float:
+    """The configured request timeout, cut to the part of the hook budget that is left."""
+    if deadline is None:
+        return config.request_timeout_seconds
+    left = deadline - time.monotonic()
+    return max(min(config.request_timeout_seconds, left), _MIN_REQUEST_TIMEOUT_SECONDS)
+
+
+def _bind_timeout(
+    client: LedgerMindClient, config: LifecycleConfig, deadline: float | None
+) -> LedgerMindClient:
+    """Give *client* the timeout that fits the budget left now, right before a request."""
+    if deadline is not None:
+        client.timeout = _request_timeout(config, deadline)
+    return client
+
+
+def _round_admission(config: LifecycleConfig, deadline: float | None) -> Callable[[], bool] | None:
+    """A delivery round starts only while a whole request timeout is left in the budget."""
+    if deadline is None:
+        return None
+    limit = deadline
+
+    def admit() -> bool:
+        return limit - time.monotonic() >= config.request_timeout_seconds
+
+    return admit
+
+
 @contextmanager
-def _locked_state(config: LifecycleConfig, session_id: str) -> Iterator[dict[str, Any]]:
+def _session_lock(path: Path, deadline: float | None) -> Iterator[None]:
+    """Hold the session file lock. With a deadline, wait only until it and raise TimeoutError."""
+    if deadline is None:
+        with file_lock(path):
+            yield
+        return
+    while True:
+        with file_lock(path, blocking=False) as acquired:
+            if acquired:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("session state stayed locked past the hook budget")
+        time.sleep(_SESSION_LOCK_POLL_SECONDS)
+
+
+@contextmanager
+def _locked_state(
+    config: LifecycleConfig, session_id: str, *, deadline: float | None = None
+) -> Iterator[dict[str, Any]]:
     root = _state_root(config)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     set_private_dir_mode(root)
     stem = _safe(session_id)
     lock_path = root / f"{stem}.lock"
     state_path = root / f"{stem}.json"
-    with file_lock(lock_path):
+    with _session_lock(lock_path, deadline):
         try:
             payload = json.loads(state_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, json.JSONDecodeError):
@@ -340,7 +414,11 @@ def _client(config: LifecycleConfig) -> LedgerMindClient:
 
 @contextmanager
 def _locked_capture_state(
-    config: LifecycleConfig, session_id: str, payload: Mapping[str, Any]
+    config: LifecycleConfig,
+    session_id: str,
+    payload: Mapping[str, Any],
+    *,
+    deadline: float | None = None,
 ) -> Iterator[dict[str, Any]]:
     # Codex supplies a stable turn_id on prompt, tools and Stop. Async hooks
     # may finish after the next prompt, so session-only capture is insufficient.
@@ -349,7 +427,7 @@ def _locked_capture_state(
     if config.target == "codex" and isinstance(turn_id, str) and turn_id:
         digest = hashlib.sha256(turn_id.encode()).hexdigest()[:24]
         key = f"{_safe(session_id)[:120]}-turn-{digest}"
-    with _locked_state(config, key) as state:
+    with _locked_state(config, key, deadline=deadline) as state:
         if key != session_id:
             state.setdefault("host_turn_id", turn_id)
         yield state
@@ -410,8 +488,10 @@ def _prefer_runtime_bootstrap(config: LifecycleConfig) -> bool:
 
 
 @contextmanager
-def _leased_client(config: LifecycleConfig, session_id: str) -> Iterator[LedgerMindClient]:
-    client = _client(config)
+def _leased_client(
+    config: LifecycleConfig, session_id: str, *, deadline: float | None = None
+) -> Iterator[LedgerMindClient]:
+    client = _bind_timeout(_client(config), config, deadline)
     if config.managed_runtime:
         yield client
         return
@@ -422,22 +502,29 @@ def _leased_client(config: LifecycleConfig, session_id: str) -> Iterator[LedgerM
         heartbeat_seconds=config.heartbeat_seconds,
         bootstrap_command=config.runtime_command,
         prefer_bootstrap=_prefer_runtime_bootstrap(config),
+        deadline=deadline,
     )
     try:
         yield client
     finally:
-        lease.release()
+        # Releasing is cleanup: it gets whatever budget is left, but it is still a request.
+        _bind_timeout(client, config, deadline)
+        lease.release(deadline=deadline)
 
 
 def _session_client(
-    config: LifecycleConfig, session_id: str, turn_id: str | None = None
+    config: LifecycleConfig,
+    session_id: str,
+    turn_id: str | None = None,
+    *,
+    deadline: float | None = None,
 ) -> LedgerMindClient:
     """Acquire or refresh the durable lease that spans one complete agent turn."""
 
-    client = _client(config)
     if config.managed_runtime or config.model_residency_mode != "session":
-        return client
-    with _locked_state(config, session_id) as state:
+        return _client(config)
+    with _locked_state(config, session_id, deadline=deadline) as state:
+        client = _bind_timeout(_client(config), config, deadline)
         lease_id = _text(state.get("runtime_lease_id"))
         if lease_id:
             try:
@@ -447,6 +534,7 @@ def _session_client(
                 return client
             except (LedgerMindClientError, OSError, RuntimeError, ValueError):
                 state.pop("runtime_lease_id", None)
+        _require_budget(deadline)
         lease = RuntimeLease.acquire(
             client,
             client_id=config.target,
@@ -456,6 +544,7 @@ def _session_client(
             ttl_seconds=config.session_safety_ttl_seconds,
             start_heartbeat=False,
             prefer_bootstrap=_prefer_runtime_bootstrap(config),
+            deadline=deadline,
         )
         state["runtime_lease_id"] = lease.lease_id
         if turn_id:
@@ -463,21 +552,40 @@ def _session_client(
     return client
 
 
-def _refresh_session_lease(config: LifecycleConfig, session_id: str) -> None:
+def _refresh_session_lease(
+    config: LifecycleConfig, session_id: str, *, deadline: float | None = None
+) -> None:
+    """Heartbeat a lease that a prompt hook already acquired.
+
+    A tool hook never acquires or bootstraps a runtime. A lease that is missing or whose
+    heartbeat fails is dropped from state, and the next prompt hook acquires it again.
+    """
+
     if config.managed_runtime or config.model_residency_mode != "session":
         return
     try:
-        _session_client(config, session_id)
+        with _locked_state(config, session_id, deadline=deadline) as state:
+            lease_id = _text(state.get("runtime_lease_id"))
+            if not lease_id:
+                return
+            _require_budget(deadline)
+            try:
+                _bind_timeout(_client(config), config, deadline).runtime_heartbeat(lease_id)
+            except (LedgerMindClientError, OSError, RuntimeError, ValueError):
+                state.pop("runtime_lease_id", None)
     except (LedgerMindClientError, OSError, RuntimeError, ValueError):
-        # Tool capture must remain independent of runtime availability.
+        # Tool capture must remain independent of runtime availability. A session lock that
+        # stays busy past the budget (TimeoutError) or a spent budget only skips this heartbeat.
         return
 
 
-def _release_session_lease(config: LifecycleConfig, lease_id: str) -> None:
+def _release_session_lease(
+    config: LifecycleConfig, lease_id: str, *, deadline: float | None = None
+) -> None:
     if not lease_id or config.managed_runtime or config.model_residency_mode != "session":
         return
     try:
-        _client(config).runtime_release(lease_id)
+        _bind_timeout(_client(config), config, deadline).runtime_release(lease_id)
     except (LedgerMindClientError, OSError, RuntimeError, ValueError):
         # The safety TTL remains the crash-recovery path.
         return
@@ -748,16 +856,28 @@ def _delivery_worker(
     )
 
 
-def _deliver_ready(config: LifecycleConfig, session_id: str) -> None:
-    """Best-effort delivery performed only after lifecycle state is durable."""
+def _deliver_ready(
+    config: LifecycleConfig, session_id: str, *, deadline: float | None = None
+) -> None:
+    """Best-effort delivery performed only after lifecycle state is durable.
+
+    With a hook deadline a round starts only while a whole request timeout is left. The rounds
+    that do not fit stay in the spool for the background worker or the next Stop.
+    """
 
     spool = _spool(config)
+    admit = _round_admission(config, deadline)
     try:
-        if config.model_residency_mode == "session":
-            _delivery_worker(config, spool, _client(config)).run_once(limit=10)
-        else:
-            with _leased_client(config, session_id) as client:
-                _delivery_worker(config, spool, client).run_once(limit=10)
+        # Delivery is a drain like any other: it claims from the queue under the transition
+        # lock, and a busy queue is left to the drain that holds it.
+        with spool.transition_lock() as acquired:
+            if acquired:
+                if config.model_residency_mode == "session":
+                    client = _bind_timeout(_client(config), config, deadline)
+                    _delivery_worker(config, spool, client).run_once(limit=10, may_start=admit)
+                else:
+                    with _leased_client(config, session_id, deadline=deadline) as client:
+                        _delivery_worker(config, spool, client).run_once(limit=10, may_start=admit)
         if spool.stats().ready_delivery:
             spool.note_delivery_failure("delivery_pending_retry")
         else:
@@ -774,19 +894,20 @@ def drain_ready(config: LifecycleConfig, *, max_seconds: float | None = None) ->
 
     spool = _spool(config)
     spool.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = spool.root / "delivery-worker.lock"
     delivered = 0
-    with file_lock(lock_path, blocking=False) as acquired:
+    # The spool's shared transition lock. A drain that finds it busy skips its pass:
+    # the drain that holds it works through the same queue.
+    with spool.transition_lock() as acquired:
         if not acquired:
             return 0
         # Return deferred retryable permanent failures back to ready/ so a fixed
         # key/limit/payload is retried on the next drain instead of waiting for a
-        # process restart. This MUST run under delivery-worker.lock: concurrent
-        # drain subprocesses (one per Stop) would otherwise race the same queue.
-        # migrate_spool is TTL-aware and never steals a live in-flight record.
-        # A single corrupt record or a glob->claim race must not abort the drain;
-        # pop_ready itself survives losing the claim race without quarantining
-        # the winner's live record.
+        # process restart. Migration and every claim transition below run under the
+        # transition lock, so concurrent drain subprocesses (one per Stop) never touch
+        # the queue at the same time. migrate_spool is TTL-aware and never returns a
+        # claim that has not expired. A corrupt record is skipped, and a record that
+        # cannot be claimed stays where it is for the next drain, so neither aborts
+        # the drain.
         try:
             migrate_spool(spool)
         except (SpoolMigrationError, OSError):
@@ -817,10 +938,20 @@ def drain_ready(config: LifecycleConfig, *, max_seconds: float | None = None) ->
     return delivered
 
 
+def _plan_required_paused(spool: FileSpool) -> bool:
+    # Same window as DeliveryWorker.plan_required_paused; the bridge keeps the default.
+    since = spool.plan_required_since()
+    return since is not None and time.time() < since + DEFAULT_PLAN_REQUIRED_RETRY_SECONDS
+
+
 def _launch_delivery_drain(config: LifecycleConfig) -> None:
     if not config.config_file or not (
         _spool(config).stats().ready_delivery or pending_captures(config)
     ):
+        return
+    if _plan_required_paused(_spool(config)):
+        # A drain started now would exit at once: DeliveryWorker.run_once sends nothing
+        # while the pause holds. The first hook after the pause starts it again.
         return
     # Installed hooks have an absolute, trusted runtime command. Avoid
     # background children from ad-hoc or test configurations.
@@ -1020,6 +1151,8 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
     if not config.enabled:
         return {}
     session_id = _session_id(payload)
+    # The host kills a hook at its own timeout; this is the instant the hook must return by.
+    deadline = _hook_deadline(config, event)
     normalized = event.lower().replace("_", "").replace("-", "")
     if normalized in {"sessionstart", "agentspawn", "taskstart"}:
         if payload.get("source") == "clear":
@@ -1101,7 +1234,11 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
             recall_context["query_context"] = task_description.strip()
         try:
             if config.model_residency_mode == "session":
-                client = _session_client(config, session_id, _text(payload.get("turn_id")) or None)
+                client = _session_client(
+                    config, session_id, _text(payload.get("turn_id")) or None, deadline=deadline
+                )
+                _require_budget(deadline)
+                _bind_timeout(client, config, deadline)
                 response = client.retrieve_context(
                     memory_space_id=config.memory_space_id,
                     query=prompt,
@@ -1112,7 +1249,9 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     **recall_context,
                 )
             else:
-                with _leased_client(config, session_id) as client:
+                with _leased_client(config, session_id, deadline=deadline) as client:
+                    _require_budget(deadline)
+                    _bind_timeout(client, config, deadline)
                     response = client.retrieve_context(
                         memory_space_id=config.memory_space_id,
                         query=prompt,
@@ -1152,8 +1291,10 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                         config, session_id, retrieval_id, [str(value) for value in delivered_ids]
                     )
                 try:
-                    report_event = getattr(_client(config), "report_injection_event", None)
-                    if callable(report_event):
+                    report_client = _bind_timeout(_client(config), config, deadline)
+                    report_event = getattr(report_client, "report_injection_event", None)
+                    # Telemetry is skipped, not waited for, once the budget is spent.
+                    if callable(report_event) and _budget_open(deadline):
                         report_event(
                             event_id=hashlib.sha256(
                                 f"{config.target}:{config.memory_space_id}:{session_id}:{retrieval_id}".encode()
@@ -1186,9 +1327,11 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         "prewritecode",
         "premcptooluse",
     }:
-        _refresh_session_lease(config, session_id)
+        _refresh_session_lease(config, session_id, deadline=deadline)
         pending_context = ""
-        with _locked_capture_state(config, session_id, payload) as state:
+        # A session lock still busy at the budget's end skips this tool event, not the turn.
+        capture = _locked_capture_state(config, session_id, payload, deadline=deadline)
+        with suppress(TimeoutError), capture as state:
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
             name, arguments, call_id = _tool(payload, normalized)
@@ -1218,8 +1361,9 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         "postwritecode",
         "postmcptooluse",
     }:
-        _refresh_session_lease(config, session_id)
-        with _locked_capture_state(config, session_id, payload) as state:
+        _refresh_session_lease(config, session_id, deadline=deadline)
+        capture = _locked_capture_state(config, session_id, payload, deadline=deadline)
+        with suppress(TimeoutError), capture as state:
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
             name, _arguments, call_id = _tool(payload, normalized)
@@ -1309,9 +1453,9 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         # the durable local handoff; a normal background Stop performs delivery.
         if enqueued:
             if normalized != "sessionend" and not (config.target == "codex" and config.config_file):
-                _deliver_ready(config, session_id)
+                _deliver_ready(config, session_id, deadline=deadline)
             _launch_delivery_drain(config)
-        _release_session_lease(config, runtime_lease_id)
+        _release_session_lease(config, runtime_lease_id, deadline=deadline)
         return {}
     return {}
 

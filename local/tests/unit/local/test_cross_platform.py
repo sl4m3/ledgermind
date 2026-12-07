@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ from ledgermind_local import platform as lm_platform
 from ledgermind_local.core_gateway import sandbox, windows_sandbox
 from ledgermind_local.installer import hardware, preflight
 from ledgermind_local.installer import paths as installer_paths_mod
+from ledgermind_local.installer.errors import UnsupportedPlatformError
 from ledgermind_local.installer.models import (
     EmbeddingApiConfig,
     EmbeddingConfig,
@@ -31,7 +33,6 @@ from ledgermind_local.installer.targets.lifecycle import SPECS, LifecycleTargetA
 def test_current_platform_id_across_oses() -> None:
     cases = [
         ("Linux", "x86_64", "linux-x86_64"),
-        ("Linux", "aarch64", "linux-aarch64"),
         ("Darwin", "arm64", "darwin-arm64"),
         ("Darwin", "x86_64", "darwin-x86_64"),
         ("Windows", "AMD64", "windows-x86_64"),
@@ -45,6 +46,43 @@ def test_current_platform_id_across_oses() -> None:
         ):
             assert lm_platform.current_platform_id() == expected
             assert preflight.platform_id() == expected
+
+
+@pytest.mark.parametrize("machine", ["aarch64", "arm64"])
+def test_linux_aarch64_is_refused_with_a_clear_message(machine: str) -> None:
+    with (
+        mock.patch.object(lm_platform.std_platform, "system", return_value="Linux"),
+        mock.patch.object(lm_platform.std_platform, "machine", return_value=machine),
+    ):
+        with pytest.raises(ValueError, match="published for Linux x86_64 only"):
+            lm_platform.current_platform_id()
+        with pytest.raises(
+            UnsupportedPlatformError, match="published for Linux x86_64 only"
+        ):
+            preflight.platform_id()
+
+
+def test_update_check_refuses_linux_aarch64_before_any_release_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    update_module = importlib.import_module(
+        "ledgermind_local.installer.operations.update"
+    )
+    monkeypatch.setattr(lm_platform.std_platform, "system", lambda: "Linux")
+    monkeypatch.setattr(lm_platform.std_platform, "machine", lambda: "aarch64")
+    # The fetched manifest is a placeholder: the platform check must refuse
+    # before the update reads any platform record from it.
+    placeholder = (tmp_path / "manifest.json", tmp_path / "sig", object())
+    monkeypatch.setattr(
+        update_module, "fetch_manifest", lambda *_args, **_kwargs: placeholder
+    )
+    paths = installer_paths_mod.InstallerPaths(home_override=tmp_path / "home")
+
+    with pytest.raises(
+        UnsupportedPlatformError, match="published for Linux x86_64 only"
+    ):
+        update_module.check_update(paths=paths, public_key=b"\x00" * 32)
+    assert not paths.current_link.exists()
 
 
 def test_file_lock_and_is_file_lock_held_across_processes(tmp_path: Path) -> None:
@@ -287,6 +325,70 @@ def test_macos_keychain_secret_store() -> None:
             "find-generic-password",
             "-s",
         ]
+
+
+def test_macos_keychain_put_passes_secret_on_stdin_not_argv() -> None:
+    store = secret_service.SecretServiceStore()
+    secret = "s3cr3t value & $HOME 'quoted'"
+    with (
+        mock.patch.object(secret_service, "IS_MACOS", True),
+        mock.patch.object(
+            secret_service.shutil, "which", return_value="/usr/bin/security"
+        ),
+        mock.patch.object(
+            secret_service.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ) as run_mock,
+    ):
+        store.put("api-key", secret)
+
+    argv = run_mock.call_args.args[0]
+    assert argv == ["security", "-i"]
+    assert all(secret not in part for part in argv)
+    assert run_mock.call_args.kwargs["input"] == (
+        f'add-generic-password -U -s "ledgermind" -a "api-key" -w "{secret}"\n'
+    )
+
+
+def test_macos_keychain_put_reports_nonzero_status_without_secret() -> None:
+    store = secret_service.SecretServiceStore()
+    secret = "failing-SECRET-value"
+    with (
+        mock.patch.object(secret_service, "IS_MACOS", True),
+        mock.patch.object(
+            secret_service.shutil, "which", return_value="/usr/bin/security"
+        ),
+        mock.patch.object(
+            secret_service.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=1, stdout="", stderr=""),
+        ),
+        pytest.raises(RuntimeError, match="status 1") as exc_info,
+    ):
+        store.put("api-key", secret)
+
+    assert secret not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("unsafe", ['pa"ss', "pa\\ss", "pa\nss", "pa\rss", "pa\x00ss"])
+def test_macos_keychain_put_rejects_unsafe_secret_without_running_security(
+    unsafe: str,
+) -> None:
+    store = secret_service.SecretServiceStore()
+    secret = f"front{unsafe}SECRET-tail"
+    with (
+        mock.patch.object(secret_service, "IS_MACOS", True),
+        mock.patch.object(
+            secret_service.shutil, "which", return_value="/usr/bin/security"
+        ),
+        mock.patch.object(secret_service.subprocess, "run") as run_mock,
+        pytest.raises(ValueError, match="secret contains") as exc_info,
+    ):
+        store.put("api-key", secret)
+
+    run_mock.assert_not_called()
+    assert "SECRET" not in str(exc_info.value)
 
 
 def test_core_supervisor_windows_pipe_thread_real_ipc_timeout_and_crash(

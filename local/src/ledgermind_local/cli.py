@@ -63,8 +63,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="LedgerMind local service")
     parser.add_argument(
         "--home",
-        default="~/.ledgermind/local",
-        help="Path to local data directory",
+        default=None,
+        help=(
+            "Path to local data directory (default: the directory of the "
+            "installed service)"
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -357,6 +360,47 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+LEGACY_LOCAL_HOME = "~/.ledgermind/local"
+
+
+def _installed_local_home() -> Path:
+    """Return the Local directory that the installed service runs from."""
+
+    from ledgermind_local.installer.paths import InstallerPaths
+
+    return InstallerPaths().data_dir / "local"
+
+
+def _default_local_home() -> Path:
+    """Return the Local directory for commands run without ``--home``.
+
+    The installer starts the service from ``<data_dir>/local``, so commands
+    must address the same directory: a token rotated anywhere else never
+    reaches the running service.  The pre-installer ``~/.ledgermind/local`` is
+    used only when no installation exists and that directory is present.
+    """
+
+    installed = _installed_local_home()
+    if (installed / "config.json").is_file() or (installed / "server.token").is_file():
+        return installed
+    legacy = Path(LEGACY_LOCAL_HOME).expanduser()
+    if legacy.is_dir():
+        print(
+            "warning: no installed LedgerMind service found; using legacy directory "
+            f"{legacy} (the installed service uses {installed}; pass --home to choose)",
+            file=sys.stderr,
+        )
+        return legacy
+    return installed
+
+
+def _local_home(args: argparse.Namespace) -> Path:
+    home = getattr(args, "home", None)
+    if home is not None:
+        return Path(home).expanduser()
+    return _default_local_home()
+
+
 def _command_init(args: argparse.Namespace) -> int:
     rotate_token = bool(args.rotate_token)
     force = bool(args.force)
@@ -364,7 +408,7 @@ def _command_init(args: argparse.Namespace) -> int:
         print("--rotate-token requires --force")
         return 2
 
-    home = Path(args.home).expanduser()
+    home = _local_home(args)
     config_path = ServicePaths(home=home).config_file
     semantic_language = getattr(args, "semantic_language", None)
     if (force or not config_path.exists()) and not semantic_language:
@@ -400,7 +444,7 @@ def _command_init(args: argparse.Namespace) -> int:
 def _open_profile_store(
     args: argparse.Namespace,
 ) -> tuple[ServicePaths, sqlite3.Connection, InferenceProfileStore]:
-    paths, config, _ = initialize_local_layout(home=Path(args.home).expanduser())
+    paths, config, _ = initialize_local_layout(home=_local_home(args))
     database_path = paths.resolve_rounds_database_path(config.rounds_database_path)
     connection = open_sqlite_connection(database_path)
     migrations.apply_migrations(connection)
@@ -546,7 +590,7 @@ def _command_inference_probe(args: argparse.Namespace) -> int:
 
 
 def _open_secret_store(args: argparse.Namespace) -> SecretStore:
-    paths, config, _ = initialize_local_layout(home=Path(args.home).expanduser())
+    paths, config, _ = initialize_local_layout(home=_local_home(args))
     return SecretStore(paths.resolve_home_path(config.inference_secrets_path))
 
 
@@ -648,7 +692,7 @@ def _remove_pid_file(pid_file: Path) -> None:
 
 def _command_status(args: argparse.Namespace) -> int:
     try:
-        paths = ServicePaths(home=Path(args.home).expanduser())
+        paths = ServicePaths(home=_local_home(args))
         database_exists = paths.rounds_database_file.exists()
         config_exists = paths.config_file.exists()
         token_exists = paths.token_file.exists()
@@ -671,7 +715,7 @@ def _command_status(args: argparse.Namespace) -> int:
 
 
 def _command_doctor(args: argparse.Namespace) -> int:
-    home = Path(args.home).expanduser()
+    home = _local_home(args)
     paths = ServicePaths(home=home)
     database = Path(
         args.database if args.database is not None else paths.rounds_database_file
@@ -702,7 +746,7 @@ def _command_doctor(args: argparse.Namespace) -> int:
 
 
 def _command_core_doctor(args: argparse.Namespace) -> int:
-    paths = ServicePaths(home=Path(args.home).expanduser())
+    paths = ServicePaths(home=_local_home(args))
     try:
         if not paths.config_file.is_file():
             raise FileNotFoundError("Local config is missing")
@@ -764,7 +808,7 @@ def _print_core_doctor_report(report: dict[str, Any]) -> None:
 def _command_rotate_token(args: argparse.Namespace) -> int:
     try:
         paths, _config, token = initialize_local_layout(
-            home=Path(args.home).expanduser(),
+            home=_local_home(args),
             force=False,
             rotate_token=True,
         )
@@ -773,6 +817,7 @@ def _command_rotate_token(args: argparse.Namespace) -> int:
         return 1
     print(f"token rotated for {paths.home}")
     print(f"token file: {paths.token_file}")
+    print("a running service uses the new token after its next restart")
     if not token:
         print("token is empty after rotation")
         return 1
@@ -782,7 +827,7 @@ def _command_rotate_token(args: argparse.Namespace) -> int:
 def _command_serve(args: argparse.Namespace) -> int:
     """Run the API through the single LocalRuntime composition owner."""
 
-    paths, config, token = initialize_local_layout(home=Path(args.home).expanduser())
+    paths, config, token = initialize_local_layout(home=_local_home(args))
     host = _coalesce_optional(args.host, config.bind_host)
     port = int(_coalesce_optional(args.port, config.bind_port))
     if not config.allow_remote_bind and host not in {"127.0.0.1", "localhost", "::1"}:
@@ -1003,9 +1048,7 @@ def _command_backup_create(args: argparse.Namespace) -> int:
 
     gateway: Any | None = None
     try:
-        paths, config, _token = initialize_local_layout(
-            home=Path(args.home).expanduser()
-        )
+        paths, config, _token = initialize_local_layout(home=_local_home(args))
         database_path = paths.resolve_rounds_database_path(config.rounds_database_path)
         with ServiceLock(paths.service_lock_file):
             connection = open_sqlite_connection(database_path)
@@ -1043,9 +1086,7 @@ def _command_backup_restore(args: argparse.Namespace) -> int:
     gateway: CoreGateway | None = None
     prepared: object | None = None
     try:
-        paths, config, _token = initialize_local_layout(
-            home=Path(args.home).expanduser()
-        )
+        paths, config, _token = initialize_local_layout(home=_local_home(args))
         target = Path(
             args.database
             if args.database is not None
@@ -1106,9 +1147,7 @@ def _command_maintenance_retention(args: argparse.Namespace) -> int:
     """Run a bounded retention pass under the same service lock as serve."""
 
     try:
-        paths, config, _token = initialize_local_layout(
-            home=Path(args.home).expanduser()
-        )
+        paths, config, _token = initialize_local_layout(home=_local_home(args))
         database_path = paths.resolve_rounds_database_path(config.rounds_database_path)
         with ServiceLock(paths.service_lock_file):
             connection = open_sqlite_connection(database_path)

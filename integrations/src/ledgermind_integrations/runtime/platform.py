@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -88,7 +89,9 @@ def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
         set_private_file_mode(path)
         fd = handle.fileno()
         acquired = False
-        if not IS_WINDOWS:
+        # sys.platform rather than IS_WINDOWS: mypy narrows only on sys.platform, so the msvcrt
+        # calls below are type-checked only when checking for Windows.
+        if sys.platform != "win32":
             mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 fcntl.flock(fd, mode)

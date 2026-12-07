@@ -37,8 +37,8 @@ doctor_mod = importlib.import_module("ledgermind_local.installer.operations.doct
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "legacy_5_0_5"
 PLACEHOLDER_HOME = "/fixture-home"
-# RuntimeSupervisor.status() appends a pid line to this lock on every call, whatever
-# the configuration; it is the only change allowed for doctor and status.
+# RuntimeSupervisor.status() takes this lock on every call, whatever the
+# configuration; it is the only change allowed for doctor and status.
 RUNTIME_LOCK = ".local/state/ledgermind/runtime.lock"
 
 

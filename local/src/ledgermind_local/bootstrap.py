@@ -185,6 +185,54 @@ def build_ingest_raw_round_handler(
     )
 
 
+_CORE_RETENTION_SWEEP_INTERVAL_SECONDS = 86_400.0
+_CORE_RETENTION_SWEEP_RETRY_SECONDS = 3_600.0
+
+
+class _RetentionWithCoreSweep:
+    """Local raw payload purge plus the light Core retention pass.
+
+    The first pass runs on the first worker iteration at Local startup, in the
+    background after readiness, and then once a day. A failed pass is retried
+    after an hour and never stops the Local purge. Time is the wall clock, like
+    the retention windows, so a suspended machine still gets its daily pass.
+    """
+
+    def __init__(
+        self,
+        purge: Any,
+        sweep: Callable[[], None],
+        *,
+        interval_seconds: float = _CORE_RETENTION_SWEEP_INTERVAL_SECONDS,
+        retry_seconds: float = _CORE_RETENTION_SWEEP_RETRY_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._purge = purge
+        self._sweep = sweep
+        self._interval_seconds = interval_seconds
+        self._retry_seconds = retry_seconds
+        self._clock = clock
+        self._next_sweep_at = clock()
+
+    def process_once(self, *args: Any, **kwargs: Any) -> Any:
+        result = self._purge.process_once(*args, **kwargs)
+        now = self._clock()
+        if now < self._next_sweep_at:
+            return result
+        try:
+            self._sweep()
+        except Exception as exc:  # noqa: BLE001 - the purge must go on
+            self._next_sweep_at = now + self._retry_seconds
+            # Never include exception text: it may carry payload fragments.
+            logger.warning(
+                "core round text sweep failed",
+                extra={"error_code": _safe_error_code(exc)},
+            )
+        else:
+            self._next_sweep_at = now + self._interval_seconds
+        return result
+
+
 @dataclass(slots=True)
 class _RuntimeWorkerHandle:
     """One worker, its guarded loop and its lifecycle state."""
@@ -1673,6 +1721,26 @@ class LocalRuntime:
             },
         }
 
+    def _run_core_retention_sweep(self) -> None:
+        """Run the light Core pass that erases round text past its window.
+
+        ``retention_only`` keeps this pass to retention: no object cards are
+        rebuilt and no embedding jobs are queued. Raises when the Core is
+        unavailable or the pass does not complete, so the worker retries later.
+        """
+
+        gateway = self.core_gateway
+        if gateway is None:
+            raise RuntimeError("Core gateway is unavailable")
+        result = gateway.run_control_maintenance(
+            RunControlMaintenanceCommand(
+                f"local-retention:{os.getpid()}:{uuid.uuid4()}",
+                retention_only=True,
+            )
+        )
+        if result.status != "completed":
+            raise RuntimeError("Core retention pass did not complete")
+
     def retry_failed_round_semantic(
         self,
         *,
@@ -1688,6 +1756,9 @@ class LocalRuntime:
         connection = self.connection_factory(self.database_path)
         try:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            # A round whose raw text the Local purge already erased cannot be
+            # replayed: the Core would receive a command without its text. Such
+            # commands stay rejected, are not requeued, and are only counted.
             rows = connection.execute(
                 """
                 SELECT command_id FROM core_commands
@@ -1696,6 +1767,12 @@ class LocalRuntime:
                       LIKE '%normalized%budget%'
                   AND (? IS NULL OR last_error_code = ?)
                   AND (? IS NULL OR memory_space_id = ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM raw_round_core_deliveries d
+                      JOIN raw_round_payloads p ON p.raw_round_id = d.raw_round_id
+                      WHERE d.command_id = core_commands.command_id
+                        AND p.deleted_at IS NOT NULL
+                  )
                 ORDER BY created_at, command_id LIMIT ?
                 """,
                 (
@@ -1707,6 +1784,25 @@ class LocalRuntime:
                 ),
             ).fetchall()
             command_ids = [str(row[0]) for row in rows]
+            skipped_erased_text = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) FROM core_commands
+                    WHERE status = 'rejected'
+                      AND LOWER(COALESCE(last_error_detail, ''))
+                          LIKE '%normalized%budget%'
+                      AND (? IS NULL OR last_error_code = ?)
+                      AND (? IS NULL OR memory_space_id = ?)
+                      AND EXISTS (
+                          SELECT 1 FROM raw_round_core_deliveries d
+                          JOIN raw_round_payloads p ON p.raw_round_id = d.raw_round_id
+                          WHERE d.command_id = core_commands.command_id
+                            AND p.deleted_at IS NOT NULL
+                      )
+                    """,
+                    (error_code, error_code, memory_space_id, memory_space_id),
+                ).fetchone()[0]
+            )
             for command_id in command_ids:
                 connection.execute(
                     """
@@ -1745,7 +1841,9 @@ class LocalRuntime:
             "error_code": error_code,
             "memory_space_id": memory_space_id,
             "requeued_normalization_commands": len(command_ids),
+            "skipped_erased_text": skipped_erased_text,
             "retried_failed_round_semantic": result.retried_failed_round_semantic,
+            "erased_failed_rounds": result.erased_failed_rounds,
         }
 
     def _recover_verified_provider_capability_failures(self) -> None:
@@ -1827,7 +1925,12 @@ class LocalRuntime:
         if factory is not None:
             return factory(self)
         if name == "retention":
-            return RawRoundRetentionWorker(self.database_path)
+            return _RetentionWithCoreSweep(
+                RawRoundRetentionWorker(self.database_path),
+                self._run_core_retention_sweep,
+                interval_seconds=_CORE_RETENTION_SWEEP_INTERVAL_SECONDS,
+                retry_seconds=_CORE_RETENTION_SWEEP_RETRY_SECONDS,
+            )
         if self.core_gateway is None:
             raise RuntimeError("Core gateway is unavailable")
         if name == "core_commands":

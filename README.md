@@ -89,7 +89,7 @@ LedgerMind ships as two separated products sharing the same protocol and agent i
 
 | | **LedgerMind Cloud** | **LedgerMind Local (`5.3.0`)** |
 |---|---|---|
-| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector (Linux, macOS, Windows) | Self-hosted next to your agents (Linux `x86_64` prebuilt `5.3.0` release; cross-platform source for Linux, macOS, Windows) |
+| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector (Linux, macOS, Windows) | Self-hosted next to your agents (Linux `x86_64` prebuilt `5.3.0` release only; macOS, Windows and Linux on ARM are not available yet) |
 | **Models & endpoints** | Managed by LedgerMind Cloud | Configured by you (OpenAI-compatible API or local embeddings / GPU reranker) |
 | **Root / Docker** | Not required | Not required (user XDG directories on Linux/macOS, `%APPDATA%`/`%LOCALAPPDATA%` on Windows; Docker is unsupported) |
 | **Best for** | Zero-setup hosted memory across workspaces | Full local control over models, keys, storage, and retention |
@@ -112,11 +112,11 @@ curl -fsSL https://ledgermind.org/install-cloud.sh | sh
 irm https://ledgermind.org/install-cloud.ps1 | iex
 ```
 
-### LedgerMind Local (`5.3.0`, Linux `x86_64` release / cross-platform source)
+### LedgerMind Local (`5.3.0`, Linux `x86_64` release)
 
 **Requirements:**
 - Prebuilt `5.3.0` installer: Linux `x86_64` with `glibc >= 2.34` (`bubblewrap` / `bwrap`)
-- Source builds (`local/` + `ledgermind-core`): Linux (`bubblewrap`/`unshare`), macOS (Seatbelt `sandbox-exec`), Windows (Win32 `AppContainer`) — Core startup fails closed if platform sandboxing is unavailable
+- Builds are published for Linux `x86_64` only (glibc 2.34+). macOS, Windows and Linux on ARM are not available yet; Core startup fails closed if platform sandboxing is unavailable
 - At least one supported agent installed
 - An OpenAI-compatible generation model supporting **strict JSON Schema structured outputs** (120B+ parameters recommended; benchmark used `meta/muse-ember`, integration checks used `deepseek/deepseek-v4-flash-0731`)
 - An OpenAI-compatible embedding API or the signed local embedding runtime (CPU, NVIDIA CUDA, or AMD ROCm)

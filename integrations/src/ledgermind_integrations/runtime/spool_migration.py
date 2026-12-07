@@ -48,13 +48,21 @@ def _copy_json(value: Mapping[str, Any]) -> dict[str, Any]:
     return copied
 
 
-def _read_record(path: Path) -> dict[str, Any]:
+def _read_record(path: Path) -> dict[str, Any] | None:
+    """Return the record, or None when it cannot be used in this pass.
+
+    An OSError (e.g. a file lock held by antivirus on Windows) says nothing about the
+    record. Bytes that are not UTF-8, bytes that are not JSON, and JSON that is not an
+    object are skipped the same way: they cannot be migrated as records, and the spool's
+    own pop paths quarantine the ones in pending/, ready/ and inflight/. In every skipped
+    case the file stays in place and the pass continues with the others.
+    """
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SpoolMigrationError(f"cannot read spool record: {path.name}") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
     if not isinstance(value, dict):
-        raise SpoolMigrationError(f"spool record is not an object: {path.name}")
+        return None
     return value
 
 
@@ -207,37 +215,30 @@ def _recover_inflight(spool: FileSpool) -> int:
     # mirrors FileSpool._reclaim_expired_inflight so a single drain under a
     # shared lock never re-queues another instance's live claim.
     #
-    # A missing claimed_at is a live claim, not an old one: pop_ready renames
-    # ready/->inflight/ before it rewrites the record with claimed_at, and
-    # rename() preserves mtime, so mtime is not evidence of age. Residual risk
-    # (accepted): a process dying inside that window leaves the record in
-    # inflight/ without claimed_at forever, recoverable only by hand. Losing or
-    # duplicating a round is worse than one stuck record.
+    # A missing claimed_at does not make a claim old: pop_ready touches the mtime before it
+    # renames ready/->inflight/ (the rename keeps that mtime), and it writes claimed_at
+    # afterwards. A record claimed a moment ago therefore has a fresh mtime and stays live.
+    # Only a claim whose claimed_at and mtime are both older than the TTL is recovered.
     recovered = 0
     now = time.time()
-    ttl = spool.inflight_ttl_seconds
     for path in sorted(spool.inflight_dir.glob("*.json")):
-        payload = _migrate_record(_read_record(path))
+        record = _read_record(path)
+        if record is None:
+            continue  # unreadable in this pass: the claim stays in inflight/
+        payload = _migrate_record(record)
         delivery = payload.get("delivery")
         raw_claimed = delivery.get("claimed_at") if isinstance(delivery, dict) else None
-        if raw_claimed is None:
-            continue
-        try:
-            claimed_at = float(raw_claimed)
-        except (TypeError, ValueError):
-            # An unreadable claim is treated as live, not as expired.
-            continue
-        if now - claimed_at < ttl:
+        if not spool._claim_expired(path, now, raw_claimed):
             continue
         if not isinstance(delivery, dict):
             delivery = {}
             payload["delivery"] = delivery
         delivery.pop("worker_id", None)
         delivery.pop("claimed_at", None)
-        delivery["next_attempt_at"] = 0.0
-        _atomic_write(spool.ready_dir / path.name, payload)
-        path.unlink(missing_ok=True)
-        recovered += 1
+        # next_attempt_at is kept, as in FileSpool._reclaim_expired_inflight: a claim that
+        # expired does not shorten the backoff of its round.
+        if spool._move_to_ready(path, payload):
+            recovered += 1
     return recovered
 
 
@@ -245,6 +246,8 @@ def _migrate_directory(directory: Path) -> int:
     migrated = 0
     for path in sorted(directory.glob("*.json")):
         original = _read_record(path)
+        if original is None:
+            continue  # unreadable in this pass: left in place for the next one
         current = _migrate_record(original)
         if current == original:
             continue
@@ -301,6 +304,8 @@ def _migrate_failed(spool: FileSpool) -> tuple[int, int, int]:
     now = time.time()
     for path in sorted(spool.failed_dir.glob("*.json")):
         original = _read_record(path)
+        if original is None:
+            continue  # unreadable in this pass: left in place for the next one
         current = _migrate_record(original)
         if current != original:
             _atomic_write(path, current)
@@ -327,9 +332,8 @@ def _migrate_failed(spool: FileSpool) -> tuple[int, int, int]:
         delivery.pop("worker_id", None)
         delivery.pop("claimed_at", None)
         delivery["next_attempt_at"] = 0.0
-        _atomic_write(spool.ready_dir / path.name, current)
-        path.unlink(missing_ok=True)
-        promoted += 1
+        if spool._move_to_ready(path, current):
+            promoted += 1
     return migrated, promoted, retired
 
 
@@ -339,6 +343,9 @@ def migrate_spool(spool: FileSpool | str | Path) -> SpoolMigrationResult:
     Failed records are promoted back to ready/ only while they stay within the
     spool's attempt and age limits; exhausted ones remain in failed/ with
     ``retryable=False`` and a retirement reason.
+
+    Callers hold ``FileSpool.transition_lock()``: recovery and promotion move records
+    between queues, so they must not interleave with a drain.
     """
 
     target = spool if isinstance(spool, FileSpool) else FileSpool(spool)

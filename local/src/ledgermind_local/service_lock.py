@@ -11,7 +11,11 @@ from typing import cast
 
 from typing_extensions import Self
 
-from .platform import is_pid_running, set_private_file_mode
+from .platform import file_lock, is_pid_running, set_private_file_mode
+
+# The guarded section is a few small file operations. A longer wait means
+# another process is stuck inside it.
+_GUARD_TIMEOUT_SECONDS = 10.0
 
 
 class ServiceLockError(RuntimeError):
@@ -31,10 +35,35 @@ class ServiceLock:
         if self._locked:
             return
 
+        # Creating the lock, judging it stale, and removing it happen under one
+        # guard lock. Otherwise two processes can both judge the same lock stale,
+        # and the slower unlink then deletes the other process's fresh lock.
+        try:
+            with file_lock(
+                self._guard_path(),
+                blocking=True,
+                timeout_seconds=_GUARD_TIMEOUT_SECONDS,
+                # Do not fail when the lock directory cannot be chmod-ed, for
+                # example when another user owns it.
+                best_effort_dir_mode=True,
+            ) as guarded:
+                if not guarded:
+                    raise ServiceLockError(
+                        "another process is changing the service lock"
+                    )
+                self._create_or_reclaim()
+        except OSError as error:
+            raise ServiceLockError(f"unable to create lock: {error}") from error
+        self._locked = True
+
+    def _guard_path(self) -> Path:
+        # Never deleted: waiters must always lock the same inode.
+        return self.lock_path.with_name(f"{self.lock_path.name}.guard")
+
+    def _create_or_reclaim(self) -> None:
         while True:
             try:
                 self._try_create_lock()
-                self._locked = True
                 return
             except ServiceLockError:
                 if not self.force_stale_cleanup:
@@ -79,6 +108,7 @@ class ServiceLock:
         return is_pid_running(pid)
 
     def _maybe_cleanup_stale_lock(self) -> bool:
+        # Caller must hold the guard lock; see acquire().
         if not self.lock_path.exists():
             return True
 

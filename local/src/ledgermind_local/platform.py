@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import logging
 import os
 import platform as std_platform
 import signal
@@ -16,6 +17,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -97,9 +100,14 @@ def current_platform_id() -> str:
     else:
         arch = raw_arch
     if system == "linux":
-        if arch not in {"x86_64", "aarch64"}:
+        if arch == "aarch64":
+            raise ValueError(
+                "Linux on ARM (aarch64) is not available yet: LedgerMind Local "
+                "is published for Linux x86_64 only (glibc 2.34+)"
+            )
+        if arch != "x86_64":
             raise ValueError(f"unsupported Linux architecture: {raw_arch}")
-        return f"linux-{arch}"
+        return "linux-x86_64"
     if system == "darwin":
         if arch not in {"arm64", "x86_64"}:
             raise ValueError(f"unsupported macOS architecture: {raw_arch}")
@@ -253,13 +261,23 @@ def file_lock(
     *,
     blocking: bool = True,
     timeout_seconds: float | None = None,
+    best_effort_dir_mode: bool = False,
 ) -> Iterator[bool]:
     """Acquire an advisory exclusive lock on *path*.
 
     Yields ``True`` if locked, or ``False`` if non-blocking / timed out.
+    With ``best_effort_dir_mode`` a failed chmod of the parent directory is only
+    logged, for example when the directory belongs to another user.
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    set_private_dir_mode(path.parent)
+    try:
+        set_private_dir_mode(path.parent)
+    except OSError as error:
+        if not best_effort_dir_mode:
+            raise
+        logger.debug(
+            "cannot restrict permissions of %s, continuing: %s", path.parent, error
+        )
     with path.open("a+b") as handle:
         set_private_file_mode(path)
         fd = handle.fileno()

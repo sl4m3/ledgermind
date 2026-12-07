@@ -56,6 +56,22 @@ class LedgerMindConflictError(LedgerMindPermanentError):
         super().__init__(message, status=status, reason="source_round_conflict")
 
 
+class LedgerMindPlanRequiredError(LedgerMindClientError):
+    """The account has no active Cloud Flex package (HTTP 402).
+
+    The request is valid and is accepted once a package is bought, so this is
+    neither a permanent rejection nor a transient outage. Callers keep the round
+    queued, count no delivery attempt and pause delivery instead of quarantining.
+    """
+
+    def __init__(
+        self, message: str = "Cloud Flex package required", *, status: int = 402, code: str = ""
+    ) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.code = code
+
+
 class LedgerMindResponseError(LedgerMindClientError):
     """Protocol or response error from a reachable server.
 
@@ -64,21 +80,47 @@ class LedgerMindResponseError(LedgerMindClientError):
     """
 
 
+# Final outcomes of Core round processing. Cloud returns one of them in the response
+# body once the round is durably accepted: the outcome is decided, so a retry cannot
+# change it and the round must not stay queued. The body decides, not the status code:
+# _request accepts 200, 201 and 202 alike, and a retried delivery may answer 200.
+_CLOUD_FINAL_ROUND_STATUSES = frozenset(
+    {"completed", "failed", "partial", "skipped", "no_semantic_candidates"}
+)
+
+
 def round_acceptance_confirmed(response: Mapping[str, Any]) -> bool:
     """Confirm durable capture, independently of subsequent Core processing.
 
     Older Local servers return a capture receipt with a processing status,
-    rather than ``accepted=True``. Never infer acceptance from HTTP 2xx alone.
+    rather than ``accepted=True``. Cloud returns the round id with the final Core
+    status of the round. Never infer acceptance from HTTP 2xx alone.
     """
     if response.get("accepted") is False:
         return False
     if response.get("accepted") is True or response.get("status") == "accepted":
+        return True
+    if _cloud_final_receipt(response):
         return True
     return (
         response.get("schema_version") == 2
         and isinstance(response.get("raw_round_id"), str)
         and bool(response["raw_round_id"].strip())
         and response.get("status") in {"queued_for_core", "retry_wait", "rejected"}
+    )
+
+
+def _cloud_final_receipt(response: Mapping[str, Any]) -> bool:
+    round_id = response.get("round_id")
+    status = response.get("status")
+    return (
+        isinstance(round_id, str)
+        and bool(round_id.strip())
+        and isinstance(status, str)
+        and status in _CLOUD_FINAL_ROUND_STATUSES
+        # A body that also reports an error is a failed request, not a receipt.
+        and not response.get("error")
+        and not response.get("detail")
     )
 
 
@@ -102,6 +144,21 @@ def _validate_url(url: str, *, allow_remote: bool) -> str:
     }:
         raise ValueError("remote endpoint requires allow_remote=True")
     return url.rstrip("/")
+
+
+def _error_code(raw: str) -> str:
+    """Return the machine-readable code of an error body: detail.code, then code."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    detail = body.get("detail")
+    for candidate in (detail.get("code") if isinstance(detail, dict) else None, body.get("code")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()[:64]
+    return ""
 
 
 class LedgerMindClient:
@@ -266,6 +323,12 @@ class LedgerMindClient:
             status = exc.code
             if status == 401:
                 raise LedgerMindUnauthorizedError("authentication failed") from exc
+            if status == 402:
+                # Not a rejection of this payload: the account has no active Cloud
+                # Flex package, and the same request succeeds once one is bought.
+                code = _error_code(raw)
+                message = f"server returned 402: {code}" if code else "server returned 402"
+                raise LedgerMindPlanRequiredError(message, code=code) from exc
             if status == 409:
                 raise LedgerMindConflictError("raw round conflict") from exc
             if status in {408, 425, 429} or status >= 500:

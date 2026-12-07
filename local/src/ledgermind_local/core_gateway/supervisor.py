@@ -26,6 +26,7 @@ from ledgermind_protocol.core_ipc import (
 from .. import __version__
 from ..platform import IS_WINDOWS
 from .compatibility import SUPPORTED_PROTOCOL_MAX
+from .contracts import ROUND_SEMANTIC_OUTPUT_BUDGET_ENV, parse_output_budget
 from .framing import MAX_FRAME_BYTES, FrameError, read_frame, write_frame
 from .isolation import IsolationCapabilities, IsolationRequirements
 from .sandbox import SandboxUnavailableError, build_sandbox_plan
@@ -375,6 +376,9 @@ class CoreSupervisor:
             value = os.environ.get(name)
             if value:
                 environment[name] = value
+        budget = parse_output_budget(os.environ.get(ROUND_SEMANTIC_OUTPUT_BUDGET_ENV))
+        if budget is not None:
+            environment[ROUND_SEMANTIC_OUTPUT_BUDGET_ENV] = str(budget)
         return environment
 
     def _exchange_locked(

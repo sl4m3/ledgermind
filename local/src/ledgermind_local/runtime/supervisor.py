@@ -7,6 +7,7 @@ import os
 import shlex
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -72,6 +73,64 @@ class RuntimeActivity:
             "stale": self.stale,
             "observed_at": self.observed_at,
         }
+
+
+# Pauses before the first, second and later retries after a failed start of the
+# embedding child: the first retry is immediate, the next after 60 seconds, then
+# every 300 seconds.
+EMBEDDING_RETRY_DELAYS = (0.0, 60.0, 300.0)
+# A child that has stayed up this long resets the retry schedule.
+EMBEDDING_STABLE_SECONDS = 60.0
+# The embedding child runs under this wrapper.  It records how the child exited
+# so that a later CLI process can report it, and it forwards SIGTERM and SIGINT
+# so that stopping the wrapper also stops the child.
+_EMBEDDING_WRAPPER = """\
+import json
+import os
+import signal
+import subprocess
+import sys
+
+status_path, command = sys.argv[1], sys.argv[2:]
+child = None
+
+
+def forward(signum, _frame):
+    if child is None:
+        sys.exit(128 + signum)
+    child.send_signal(signum)
+
+
+for name in ("SIGTERM", "SIGINT"):
+    signal.signal(getattr(signal, name), forward)
+child = subprocess.Popen(command)
+code = child.wait()
+with open(status_path + ".tmp", "w", encoding="utf-8") as handle:
+    json.dump({"returncode": code}, handle)
+os.replace(status_path + ".tmp", status_path)
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+def _wall_clock() -> float:
+    """Epoch seconds: the retry schedule is shared by separate CLI processes."""
+
+    return time.time()
+
+
+def _embedding_retry_delay(failures: int) -> float:
+    """Pause before the next attempt, after this many consecutive failures."""
+
+    index = min(max(failures, 1), len(EMBEDDING_RETRY_DELAYS)) - 1
+    return EMBEDDING_RETRY_DELAYS[index]
+
+
+def _exit_reason(returncode: int | None) -> str:
+    if returncode is None:
+        return "embedding exited without a recorded status"
+    if returncode < 0:
+        return f"embedding killed by signal {-returncode}"
+    return f"embedding exited with code {returncode}"
 
 
 class RuntimeSupervisor:
@@ -145,7 +204,8 @@ class RuntimeSupervisor:
         self.processes = ProcessManager(
             environment_overrides={
                 TELEMETRY_ENV: str(paths.logs_dir / "provider-telemetry.jsonl")
-            }
+            },
+            log_dir=paths.logs_dir,
         )
 
     @staticmethod
@@ -493,10 +553,11 @@ class RuntimeSupervisor:
         write_state(self.paths.runtime_state, current)
 
     def _all_commands_running(self, records: object) -> bool:
-        if not self.commands:
-            return True
+        # Embedding is optional for Local: its failures are retried by
+        # _update_embedding and never restart Local.
         live = self._live_records(records)
-        return set(self.commands).issubset(live)
+        required = {name for name in self.commands if name != "embedding"}
+        return required.issubset(live)
 
     def _start(self) -> None:
         # A previous owner may have died after recording only some children.
@@ -505,19 +566,39 @@ class RuntimeSupervisor:
         if survivors:
             ProcessManager.stop_external(survivors)
             self._register_processes({})
+            self._forget_embedding_attempt()
         self._select_start_endpoint()
-        self.processes.start(self.commands)
+        # The embedding child is started by _update_embedding, which probes its port
+        # first.  Survivors of a previous owner were stopped above, so a busy port
+        # belongs to a foreign process.
+        self.processes.start(
+            {
+                name: command
+                for name, command in self.commands.items()
+                if name != "embedding"
+            }
+        )
         self._register_processes(
             {name: item.as_dict() for name, item in self.processes.running().items()}
         )
         try:
+            self._update_embedding()
             self._wait_for_owned_local()
+        except RuntimeError as exc:
+            self._abort_start()
+            raise RuntimeError(
+                f"{exc}; see the Local log: {self.processes.log_path('local')}"
+            ) from exc
         except BaseException:
-            self.processes.stop()
-            self._register_processes({})
-            self._write(running=False)
+            self._abort_start()
             raise
         self._write(running=True)
+
+    def _abort_start(self) -> None:
+        self.processes.stop()
+        self._forget_embedding_attempt()
+        self._register_processes({})
+        self._write(running=False)
 
     def _select_start_endpoint(self) -> None:
         """Keep the configured address when free; never displace another listener."""
@@ -570,6 +651,214 @@ class RuntimeSupervisor:
         if parsed.hostname is None or parsed.port is None:
             return False
         return not self._port_available(parsed.hostname, parsed.port)
+
+    def _embedding_port(self) -> int | None:
+        """Return the port that the configured embedding command binds."""
+
+        command = self.commands.get("embedding")
+        if not command:
+            return None
+        parts = [str(part) for part in command]
+        if "--port" not in parts:
+            return None
+        try:
+            return int(parts[parts.index("--port") + 1])
+        except (IndexError, ValueError):
+            return None
+
+    @staticmethod
+    def _embedding_record(state: Mapping[str, object]) -> dict[str, object]:
+        record = state.get("embedding")
+        return dict(record) if isinstance(record, dict) else {}
+
+    @property
+    def _embedding_exit_path(self) -> Path:
+        return self.paths.runtime_dir / "embedding-exit.json"
+
+    def _write_embedding_record(self, record: dict[str, object]) -> None:
+        state = load_state(self.paths.runtime_state)
+        state["embedding"] = record
+        write_state(self.paths.runtime_state, state)
+
+    def _embedding_live(self) -> bool:
+        state = load_state(self.paths.runtime_state)
+        live = {
+            **self._live_records(state.get("processes", {})),
+            **self._registered_processes(),
+        }
+        return "embedding" in live
+
+    def _forget_embedding_attempt(self) -> None:
+        """Drop the pid of an attempt that was stopped on purpose, not by a failure."""
+
+        record = self._embedding_record(load_state(self.paths.runtime_state))
+        if record.get("pid") is not None:
+            record.update(pid=None, launched_at=None)
+            self._write_embedding_record(record)
+
+    def _record_failure(
+        self, record: Mapping[str, object], *, kind: str, reason: str, now: float
+    ) -> dict[str, object]:
+        failures = int(record.get("failures") or 0) + 1
+        delay = _embedding_retry_delay(failures)
+        updated: dict[str, object] = {
+            "port": record.get("port"),
+            "failures": failures,
+            "kind": kind,
+            "reason": reason,
+            "next_attempt_at": now + delay,
+            "pid": None,
+            "launched_at": None,
+        }
+        self._write_embedding_record(updated)
+        when = "immediately" if delay <= 0 else f"in {delay:g} seconds"
+        self._append_log(
+            "embedding",
+            f"{reason}; semantic recall is unavailable; next attempt {when}",
+        )
+        return updated
+
+    def _read_exit_status(self) -> int | None:
+        try:
+            payload = json.loads(self._embedding_exit_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        code = payload.get("returncode") if isinstance(payload, dict) else None
+        return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+    def _settle_embedding(self, now: float) -> dict[str, object]:
+        """Record the outcome of a launched attempt whose child has gone, once."""
+
+        # An exited child of this process stays a zombie until it is polled, and
+        # is_pid_running counts zombies as alive, so reap it before checking.
+        self.processes.running()
+        record = self._embedding_record(load_state(self.paths.runtime_state))
+        if record.get("pid") is None or self._embedding_live():
+            return record
+        return self._record_failure(
+            record,
+            kind="exited",
+            reason=_exit_reason(self._read_exit_status()),
+            now=now,
+        )
+
+    def _launch_embedding(
+        self, command: Sequence[str], record: Mapping[str, object], now: float
+    ) -> None:
+        """Start the child through the wrapper, which records how it exits."""
+
+        # Drop a child that has exited, or start() would skip its name.
+        self.processes.running()
+        status_path = self._embedding_exit_path
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.unlink(missing_ok=True)
+        started = self.processes.start(
+            {
+                "embedding": (
+                    sys.executable,
+                    "-c",
+                    _EMBEDDING_WRAPPER,
+                    str(status_path),
+                    *command,
+                )
+            }
+        )
+        own = {name: item.as_dict() for name, item in self.processes.processes.items()}
+        self._register_processes({**self._registered_processes(), **own})
+        child = started.get("embedding")
+        self._write_embedding_record(
+            {
+                **record,
+                "pid": child.process.pid if child is not None else None,
+                "launched_at": now,
+            }
+        )
+        failures = int(record.get("failures") or 0)
+        if failures:
+            self._append_log(
+                "embedding", f"embedding started after {failures} failed attempt(s)"
+            )
+
+    def _update_embedding(self) -> None:
+        """Keep the embedding child running, retrying failures on a back-off schedule.
+
+        Local is never restarted for this.  Each failed attempt is recorded once,
+        with its reason; the next attempt waits for EMBEDDING_RETRY_DELAYS.
+        """
+
+        command = self.commands.get("embedding")
+        if not command:
+            return
+        now = _wall_clock()
+        record = self._settle_embedding(now)
+        failures = int(record.get("failures") or 0)
+        if self._embedding_live():
+            launched_at = record.get("launched_at")
+            if (
+                failures
+                and isinstance(launched_at, (int, float))
+                and now - launched_at >= EMBEDDING_STABLE_SECONDS
+            ):
+                record.update(failures=0, kind=None, reason=None, next_attempt_at=None)
+                self._write_embedding_record(record)
+            return
+        next_at = record.get("next_attempt_at")
+        if failures and isinstance(next_at, (int, float)) and now < next_at:
+            return
+        port = self._embedding_port()
+        if port is not None and not self._port_available("127.0.0.1", port):
+            self._record_failure(
+                {**record, "port": port},
+                kind="port_busy",
+                reason=f"port busy: port {port} is already in use by another process",
+                now=now,
+            )
+            return
+        self._launch_embedding(command, {**record, "port": port}, now)
+
+    def _append_log(self, name: str, message: str) -> None:
+        path = self.processes.log_path(name)
+        if path is None:
+            return
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"ledgermind: {message}\n")
+
+    def _embedding_status(self) -> dict[str, object]:
+        """Report a failed embedding to status and doctor; settles a finished try."""
+
+        now = _wall_clock()
+        record = self._settle_embedding(now)
+        healthy: dict[str, object] = {
+            "embedding_port_conflict": None,
+            "embedding_failure": None,
+        }
+        if self._embedding_live() or not record.get("failures"):
+            return healthy
+        next_at = record.get("next_attempt_at")
+        remaining = None
+        if isinstance(next_at, (int, float)):
+            remaining = max(int(next_at - now), 0)
+        result: dict[str, object] = {
+            **healthy,
+            "embedding_failure": {
+                "recall": "unavailable",
+                "reason": record.get("reason"),
+                "attempts": record.get("failures"),
+                "next_attempt_in_seconds": remaining,
+            },
+        }
+        if record.get("kind") == "port_busy":
+            port = record.get("port")
+            result["embedding_port_conflict"] = {
+                "port": port,
+                "recall": "unavailable",
+                "message": (
+                    f"port {port} is used by another process; "
+                    "semantic recall is unavailable"
+                ),
+            }
+        return result
 
     def _wait_for_owned_local(self, *, timeout_seconds: float = 30.0) -> None:
         """Verify that the authenticated endpoint belongs to this installation."""
@@ -636,6 +925,8 @@ class RuntimeSupervisor:
         self._register_processes({})
         state = load_state(self.paths.runtime_state)
         state["processes"] = {}
+        # The next start of a stopped runtime probes the embedding port once more.
+        state.pop("embedding", None)
         write_state(self.paths.runtime_state, state)
         self._write(running=False, last_release_at=time.time())
         return {"stopped": True, "processes": stopped}
@@ -679,6 +970,7 @@ class RuntimeSupervisor:
                 if started:
                     self._start()
                 else:
+                    self._update_embedding()
                     self._write(running=True)
                 self._set_idle_since(None)
                 self._ensure_idle_reaper()
@@ -703,6 +995,8 @@ class RuntimeSupervisor:
                 not self._all_commands_running(state.get("processes", {}))
             ):
                 self._start()
+            else:
+                self._update_embedding()
             self._write(running=True)
             self._set_idle_since(None)
             self._ensure_idle_reaper()
@@ -830,6 +1124,8 @@ class RuntimeSupervisor:
                 "active_leases": [lease.as_dict() for lease in active],
                 "expired_leases": list(expired),
                 "processes": state.get("processes", {}),
+                **self._embedding_status(),
+                "logs_dir": str(self.paths.logs_dir),
                 "activity": (
                     activity.as_dict()
                     if activity is not None

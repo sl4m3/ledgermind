@@ -20,15 +20,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+# Local is BSL 1.1. Same files as its wheel and sdist (release-local.py).
+LOCAL_LICENSE_FILES = ("LICENSE", "NOTICE", "COPYING")
+
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="build LedgerMind platform bundle")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--release-version", required=True)
-    parser.add_argument(
-        "--platform", choices=("linux-x86_64", "linux-aarch64"), required=True
-    )
+    parser.add_argument("--platform", choices=("linux-x86_64",), required=True)
     parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument(
+        "--core-license",
+        type=Path,
+        required=True,
+        help="Core license file, bundled as LICENSES/ledgermind-core-LICENSE",
+    )
     parser.add_argument("--local-source", type=Path, required=True)
     parser.add_argument("--integrations-source", type=Path, required=True)
     parser.add_argument("--installer", type=Path, required=True)
@@ -307,6 +314,13 @@ def main(argv: list[str] | None = None) -> int:
     output = args.output.expanduser()
     if output.exists():
         raise SystemExit(f"output already exists: {output}")
+    core_license = args.core_license.expanduser()
+    local_licenses = [
+        Path(__file__).resolve().parents[1] / name for name in LOCAL_LICENSE_FILES
+    ]
+    for license_file in (core_license, *local_licenses):
+        if not license_file.is_file():
+            raise SystemExit(f"license file does not exist: {license_file}")
     bundle = output / "bundle"
     (bundle / "bin").mkdir(parents=True)
     (bundle / "signatures").mkdir()
@@ -316,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     (bundle / "protocol" / "python").mkdir(parents=True)
     (bundle / "defaults").mkdir()
     (bundle / "LICENSES").mkdir()
+    for license_file in local_licenses:
+        _copy_source(license_file, bundle / "LICENSES" / license_file.name)
+    _copy_source(core_license, bundle / "LICENSES" / "ledgermind-core-LICENSE")
     for device in ("cpu", "cuda", "rocm"):
         (bundle / "embedding-runtimes" / device).mkdir(parents=True)
     (bundle / "defaults" / "config.json").write_text(

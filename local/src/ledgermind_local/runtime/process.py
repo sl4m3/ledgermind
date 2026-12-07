@@ -6,6 +6,8 @@ import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
 
 from ..platform import (
     WINDOWS_BASE_ENV_KEYS,
@@ -14,6 +16,9 @@ from ..platform import (
     process_start_token,
     terminate_pid_tree,
 )
+
+# A log that grows past this size is moved aside when the next child starts.
+LOG_ROTATE_BYTES = 10 * 1024 * 1024
 
 
 def process_start_ticks(pid: int) -> int | str | None:
@@ -39,27 +44,62 @@ class ManagedProcess:
 
 class ProcessManager:
     def __init__(
-        self, *, environment_overrides: Mapping[str, str] | None = None
+        self,
+        *,
+        environment_overrides: Mapping[str, str] | None = None,
+        log_dir: Path | None = None,
+        log_rotate_bytes: int = LOG_ROTATE_BYTES,
     ) -> None:
         self.processes: dict[str, ManagedProcess] = {}
         self._environment_overrides = dict(environment_overrides or {})
+        self._log_dir = log_dir
+        self._log_rotate_bytes = log_rotate_bytes
+
+    def log_path(self, name: str) -> Path | None:
+        """Return the file that receives the output of the child called *name*."""
+
+        return None if self._log_dir is None else self._log_dir / f"{name}.log"
 
     def start(self, commands: dict[str, Sequence[str]]) -> dict[str, ManagedProcess]:
         for name, command in commands.items():
             if not command or name in self.processes:
                 continue
-            process = subprocess.Popen(
-                [str(part) for part in command],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=_clean_environment(self._environment_overrides),
-                **detached_popen_kwargs(),
-            )
+            log = self._open_log(name)
+            try:
+                process = subprocess.Popen(
+                    [str(part) for part in command],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log if log is not None else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if log is not None else subprocess.DEVNULL,
+                    env=_clean_environment(self._environment_overrides),
+                    **detached_popen_kwargs(),
+                )
+            finally:
+                if log is not None:
+                    log.close()
             self.processes[name] = ManagedProcess(
                 name, tuple(str(part) for part in command), process
             )
         return dict(self.processes)
+
+    def _open_log(self, name: str) -> BinaryIO | None:
+        """Open the append-only log of *name*, rotating it first when oversized.
+
+        Rotation happens only here, when no earlier child of this name is still
+        writing; the previous generation is kept as ``<name>.log.1``.
+        """
+
+        path = self.log_path(name)
+        if path is None:
+            return None
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > self._log_rotate_bytes:
+                os.replace(path, path.with_name(f"{path.name}.1"))
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        return os.fdopen(descriptor, "ab")
 
     def running(self) -> dict[str, ManagedProcess]:
         dead = [

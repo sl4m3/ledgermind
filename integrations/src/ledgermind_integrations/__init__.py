@@ -6,6 +6,7 @@ from .runtime.client import (
     LedgerMindConflictError,
     LedgerMindNetworkError,
     LedgerMindPermanentError,
+    LedgerMindPlanRequiredError,
     LedgerMindResponseError,
     LedgerMindUnauthorizedError,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "LedgerMindConflictError",
     "LedgerMindNetworkError",
     "LedgerMindPermanentError",
+    "LedgerMindPlanRequiredError",
     "LedgerMindResponseError",
     "LedgerMindUnauthorizedError",
     "__version__",

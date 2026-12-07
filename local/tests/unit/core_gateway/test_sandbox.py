@@ -272,6 +272,21 @@ def test_sanitized_environment_allows_locale_context_but_not_secrets(
     assert "PYTHONHOME" not in environment
 
 
+def test_sanitized_environment_passes_round_semantic_output_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    key = "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"
+    monkeypatch.setenv(key, "16384")
+
+    assert _sanitized_environment(tmp_path)[key] == "16384"
+    assert (
+        _sandbox_environment(tmp_path, ("/opt/ledgermind-core/bin/ledgermind-core",))[
+            key
+        ]
+        == "16384"
+    )
+
+
 def test_pythonhome_is_only_injected_for_a_python_shim(tmp_path: Path) -> None:
     rust_environment = _sandbox_environment(
         tmp_path,

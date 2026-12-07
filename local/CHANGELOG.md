@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `release-local.py checksums --assets-dir <directory>` writes `checksums/<version>.sha256` in `sha256sum` format for every asset of a release; `checksums/5.3.0.sha256` records the published 5.3.0 assets.
+
+### Fixed
+
+- Commands run without `--home` (`rotate-token`, `init`, `secrets`, `backup`, `maintenance`, `serve`, and the others) now address the directory of the installed service, `<data_dir>/local`, so a rotated token reaches the running service. The pre-installer `~/.ledgermind/local` is used only when no installation exists and that directory is present, with a warning. A running service keeps its previous token until it restarts.
+- The output of the Local API and the embedding service is written to `logs/local.log` and `logs/embedding.log` in the state directory instead of being discarded. Logs above 10 MiB are rotated when the process starts, and a failed Local start names the log file.
+- When the embedding service (port 8767) cannot run (another process holds the port, or the service exits with an error such as an out-of-memory kill or a missing model file), `status` and `doctor` report that semantic recall is unavailable with the reason, and `embedding.log` records each attempt with its reason. Local keeps running in that state and is no longer stopped and restarted on every acquire. Retries follow a back-off schedule: the first one at once, then after 60 seconds, then every 300 seconds; a service that stays up for 60 seconds resets the schedule.
+- `install.ps1` stops before any download with exit code 3, because no Windows installer is published with this release.
+- Linux aarch64 is refused by platform detection with a clear message, including in `update`, instead of being treated as a supported platform.
+- Fixed installer and runtime lock files that could not be locked on Windows and grew on every acquisition; the lock file is now only a lock target.
+- Fixed a race in the service lock where two processes could both take over a stale lock and run as the service owner at the same time. A lock directory whose permissions cannot be changed (for example, one owned by another user) no longer prevents the service from starting.
+- Fixed the macOS Keychain secret being visible in the process list; it is now sent to `security` on standard input, and secrets containing double quotes, backslashes, line breaks, or NUL characters are rejected with a clear error.
+- Fixed the bootstrap installer (`install.sh`) using a predictable temporary path under `/tmp` and skipping cleanup when it replaced itself; it now downloads into a private `mktemp` directory, removes it on exit or interruption, and returns the installer's exit status. On Linux aarch64 it now stops with a message that Linux on ARM is not available yet, because no aarch64 build is published in this release.
+- Core inside Local erases round text by the retention window across all statuses. Local now runs a light Core pass (`retention_only`) in the background at startup, on the first retention-worker iteration after readiness, and then once a day; the full maintenance pass no longer rebuilds object cards or queues embedding jobs on that schedule. A round older than the window cannot be replayed: automatic and manual replay skip it, and a manual replay reports the skipped rounds as `skipped_erased_text` plus `erased_failed_rounds` from the Core.
+- Lifecycle hooks finish within the host's hook timeout. A tool hook only renews a runtime lease that is already held and never starts the runtime. A prompt hook that has to wait for a cold runtime start returns without recall while the start continues in the background. Stop delivers only the rounds that fit in its remaining time; the rest stay queued for the next Stop or the background worker. If the session state stays locked past the hook's time, the tool event is skipped rather than delaying the agent.
+- The Hermes plugin adds LedgerMind's `site-packages` directory to Hermes only when both use the same Python minor version, so compiled packages built for another Python are no longer loaded into Hermes.
+
+### Changed
+
+- The Round Semantic output budget (`LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET`) must be between 1 and 50000 tokens, the same ceiling as `max_output_tokens` in model requests. Values outside this range are not passed to Core, and the README describes the variable. Parsing is strict: after surrounding whitespace is trimmed, only ASCII digits are accepted, so signed values, underscores, and non-ASCII digits are rejected like any other malformed value.
+- Platform support documentation now matches the release: macOS, Windows and Linux on ARM are not available yet, no build is published for them, and they are not supported secure-release targets; Linux x86_64 is the only installation platform. The documentation no longer promises installation from source.
+- The README no longer describes an OpenRouter batch webhook (`LEDGERMIND_BATCH_*`): no code that ships with Local implements it. The Core build instructions no longer point to the private `ledgermind-core` workspace.
+- Platform bundles include the license files under `LICENSES/`: Local's `LICENSE`, `NOTICE` and `COPYING`, and Core's license. They are covered by the signed bundle manifest. The bundle builder (`local/scripts/build-platform-bundle.py`) requires the new `--core-license` option and accepts only `--platform linux-x86_64`; no Linux aarch64 bundle is built.
+
 ## 5.3.0 - 2026-12-04
 
 ### Added

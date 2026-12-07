@@ -24,6 +24,8 @@ class _Runtime:
             "memory_space_id": memory_space_id,
             "requeued_normalization_commands": 2,
             "retried_failed_round_semantic": 3,
+            "skipped_erased_text": 1,
+            "erased_failed_rounds": 4,
         }
 
 
@@ -45,8 +47,12 @@ def test_replay_failed_is_authenticated_explicit_and_bounded() -> None:
         "memory_space_id": "codex-default",
         "requeued_normalization_commands": 2,
         "retried_failed_round_semantic": 3,
+        "skipped_erased_text": 1,
+        "erased_failed_rounds": 4,
     }
     assert runtime.requests == [(5, "provider_capability_unverified", "codex-default")]
     assert client.post("/maintenance/replay-failed?limit=0").status_code == 422
     assert client.post("/maintenance/replay-failed?error_code=%20").status_code == 422
-    assert client.post("/maintenance/replay-failed?memory_space_id=%20").status_code == 422
+    assert (
+        client.post("/maintenance/replay-failed?memory_space_id=%20").status_code == 422
+    )

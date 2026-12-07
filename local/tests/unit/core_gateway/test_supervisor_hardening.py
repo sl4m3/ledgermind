@@ -86,6 +86,7 @@ def test_core_child_receives_restricted_environment_cwd_and_fds(
     monkeypatch.setenv("LEDGERMIND_TEST_SECRET", "[REDACTED]")
     monkeypatch.setenv("LEDGERMIND_ROUNDS_DB", str(tmp_path / "rounds.db"))
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid")
+    monkeypatch.delenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", raising=False)
     inherited_fd = os.open(os.devnull, os.O_RDONLY)
     os.set_inheritable(inherited_fd, True)
 
@@ -139,6 +140,52 @@ def test_core_child_receives_restricted_environment_cwd_and_fds(
     # it is not part of the production Core environment contract.
     report["env"].pop("PYTHONHOME", None)
     assert report["env"] == expected_environment
+
+
+def test_core_child_receives_round_semantic_output_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    key = "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"
+    monkeypatch.setenv(key, "16384")
+    report_path = tmp_path / "budget.json"
+    probe_path = tmp_path / "budget_probe.py"
+    probe_path.write_text(
+        "import json, os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({\n"
+        "  'budget': os.environ.get('LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET'),\n"
+        "}), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    supervisor = CoreSupervisor(
+        [sys.executable, str(probe_path), str(report_path)],
+        core_data_dir=tmp_path,
+        semantic_language="ru",
+    )
+    try:
+        supervisor._spawn_locked()
+        deadline = time.monotonic() + 2.0
+        while not report_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        supervisor._terminate_locked()
+
+    assert report_path.exists()
+    assert json.loads(report_path.read_text(encoding="utf-8"))["budget"] == "16384"
+
+
+def test_build_environment_ignores_invalid_round_semantic_output_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    key = "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"
+    supervisor = CoreSupervisor(
+        [sys.executable, "-c", "pass"],
+        core_data_dir=tmp_path,
+        semantic_language="ru",
+    )
+    for value in ("0", "abc", "300000"):
+        monkeypatch.setenv(key, value)
+        assert key not in supervisor._build_environment()
 
 
 def test_full_network_sandbox_cannot_reach_host_loopback(tmp_path: Path) -> None:

@@ -45,6 +45,28 @@ is occupied, and `runtime.endpoint_failover` after a fallback is selected.
 Captured rounds remain in the private spool and a detached, single-owner
 delivery worker drains the queue after connectivity returns.
 
+### Embedding port and runtime logs
+
+The local model service (embeddings and the GPU reranker) listens on
+`127.0.0.1:8767`; it does not move to another port. If another process holds
+that port, the model service cannot start and semantic recall is unavailable
+while the hooks keep working. `ledgermind status` and `ledgermind doctor` then
+report `Recall: unavailable` with the reason, the number of failed attempts and
+the time of the next one. The reason is either the busy port or how the model
+service exited: an exit code, or a signal such as an out-of-memory kill; a
+missing model file is one of these exits. Local keeps serving in the meantime
+and is not restarted for it. Each attempt is recorded in `embedding.log` with
+its reason. The retries are spaced out: the first one follows at once, the next
+after 60 seconds, then one every 300 seconds. The schedule is kept in the
+runtime state, so every CLI call shares it, and it starts over once the model
+service has stayed up for 60 seconds.
+
+The output of the Local API and the model service is written to
+`<state_dir>/logs/local.log` and `<state_dir>/logs/embedding.log`
+(`~/.local/state/ledgermind/logs/` by default). A log larger than 10 MiB is
+moved to `<name>.log.1` when the process next starts. Startup failures print the
+path of the log to read.
+
 The fallback is limited to local ports. If no port is free or startup fails for
 another reason, the agent hook remains fail-open, but no queued RawRound is
 discarded; check the runtime status and integration spool before retrying.
@@ -73,11 +95,12 @@ healthy while inference or Core is temporarily unavailable.
 
 ## Signed Core bundle
 
-Local does not import a Python implementation of Core. For the process
-boundary, build the Rust binary from the adjacent private `ledgermind-core`
-workspace and place the signed bundle in `<core_data_dir>/bin/`
-(`~/.ledgermind/core/bin/` on Linux/macOS by default, or
-`%LOCALAPPDATA%\ledgermind\core\bin\` on Windows):
+Local does not import a Python implementation of Core. Core runs as a separate
+signed binary behind the process boundary, and its source is not published, so
+there is no public source build of it. The published installer places the signed
+bundle in `<core_data_dir>/bin/` (`~/.local/share/ledgermind/core/bin/` on
+Linux/macOS by default, or `%LOCALAPPDATA%\ledgermind\core\bin\` on Windows). For
+a manual layout, the bundle has this form:
 
 ```text
 ledgermind-core       # ledgermind-core.exe on Windows
@@ -95,6 +118,19 @@ python scripts/sign_core_binary.py \
   --signature release/ledgermind-core.sig \
   --public-key release/ledgermind-core.pub
 ```
+
+### Round Semantic output budget
+
+`LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET` optionally overrides the physical
+output-token budget that the Core uses for Round Semantic generation. Local
+forwards it to the Core process and to the sandbox only when it is a decimal
+integer written with ASCII digits `0`-`9` (no sign, separators, or other digit
+scripts) in the range `1..50000`; surrounding whitespace is ignored and the
+forwarded value is normalized. An unset, malformed, or out-of-range value is
+not forwarded, so the Core uses its default: the `round_semantic_max_output_tokens`
+value of the Core configuration.
+
+The same `50000` ceiling applies to `max_output_tokens` in model requests.
 
 ## Backup archive sensitivity
 
@@ -433,26 +469,3 @@ Destructive removal must be requested explicitly:
 ledgermind uninstall
 ledgermind uninstall --purge-data --purge-config --yes
 ```
-
-### Semantic batch transport
-
-OpenRouter Batch is asynchronous and exposes two completion mechanisms:
-a signed webhook (`callback_url`, public HTTPS) or `GET /api/v1/batches/{id}`.
-There is no WebSocket subscription for Batch; SSE streaming applies only to
-synchronous chat completions.
-
-Push mode is enabled when `LEDGERMIND_BATCH_CALLBACK_URL` points at a public
-HTTPS URL that forwards to the Local receiver:
-
-```bash
-LEDGERMIND_BATCH_CALLBACK_URL=https://memory.example.com/openrouter-batch
-LEDGERMIND_BATCH_WEBHOOK_PORT=8767
-LEDGERMIND_OPENROUTER_WEBHOOK_SECRET=<workspace webhook signing secret>
-```
-
-The receiver verifies `X-OpenRouter-Signature` against the raw body, rejects
-replays older than five minutes, and wakes the durable SQLite job. The
-coordinator then fetches the batch result exactly once. A 15-minute safety poll
-covers lost deliveries and downtime; it is not the primary path. Without a
-public callback URL the same worker falls back to the documented one-poll-per-
-minute mode, which is the only option for a strictly local-only install.

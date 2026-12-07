@@ -12,9 +12,11 @@ import ledgermind_integrations
 from ledgermind_integrations.runtime import lease as lease_module
 from ledgermind_integrations.runtime.client import (
     LedgerMindClient,
+    LedgerMindClientError,
     LedgerMindConflictError,
     LedgerMindNetworkError,
     LedgerMindPermanentError,
+    LedgerMindPlanRequiredError,
     LedgerMindResponseError,
     LedgerMindUnauthorizedError,
 )
@@ -70,6 +72,8 @@ def _response() -> dict[str, Any]:
 def test_integration_package_exports_client_boundary() -> None:
     assert "LedgerMindClient" in ledgermind_integrations.__all__
     assert ledgermind_integrations.LedgerMindClient is LedgerMindClient
+    assert "LedgerMindPlanRequiredError" in ledgermind_integrations.__all__
+    assert ledgermind_integrations.LedgerMindPlanRequiredError is LedgerMindPlanRequiredError
 
 
 def test_client_returns_strict_context_view(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -227,6 +231,70 @@ def test_legacy_capture_receipt_is_not_confused_with_core_status(status) -> None
     assert not round_acceptance_confirmed({**receipt, "accepted": False})
 
 
+CLOUD_FINAL_ROUND_STATUSES = ("completed", "failed", "partial", "skipped", "no_semantic_candidates")
+
+
+@pytest.mark.parametrize("status", CLOUD_FINAL_ROUND_STATUSES)
+def test_cloud_202_with_final_core_status_confirms_acceptance(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """Cloud answers 202 with the round id and the final Core status: delivered, not retried."""
+    from ledgermind_integrations.runtime import client as client_module
+
+    body = json.dumps({"round_id": "round-1", "status": status, "duplicate": False}).encode()
+
+    class _Accepted:
+        status = 202
+
+        def read(self) -> bytes:
+            return body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    calls: list[object] = []
+
+    def urlopen(request: object, **_kwargs: Any) -> _Accepted:
+        calls.append(request)
+        return _Accepted()
+
+    class Validated:
+        def model_dump(self, **_kwargs: Any) -> dict[str, str]:
+            return {"idempotency_key": "round-1"}
+
+    monkeypatch.setattr(client_module, "validate_raw_round", lambda _payload: Validated())
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", urlopen)
+
+    response = _client().submit_round({"idempotency_key": "round-1"})
+
+    assert response == {"round_id": "round-1", "status": status, "duplicate": False}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": "completed"},
+        {"round_id": "", "status": "completed"},
+        {"round_id": 7, "status": "completed"},
+        {"round_id": "round-1", "status": ["completed"]},
+        {"round_id": "round-1", "status": "queued"},
+        {"round_id": "round-1", "status": "completed", "accepted": False},
+        {"round_id": "round-1", "status": "completed", "error": "round rejected"},
+        {"round_id": "round-1", "status": "completed", "detail": {"code": "round_failed"}},
+        # Local receipts keep their own rule: a final Core status does not widen it.
+        {"schema_version": 2, "raw_round_id": "capture-1", "status": "completed"},
+    ],
+)
+def test_final_status_without_round_id_or_with_error_is_not_acceptance(response: Any) -> None:
+    from ledgermind_integrations.runtime.client import round_acceptance_confirmed
+
+    assert round_acceptance_confirmed(response) is False
+
+
 def test_rate_limit_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     from ledgermind_integrations.runtime import client as client_module
 
@@ -310,6 +378,75 @@ def test_invalid_raw_round_raises_permanent_error() -> None:
         client.submit_round({"schema_version": 2})
     assert excinfo.value.status == 422
     assert excinfo.value.reason == "invalid_raw_round"
+
+
+def _unpaid_urlopen(body: bytes) -> Any:
+    def unpaid(*_args: Any, **_kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1:8765/rounds", 402, "payment required", {}, BytesIO(body)
+        )
+
+    return unpaid
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"detail":{"code":"plan_required"}}', b'{"code":"plan_required"}']
+)
+def test_http_402_raises_plan_required_with_body_code(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    from ledgermind_integrations.runtime import client as client_module
+
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", _unpaid_urlopen(body))
+    with pytest.raises(LedgerMindPlanRequiredError, match="plan_required") as excinfo:
+        _client()._request("POST", "/rounds", {})
+    assert excinfo.value.status == 402
+    assert excinfo.value.code == "plan_required"
+    # Neither a permanent rejection of the round nor a transient outage.
+    assert isinstance(excinfo.value, LedgerMindClientError)
+    assert not isinstance(excinfo.value, (LedgerMindPermanentError, LedgerMindNetworkError))
+
+
+@pytest.mark.parametrize(
+    "body", [b"not json", b'{"detail":"Payment Required"}', b'{"detail":{"code":""}}', b"[1]"]
+)
+def test_http_402_without_usable_code_keeps_plain_message(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    from ledgermind_integrations.runtime import client as client_module
+
+    monkeypatch.setattr(client_module.urllib.request, "urlopen", _unpaid_urlopen(body))
+    with pytest.raises(LedgerMindPlanRequiredError) as excinfo:
+        _client()._request("POST", "/rounds", {})
+    assert str(excinfo.value) == "server returned 402"
+    assert excinfo.value.code == ""
+
+
+def test_http_402_is_handled_the_same_for_rounds_recall_and_injection_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ledgermind_integrations.runtime import client as client_module
+
+    class Validated:
+        def model_dump(self, **_kwargs: Any) -> dict[str, str]:
+            return {"idempotency_key": "round-1"}
+
+    monkeypatch.setattr(client_module, "validate_raw_round", lambda _payload: Validated())
+    monkeypatch.setattr(
+        client_module.urllib.request,
+        "urlopen",
+        _unpaid_urlopen(b'{"detail":{"code":"plan_required"}}'),
+    )
+    client = _client()
+    with pytest.raises(LedgerMindPlanRequiredError):
+        client.submit_round({})
+    with pytest.raises(LedgerMindPlanRequiredError):
+        client.retrieve_context(memory_space_id="space", query="protocol")
+    with pytest.raises(LedgerMindPlanRequiredError):
+        client.report_injection_event(
+            event_id="event-1", retrieval_request_id="retrieval-1", memory_space_id="space",
+            session_id="session", stage="hook_returned_turn_scoped", value_ids=["value-1"],
+        )
 
 
 def test_runtime_bootstrap_updates_endpoint_and_waits_for_health(
@@ -471,3 +608,69 @@ def test_runtime_bootstrap_releases_lease_when_service_never_becomes_ready(
         "lease-orphan",
         "--json",
     ]
+
+
+@pytest.mark.parametrize("failure", ["exit_code", "missing_binary"])
+def test_runtime_bootstrap_failure_names_the_status_command_for_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    class FakeClient:
+        endpoint = "http://127.0.0.1:8765"
+        timeout = 1.0
+
+    def run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if failure == "missing_binary":
+            raise FileNotFoundError(command[0])
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(lease_module.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="LedgerMind runtime bootstrap failed") as excinfo:
+        lease_module._bootstrap_runtime(
+            cast(Any, FakeClient()),
+            client_id="codex",
+            session_id="session-1",
+            command="ledgermind-local --profile test",
+        )
+
+    # The hint is built from the configured command, not from a hardcoded log path.
+    assert "`ledgermind-local --profile test runtime status`" in str(excinfo.value)
+
+
+def test_bootstrap_within_a_hook_budget_detaches_instead_of_killing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class FakeProcess:
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait")
+            raise subprocess.TimeoutExpired(cmd="ledgermind", timeout=timeout or 0.0)
+
+        def kill(self) -> None:
+            events.append("kill")
+
+    def popen(command: list[str], **kwargs: Any) -> FakeProcess:
+        assert "start_new_session" in kwargs or "creationflags" in kwargs
+        events.append("popen")
+        return FakeProcess()
+
+    def run(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("a hook budget must never wait in subprocess.run")
+
+    class FakeClient:
+        endpoint = "http://127.0.0.1:8765"
+        timeout = 5.0
+
+    monkeypatch.setattr(lease_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(lease_module.subprocess, "run", run)
+    with pytest.raises(lease_module.RuntimeBootstrapPendingError):
+        lease_module._bootstrap_runtime(
+            cast(Any, FakeClient()),
+            client_id="claude-code",
+            session_id="session-1",
+            command="ledgermind",
+            deadline=lease_module.time.monotonic() + 1.0,
+        )
+    # The child keeps running: killing it would orphan the runtime it is starting.
+    assert events == ["popen", "wait"]

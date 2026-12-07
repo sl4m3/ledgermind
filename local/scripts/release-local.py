@@ -5,6 +5,10 @@ The checkout is only used as a clean Git source of truth.  Packaging, wheel
 inspection, installation, smoke tests, and the release manifest all happen in
 external temporary/output directories so a successful release cannot leave a
 ``dist`` or ``egg-info`` copy that is accidentally published later.
+
+Release checklist step: once every asset of the GitHub release is published,
+run ``release-local.py checksums --assets-dir <directory with all assets>``,
+check the result with ``sha256sum -c``, and commit ``local/checksums/<version>.sha256``.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from zipfile import ZipFile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+CHECKSUMS_DIR = ROOT / "checksums"
 COMPONENT = "ledgermind-local"
 MANIFEST_NAME = f"{COMPONENT}-manifest.json"
 PACKAGE = "ledgermind_local"
@@ -604,11 +609,57 @@ def verify(args: argparse.Namespace) -> Path:
     return path
 
 
+def write_checksums(args: argparse.Namespace) -> Path:
+    """Write ``checksums/<version>.sha256`` covering every published asset.
+
+    The file uses the ``sha256sum`` format, so ``sha256sum -c`` checks a download
+    of the whole release against it.  An existing file is never replaced: remove
+    it by hand when a release has to be re-recorded.
+    """
+
+    if args.assets_dir is None:
+        raise ReleaseError("checksums requires --assets-dir")
+    assets = Path(args.assets_dir).expanduser().resolve()
+    if not assets.is_dir():
+        raise ReleaseError(f"release assets directory does not exist: {assets}")
+    names = sorted(path.name for path in assets.iterdir() if path.is_file())
+    if not names:
+        raise ReleaseError(f"release assets directory contains no files: {assets}")
+    destination_dir = (
+        Path(args.checksums_dir).expanduser().resolve()
+        if args.checksums_dir is not None
+        else CHECKSUMS_DIR
+    )
+    destination = destination_dir / f"{_version(ROOT)}.sha256"
+    if destination.exists():
+        raise ReleaseError(f"checksum file already exists: {destination}")
+    lines = [f"{_sha256(assets / name)}  {name}" for name in names]
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(destination)
+    return destination
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "verify"), nargs="?", default="build")
+    parser.add_argument(
+        "command",
+        choices=("build", "verify", "checksums"),
+        nargs="?",
+        default="build",
+    )
     parser.add_argument("--output", type=Path, help="external release output directory")
     parser.add_argument("--manifest", type=Path, help="manifest to verify")
+    parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        help="directory holding every published release asset (checksums command)",
+    )
+    parser.add_argument(
+        "--checksums-dir",
+        type=Path,
+        help="directory for <version>.sha256 (default: local/checksums)",
+    )
     parser.add_argument(
         "--dependency-wheel",
         action="append",
@@ -628,6 +679,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "build":
             build(args)
+        elif args.command == "checksums":
+            write_checksums(args)
         else:
             verify(args)
     except (ReleaseError, OSError, subprocess.SubprocessError) as exc:

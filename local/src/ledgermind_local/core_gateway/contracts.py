@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +11,36 @@ from typing import Any, Literal
 
 from ..embedding_purpose import validate_embedding_purpose
 from ..inference.strict import STRICT_JSON_SCHEMA_MODE, validate_strict_requirement
+
+ROUND_SEMANTIC_OUTPUT_BUDGET_ENV = "LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET"
+# Single output-token ceiling shared by model requests and the Round Semantic
+# output budget environment variable.
+MAX_OUTPUT_TOKENS = 50_000
+# ASCII digits only: int() alone would also accept signs, underscores, and
+# non-ASCII digits.
+_DECIMAL_DIGITS = re.compile(r"[0-9]+")
+
+
+def parse_output_budget(raw: str | None) -> int | None:
+    """Return the trimmed output budget when it is within 1..MAX_OUTPUT_TOKENS.
+
+    Only ASCII decimal digits are accepted once surrounding whitespace is
+    trimmed. Returns None for unset, malformed, or out-of-range values.
+    """
+
+    if raw is None:
+        return None
+    text = raw.strip()
+    if _DECIMAL_DIGITS.fullmatch(text) is None:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        # Digit strings beyond Python's int conversion limit.
+        return None
+    if not 1 <= value <= MAX_OUTPUT_TOKENS:
+        return None
+    return value
 
 
 class CoreGatewayError(RuntimeError):
@@ -248,7 +279,7 @@ class CoreExecutionTask:
             if (
                 isinstance(max_output_tokens, bool)
                 or not isinstance(max_output_tokens, int)
-                or not 1 <= max_output_tokens <= 50_000
+                or not 1 <= max_output_tokens <= MAX_OUTPUT_TOKENS
             ):
                 raise TypeError("model_request.max_output_tokens must be an integer")
             response_format = self.model_request.get("response_format")
@@ -987,6 +1018,7 @@ class RunControlMaintenanceCommand:
     retry_memory_space_id: str | None = None
     retry_only: bool = False
     automatic_recovery: bool = False
+    retention_only: bool = False
 
     def __post_init__(self) -> None:
         _required(self.request_id, "request_id")
@@ -1016,15 +1048,28 @@ class RunControlMaintenanceCommand:
             raise TypeError("retry_only must be boolean")
         if not isinstance(self.automatic_recovery, bool):
             raise TypeError("automatic_recovery must be boolean")
+        if not isinstance(self.retention_only, bool):
+            raise TypeError("retention_only must be boolean")
         if self.retry_only and not self.retry_failed_round_semantic:
             raise ValueError("retry_only requires retry_failed_round_semantic")
         if self.automatic_recovery and not self.retry_failed_round_semantic:
             raise ValueError("automatic_recovery requires retry_failed_round_semantic")
+        if self.retention_only and (
+            self.retry_failed_round_semantic
+            or self.retry_only
+            or self.automatic_recovery
+        ):
+            raise ValueError(
+                "retention_only is incompatible with retry_failed_round_semantic, "
+                "retry_only and automatic_recovery"
+            )
 
     def to_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {}
-        if self.embedding_profiles is not None:
+        if self.embedding_profiles is not None and not self.retention_only:
             payload["embedding_profiles"] = self.embedding_profiles
+        if self.retention_only:
+            payload["retention_only"] = True
         if self.retry_failed_round_semantic:
             payload["retry_failed_round_semantic"] = True
             payload["retry_limit"] = self.retry_limit
@@ -1055,6 +1100,7 @@ class ControlMaintenanceResult:
     cleanup_candidate_count: int = 0
     objects_consolidated: int = 0
     retried_failed_round_semantic: int = 0
+    erased_failed_rounds: int = 0
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> ControlMaintenanceResult:
@@ -1075,6 +1121,7 @@ class ControlMaintenanceResult:
                 "terminal_task_rows_deleted",
                 "cleanup_candidate_count",
                 "retried_failed_round_semantic",
+                "erased_failed_rounds",
             },
             "control maintenance result",
         )
@@ -1103,6 +1150,9 @@ class ControlMaintenanceResult:
             retried_failed_round_semantic=_non_negative_int(
                 payload.get("retried_failed_round_semantic", 0),
                 "retried_failed_round_semantic",
+            ),
+            erased_failed_rounds=_non_negative_int(
+                payload.get("erased_failed_rounds", 0), "erased_failed_rounds"
             ),
             missing_card_embeddings=_non_negative_int(
                 payload.get("missing_card_embeddings"), "missing_card_embeddings"
@@ -1139,6 +1189,7 @@ class ControlMaintenanceResult:
             "diagnostic_rows_deleted": self.diagnostic_rows_deleted,
             "terminal_task_rows_deleted": self.terminal_task_rows_deleted,
             "cleanup_candidate_count": self.cleanup_candidate_count,
+            "erased_failed_rounds": self.erased_failed_rounds,
         }
 
 
@@ -1254,6 +1305,8 @@ class ObjectFacetStatistics:
 
 
 __all__ = [
+    "MAX_OUTPUT_TOKENS",
+    "ROUND_SEMANTIC_OUTPUT_BUDGET_ENV",
     "ControlMaintenanceResult",
     "CoreCapabilityError",
     "CoreExecutionResult",
@@ -1275,4 +1328,5 @@ __all__ = [
     "SubmitExecutionResult",
     "SubmitExecutionResultCommand",
     "TransientCoreError",
+    "parse_output_budget",
 ]

@@ -13,13 +13,22 @@ The supported secure release target is deliberately narrow:
 | Operating system | CPU architecture | Execution mode | Required isolation |
 | --- | --- | --- | --- |
 | Linux | x86_64 | directly on the host | mandatory, verified bubblewrap (`bwrap`) |
-| Linux | aarch64 | directly on the host | mandatory, verified bubblewrap (`bwrap`) |
-| macOS | arm64 (Apple Silicon), x86_64 | directly on the host | mandatory, verified Seatbelt (`sandbox-exec`) |
-| Windows 10/11 | x86_64 | directly on the host | mandatory, verified AppContainer + Job Object |
 
-The architecture names above are the native targets (`x86_64`/`amd64`
-and `aarch64`/`arm64`). The service is not declared secure-release supported
-inside container runtimes or unverified emulation layers.
+Linux x86_64 is the only platform that `install.md` lists as supported for
+installation in 5.3.0, and it is the only platform with a signed installer in
+that release. Builds are published for Linux x86_64 only (glibc 2.34+).
+Linux aarch64 is not a supported secure-release target for this release, and no
+build of it is published.
+
+macOS and Windows 10/11 are not supported secure-release targets in 5.3.0.
+The code has native isolation paths for them: Seatbelt `sandbox-exec` on macOS,
+and AppContainer with Job Object on Windows. macOS, Windows and Linux on ARM are
+not available yet: no installer or build is published for them, and this
+document does not classify them as a supported secure release.
+
+The architecture name above is the native target (`x86_64`/`amd64`). The service
+is not declared secure-release supported inside container runtimes or unverified
+emulation layers.
 
 ### Host and sandbox requirements
 
@@ -68,7 +77,7 @@ secure-release decisions.
 ## Deterministic capability check
 
 The focused platform test runs a real `build_sandbox_plan` probe on Linux
-x86_64/aarch64 and requires the resulting secure plan to use `bwrap` and report
+x86_64 and requires the resulting secure plan to use `bwrap` and report
 all required measured guarantees:
 
 ```bash

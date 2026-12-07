@@ -2,11 +2,12 @@
 # to the signed installer bundle. GitHub HTTPS is the initial trust anchor.
 $ErrorActionPreference = 'Stop'
 
-$Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-if ($Arch -ne [System.Runtime.InteropServices.Architecture]::X64) {
-  [Console]::Error.WriteLine("LedgerMind supports Windows x86_64 only (detected $Arch)")
-  exit 3
-}
+# No Windows installer is published with LedgerMind Local: the release assets
+# are Linux x86_64 only.  Stop before any download, with the exit code that
+# install.sh uses for unsupported platforms.  The download below is kept for
+# the release that publishes the Windows asset.
+[Console]::Error.WriteLine("The LedgerMind Local installer is not published for Windows yet. Builds are published for Linux x86_64 only (glibc 2.34+). Platform support: https://github.com/sl4m3/ledgermind/blob/main/local/docs/platform-support.md")
+exit 3
 
 $Asset = "ledgermind-installer-windows-x86_64.zip"
 $BaseUrl = if ($env:LEDGERMIND_RELEASE_BASE_URL) { $env:LEDGERMIND_RELEASE_BASE_URL } else { "https://github.com/sl4m3/ledgermind/releases/latest/download" }

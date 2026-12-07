@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from ledgermind_protocol import ContextView
 
-from ...runtime.client import LedgerMindClient
+from ...runtime.client import LedgerMindClient, LedgerMindPlanRequiredError
 from ...runtime.delivery import DeliveryWorker
 from ...runtime.endpoint import resolve_runtime_endpoint, runtime_state_running
 from ...runtime.lease import RuntimeLease
@@ -135,23 +135,17 @@ def _safe_migrate_spool(spool: FileSpool) -> None:
 
 
 def _migrate_spool_locked(spool: FileSpool) -> None:
-    """Migrate the spool under its own lock.
+    """Migrate the spool under the shared transition lock.
 
-    Concurrent plugin loads (two hosts, a restart overlapping a live process)
-    would otherwise rewrite the same records at once. The lock is non-blocking
-    and best-effort: migration is idempotent and runs again on the next load or
-    drain, so waiting inside plugin startup is not worth it. It is deliberately
-    not ``delivery-worker.lock``: that lock belongs to the drain process, and
-    the two roles must not share a lock file.
+    Migration moves claims back to ready/, so it must not run beside a drain or a
+    concurrent plugin load (two hosts, a restart overlapping a live process). The
+    lock is non-blocking and best-effort: migration is idempotent and runs again on
+    the next load or drain, so waiting inside plugin startup is not worth it.
     """
 
-    from ...runtime.platform import file_lock
-
-    spool.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = spool.root / "spool-migration.lock"
-    with file_lock(lock_path, blocking=False) as acquired:
+    with spool.transition_lock() as acquired:
         if not acquired:
-            return  # another process is migrating this queue right now
+            return  # a drain or another load holds the queue right now
         _safe_migrate_spool(spool)
 
 
@@ -430,6 +424,19 @@ class HermesPluginRuntime:
                     )
                     return None
                 logger.debug("context retrieval timed out; retrying")
+            except LedgerMindPlanRequiredError as exc:
+                # No active Cloud Flex package: the server refuses every retry the same
+                # way, so the prompt gets one recall request and the final-failure result.
+                _append_hook_trace(
+                    {
+                        "event": "pre_llm_call_failure",
+                        "session_id": state.session_id,
+                        "round_id": state.round_id,
+                        "failure_code": f"context_{type(exc).__name__}",
+                    }
+                )
+                logger.debug("context retrieval failed: %s", type(exc).__name__)
+                return None
             except Exception as exc:  # noqa: BLE001
                 if attempt == _MAX_CONTEXT_RETRIEVAL_ATTEMPTS - 1:
                     _append_hook_trace(

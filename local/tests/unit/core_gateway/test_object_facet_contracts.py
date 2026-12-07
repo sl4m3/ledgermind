@@ -213,6 +213,30 @@ def test_control_maintenance_accepts_core_consolidation_counter() -> None:
     assert result.objects_consolidated == 0
 
 
+def test_control_maintenance_parses_erased_failed_rounds() -> None:
+    payload = {
+        "status": "completed",
+        "memory_echoes_reconciled": 0,
+        "stats_rebuilt": 0,
+        "stale_jobs_recovered": 0,
+        "findings_created": 0,
+        "duplicate_object_findings": 0,
+        "missing_card_embeddings": 0,
+        "missing_facet_embeddings": 0,
+        "integrity_errors": 0,
+    }
+
+    assert ControlMaintenanceResult.from_payload(payload).erased_failed_rounds == 0
+    assert (
+        ControlMaintenanceResult.from_payload(
+            {**payload, "erased_failed_rounds": 7}
+        ).erased_failed_rounds
+        == 7
+    )
+    with pytest.raises(ValueError, match="erased_failed_rounds"):
+        ControlMaintenanceResult.from_payload({**payload, "erased_failed_rounds": -1})
+
+
 def test_control_maintenance_replay_is_explicit_and_bounded() -> None:
     default = RunControlMaintenanceCommand("maintenance")
     replay = RunControlMaintenanceCommand(
@@ -240,6 +264,34 @@ def test_control_maintenance_replay_is_explicit_and_bounded() -> None:
         RunControlMaintenanceCommand("replay", retry_memory_space_id="x" * 201)
     with pytest.raises(ValueError, match="requires"):
         RunControlMaintenanceCommand("replay", automatic_recovery=True)
+
+
+def test_control_maintenance_retention_only_is_lightweight_and_exclusive() -> None:
+    command = RunControlMaintenanceCommand(
+        "retention",
+        embedding_profiles={"space": {"purpose": "object_card"}},
+        retention_only=True,
+    )
+    assert command.to_payload() == {"retention_only": True}
+
+    with pytest.raises(ValueError, match="retention_only"):
+        RunControlMaintenanceCommand(
+            "retention", retention_only=True, retry_failed_round_semantic=True
+        )
+    with pytest.raises(ValueError, match="retention_only"):
+        RunControlMaintenanceCommand(
+            "retention",
+            retention_only=True,
+            retry_failed_round_semantic=True,
+            retry_only=True,
+        )
+    with pytest.raises(ValueError, match="retention_only"):
+        RunControlMaintenanceCommand(
+            "retention",
+            retention_only=True,
+            retry_failed_round_semantic=True,
+            automatic_recovery=True,
+        )
 
 
 def test_object_facet_statistics_excludes_legacy_superseded_value_count() -> None:

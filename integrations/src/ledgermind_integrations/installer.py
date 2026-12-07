@@ -5,12 +5,15 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from pathlib import Path
 from uuid import uuid4
 
 _PLUGIN_INIT = 'from ledgermind_integrations.adapters.hermes.plugin_entry import register\n\n__all__ = ["register"]\n'
+# A site-packages directory bound to one CPython minor version, e.g. lib/python3.14/site-packages.
+_SITE_PACKAGES_VERSION = re.compile(r"python(\d+)\.(\d+)[\\/]site-packages")
 
 
 def _plugin_init(extra_python_paths: Sequence[str | Path] | None = None) -> str:
@@ -24,12 +27,16 @@ def _plugin_init(extra_python_paths: Sequence[str | Path] | None = None) -> str:
     lines = ["import sys", ""]
     for path in paths:
         rendered = repr(path)
-        lines.extend(
-            (
-                f"if {rendered} not in sys.path:",
-                f"    sys.path.append({rendered})",
+        condition = f"if {rendered} not in sys.path:"
+        version = _SITE_PACKAGES_VERSION.search(path)
+        if version is not None:
+            # Compiled wheels (pydantic_core and similar) load only in the CPython minor version
+            # they were built for, so such a directory is injected only into that interpreter.
+            major, minor = version.group(1), version.group(2)
+            condition = (
+                f"if sys.version_info[:2] == ({major}, {minor}) and {rendered} not in sys.path:"
             )
-        )
+        lines.extend((condition, f"    sys.path.append({rendered})"))
     lines.extend(["", _PLUGIN_INIT.rstrip()])
     return "\n".join(lines) + "\n"
 

@@ -57,14 +57,19 @@ class HermesWorkerLoop:
 
     def run_once(self) -> bool:
         did_work = False
-        try:
-            did_work = self.pending_worker.run_once(self.pending_resolver) > 0 or did_work
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("pending capture cycle failed: %s", type(exc).__name__)
-        try:
-            did_work = self.delivery_worker.run_once() or did_work
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("delivery cycle failed: %s", type(exc).__name__)
+        # Both passes move records between queues (captures into ready/, claims out of it),
+        # so they run under the spool's transition lock. A busy queue skips this cycle.
+        with self.delivery_worker.spool.transition_lock() as acquired:
+            if not acquired:
+                return False
+            try:
+                did_work = self.pending_worker.run_once(self.pending_resolver) > 0 or did_work
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("pending capture cycle failed: %s", type(exc).__name__)
+            try:
+                did_work = self.delivery_worker.run_once() or did_work
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("delivery cycle failed: %s", type(exc).__name__)
         return did_work
 
     def _run(self) -> None:

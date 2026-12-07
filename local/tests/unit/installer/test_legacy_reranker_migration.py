@@ -59,8 +59,8 @@ configure_mod = importlib.import_module(
 install_mod = importlib.import_module("ledgermind_local.installer.operations.install")
 
 LEGACY = "LEGACY_CPU_RERANKER"
-# RuntimeSupervisor.status() appends a pid line to this lock on every call,
-# whatever the configuration; it is the only change allowed for doctor/status.
+# RuntimeSupervisor.status() takes this lock on every call, whatever the
+# configuration; it is the only change allowed for doctor/status.
 RUNTIME_LOCK = ".local/state/ledgermind/runtime.lock"
 DRY_RUN_RERANKER_NOTE = (
     "Dry run: the reranker choice is not saved; ledgermind update will ask again."

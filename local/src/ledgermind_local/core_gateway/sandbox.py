@@ -18,6 +18,7 @@ from typing_extensions import Self
 from ledgermind_inference.semantic_contract import RESOLUTION_PIPELINES
 
 from ..platform import IS_LINUX, IS_MACOS, IS_WINDOWS
+from .contracts import ROUND_SEMANTIC_OUTPUT_BUDGET_ENV, parse_output_budget
 from .isolation import IsolationCapabilities, IsolationPlan, IsolationRequirements
 from .security_policy import (
     CORE_ALLOWED_RUNTIME_INJECTED_ENVIRONMENT_KEYS,
@@ -978,6 +979,12 @@ def _sanitized_environment(core_data_dir: Path) -> dict[str, str]:
         CORE_ALLOWED_STATIC_ENVIRONMENT_KEYS
         | CORE_ALLOWED_RUNTIME_INJECTED_ENVIRONMENT_KEYS
     ):
+        if name == ROUND_SEMANTIC_OUTPUT_BUDGET_ENV:
+            # Forward only the normalized budget; malformed values are dropped.
+            budget = parse_output_budget(os.environ.get(name))
+            if budget is not None:
+                environment[name] = str(budget)
+            continue
         value = fixed_values.get(name, os.environ.get(name))
         if value:
             environment[name] = value
