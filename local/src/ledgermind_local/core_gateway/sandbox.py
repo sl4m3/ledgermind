@@ -64,6 +64,7 @@ port = int(sys.argv[4])
 expected_environment = set(json.loads(sys.argv[5]))
 write_marker = core_dir / sys.argv[6]
 sentinel_fd = int(sys.argv[7])
+rounds_parent_blocked = sys.argv[8] == "1"
 
 try:
     connection = socket.create_connection(("127.0.0.1", port), timeout=0.25)
@@ -88,6 +89,12 @@ if rounds_path is not None:
         rounds_path.read_bytes()
     except OSError:
         rounds_database_hidden = True
+elif rounds_parent_blocked and blocked_hidden:
+    # The database has not been created yet, so it cannot be read.  A
+    # filesystem-isolated backend that hides its parent directory hides the
+    # future database as well; an unshare-style backend (blocked_hidden is
+    # False) provides no such guarantee.
+    rounds_database_hidden = True
 
 try:
     write_marker.write_bytes(b"isolation-probe")
@@ -519,8 +526,18 @@ def _build_probe_invocation(
     )
     blocked_markers = [str(path) for path in context.marker_paths]
     rounds_path = ""
-    if context.rounds_database_path is not None and context.rounds_database_path.is_file():
-        rounds_path = str(context.rounds_database_path)
+    rounds_parent_blocked = False
+    if context.rounds_database_path is not None:
+        if context.rounds_database_path.is_file():
+            rounds_path = str(context.rounds_database_path)
+        else:
+            # A fresh installation has no rounds.db yet.  Report whether the
+            # database parent is hidden by the sandbox so the probe can still
+            # establish the guarantee for the future database file.
+            rounds_parent_blocked = any(
+                _is_path_within(context.rounds_database_path, blocked)
+                for blocked in context.blocked_data_dirs
+            )
     probe = (
         str(Path(sys.executable).expanduser().resolve()),
         "-S",
@@ -533,6 +550,7 @@ def _build_probe_invocation(
         json.dumps(expected),
         context.write_marker_name,
         str(context.sentinel_fd if context.sentinel_fd is not None else -1),
+        "1" if rounds_parent_blocked else "0",
     )
     if prefix:
         if separator is not None:

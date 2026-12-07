@@ -2,17 +2,36 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
 from ledgermind_local.core_gateway.isolation import IsolationRequirements
 from ledgermind_local.core_gateway.sandbox import (
     SandboxLevel,
     SandboxUnavailableError,
+    _build_probe_invocation,
     _ProbeResult,
     _sandbox_environment,
     _sanitized_environment,
     build_sandbox_plan,
 )
+
+
+def _fake_probe_context(
+    tmp_path: Path,
+    rounds_database_path: Path | None,
+    blocked_data_dirs: tuple[Path, ...],
+):
+    return SimpleNamespace(
+        core_data_dir=tmp_path / "core",
+        blocked_data_dirs=blocked_data_dirs,
+        rounds_database_path=rounds_database_path,
+        marker_paths=(),
+        port=12345,
+        write_marker_name="probe-write-marker",
+        sentinel_fd=-1,
+    )
 
 
 def test_missing_network_sandbox_is_partial_when_not_required(
@@ -254,6 +273,62 @@ def test_permissive_profile_reports_missing_capabilities(tmp_path: Path, monkeyp
     assert plan.capabilities.rounds_database_hidden is False
     assert plan.capabilities.filesystem_allowlisted is False
     assert plan.capabilities.sandbox_backend == "none"
+
+
+def test_probe_marks_missing_rounds_database_inside_blocked_dir(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    rounds_database = home / "rounds.db"
+    assert not rounds_database.exists()
+
+    invocation = _build_probe_invocation(
+        (), _fake_probe_context(tmp_path, rounds_database, (home,))
+    )
+
+    assert invocation[6] == ""
+    assert invocation[-2:] == ("-1", "1")
+
+
+def test_probe_marks_missing_rounds_database_equal_to_blocked_dir(
+    tmp_path: Path,
+) -> None:
+    rounds_database = tmp_path / "home"
+
+    invocation = _build_probe_invocation(
+        (), _fake_probe_context(tmp_path, rounds_database, (rounds_database,))
+    )
+
+    assert invocation[6] == ""
+    assert invocation[-1] == "1"
+
+
+def test_probe_does_not_mark_missing_rounds_database_outside_blocked_dirs(
+    tmp_path: Path,
+) -> None:
+    rounds_database = tmp_path / "home" / "rounds.db"
+
+    invocation = _build_probe_invocation(
+        (),
+        _fake_probe_context(tmp_path, rounds_database, (tmp_path / "other",)),
+    )
+
+    assert invocation[6] == ""
+    assert invocation[-1] == "0"
+
+
+def test_probe_passes_existing_rounds_database_path_without_parent_flag(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    rounds_database = home / "rounds.db"
+    rounds_database.write_bytes(b"existing fixture")
+
+    invocation = _build_probe_invocation(
+        (), _fake_probe_context(tmp_path, rounds_database, (home,))
+    )
+
+    assert invocation[6] == str(rounds_database)
+    assert invocation[-1] == "0"
 
 
 def test_sanitized_environment_allows_locale_context_but_not_secrets(
