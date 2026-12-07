@@ -426,12 +426,16 @@ def _merge_hooks(
                 copy = dict(group)
                 copy["hooks"] = retained
                 cleaned.append(copy)
-        handler: dict[str, Any] = {"type": "command", "command": command, "timeout": timeout}
+        handler_entry: dict[str, Any] = {
+            "type": "command",
+            "command": command,
+            "timeout": timeout,
+        }
         if IS_WINDOWS and spec.target_id == "claude-code":
-            handler["shell"] = "bash"
+            handler_entry["shell"] = "bash"
         if host_event in spec.background_events:
-            handler["async"] = True
-        cleaned.append({"hooks": [handler]})
+            handler_entry["async"] = True
+        cleaned.append({"hooks": [handler_entry]})
         hooks[host_event] = cleaned
 
 

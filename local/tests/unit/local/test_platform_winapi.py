@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 from ctypes import wintypes
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -119,7 +121,14 @@ def test_windows_sandbox_win32_apis_have_explicit_64_bit_signatures(
         out_ptr._obj.value = 0x123456789ABC  # > 32-bit pointer
         return 0
 
-    def fake_create_sid(_prof: object, _disp: object, _desc: object, _caps: object, _cnt: object, out_ptr: object) -> int:
+    def fake_create_sid(
+        _prof: object,
+        _disp: object,
+        _desc: object,
+        _caps: object,
+        _cnt: object,
+        out_ptr: object,
+    ) -> int:
         out_ptr._obj.value = 0x223456789ABC
         return 0
 
@@ -127,7 +136,9 @@ def test_windows_sandbox_win32_apis_have_explicit_64_bit_signatures(
         out_str._obj.value = "S-1-15-2-1-2-3"
         return 1
 
-    def fake_attr_size(ptr: object, _count: object, _flags: object, size_ptr: object) -> int:
+    def fake_attr_size(
+        ptr: object, _count: object, _flags: object, size_ptr: object
+    ) -> int:
         size_ptr._obj.value = 64
         return 0 if ptr is None else 1
 
@@ -145,8 +156,8 @@ def test_windows_sandbox_win32_apis_have_explicit_64_bit_signatures(
     kernel32.GetExitCodeProcess.side_effect = fake_exit_code
 
     fake_windll = SimpleNamespace(kernel32=kernel32, advapi32=advapi32, userenv=userenv)
-    monkeypatch.setattr(windows_sandbox.ctypes, "windll", fake_windll, raising=False)
-    monkeypatch.delattr(windows_sandbox.ctypes, "WinDLL", raising=False)
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.delattr(ctypes, "WinDLL", raising=False)
     monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "MissingWindows"))
     monkeypatch.setenv("PATH", "")
 
@@ -156,7 +167,7 @@ def test_windows_sandbox_win32_apis_have_explicit_64_bit_signatures(
     exe_path.parent.mkdir()
     exe_path.write_bytes(b"")
 
-    with mock.patch.object(windows_sandbox.subprocess, "run") as icacls_run:
+    with mock.patch.object(subprocess, "run") as icacls_run:
         rc = windows_sandbox.run_in_appcontainer(
             [str(exe_path), "--database", str(core_dir / "knowledge.db")],
             core_dir=core_dir,
@@ -172,7 +183,11 @@ def test_windows_sandbox_win32_apis_have_explicit_64_bit_signatures(
     assert userenv.CreateAppContainerProfile.restype is ctypes.c_int32
     assert advapi32.ConvertSidToStringSidW.restype is wintypes.BOOL
     # First arg must have a key starting with 'aKey' before 'SYSTEMROOT' before 'zKey' (case-insensitive sort).
-    env_raw = windows_sandbox._build_env_block({"zKey": "1", "aKey": "2", "SYSTEMROOT": r"C:\Windows"})
-    assert env_raw.value == "aKey=2\0SYSTEMROOT=C:\\Windows\0zKey=1\0\0" or env_raw[:].startswith("aKey=2\0SYSTEMROOT=")
+    env_raw = windows_sandbox._build_env_block(
+        {"zKey": "1", "aKey": "2", "SYSTEMROOT": r"C:\Windows"}
+    )
+    assert env_raw.value == "aKey=2\0SYSTEMROOT=C:\\Windows\0zKey=1\0\0" or "".join(
+        env_raw[:]
+    ).startswith("aKey=2\0SYSTEMROOT=")
     assert icacls_run.call_count >= 3
     assert windows_sandbox._icacls_executable() == "icacls"

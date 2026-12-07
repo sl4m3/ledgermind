@@ -163,9 +163,9 @@ def _create_windows_dir_link(target: Path, link_path: Path) -> None:
         return
     except OSError:
         pass
-    import _winapi  # type: ignore[import-not-found]
+    import _winapi
 
-    _winapi.CreateJunction(str(target.resolve()), str(link_path))
+    _winapi.CreateJunction(str(target.resolve()), str(link_path))  # type: ignore[attr-defined]
 
 
 def atomic_dir_link(target: Path, link: Path) -> None:
@@ -194,8 +194,10 @@ def atomic_dir_link(target: Path, link: Path) -> None:
     except BaseException:
         remove_dir_link(temporary)
         temporary.unlink(missing_ok=True)
-        if backup is not None and (is_dir_link(backup) or backup.exists()) and not (
-            is_dir_link(link) or link.exists()
+        if (
+            backup is not None
+            and (is_dir_link(backup) or backup.exists())
+            and not (is_dir_link(link) or link.exists())
         ):
             with suppress(OSError):
                 if is_dir_link(backup):

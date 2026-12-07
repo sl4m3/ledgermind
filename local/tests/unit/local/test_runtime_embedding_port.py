@@ -4,6 +4,7 @@ import socket
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -23,7 +24,7 @@ def _free_port() -> int:
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         probe.bind((LOOPBACK, 0))
-        return probe.getsockname()[1]
+        return int(probe.getsockname()[1])
     finally:
         probe.close()
 
@@ -73,7 +74,7 @@ def _runtime(paths: InstallerPaths, port: int) -> RuntimeSupervisor:
 
 def _acquire(
     paths: InstallerPaths,
-    commands: dict[str, tuple[str, ...]],
+    commands: dict[str, Sequence[str]],
     clock: dict[str, float],
     *,
     at: float,
@@ -94,18 +95,18 @@ def _reap_embedding(supervisor: RuntimeSupervisor) -> None:
 
 def _status_at(
     paths: InstallerPaths,
-    commands: dict[str, tuple[str, ...]],
+    commands: dict[str, Sequence[str]],
     clock: dict[str, float],
     *,
     at: float,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     clock["value"] = at
     return RuntimeSupervisor(
         paths, commands=commands, automatic_shutdown=False
     ).status()
 
 
-def _stop_all(paths: InstallerPaths, commands: dict[str, tuple[str, ...]]) -> None:
+def _stop_all(paths: InstallerPaths, commands: dict[str, Sequence[str]]) -> None:
     supervisor = RuntimeSupervisor(paths, commands=commands, automatic_shutdown=False)
     supervisor.stop(force=True)
 
@@ -159,7 +160,7 @@ def test_busy_embedding_port_is_reported_by_status_and_launch_log(
         )
         clock["value"] = T0
         supervisor.acquire(client="agent", session_id="embedding")
-        status = supervisor.status()
+        status = cast(dict[str, Any], supervisor.status())
     finally:
         foreign.close()
 
@@ -192,7 +193,7 @@ def test_free_embedding_port_starts_without_a_recall_failure(tmp_path: Path) -> 
     )
     try:
         supervisor.acquire(client="agent", session_id="embedding")
-        status = supervisor.status()
+        status = cast(dict[str, Any], supervisor.status())
     finally:
         supervisor.stop(force=True)
 
@@ -276,7 +277,7 @@ def test_busy_port_does_not_restart_local_on_each_acquire(
         for offset in (10, 20, 30):
             clock["value"] = T0 + offset
             _runtime(paths, port).acquire(client="agent", session_id="series")
-        status = _runtime(paths, port).status()
+        status = cast(dict[str, Any], _runtime(paths, port).status())
         pid_after = load_state(paths.runtime_state)["processes"]["local"]["pid"]
         log = (paths.logs_dir / "embedding.log").read_text(encoding="utf-8")
         series_starts = list(churn["starts"])
@@ -313,11 +314,11 @@ def test_freed_port_gets_the_embedding_on_the_next_scheduled_attempt(
         foreign.close()
         clock["value"] = T0 + 30
         _runtime(paths, port).acquire(client="agent", session_id="early")
-        early = _runtime(paths, port).status()
+        early = cast(dict[str, Any], _runtime(paths, port).status())
         early_log = log_path.read_text(encoding="utf-8")
         clock["value"] = T0 + 70
         _runtime(paths, port).acquire(client="agent", session_id="due")
-        status = _runtime(paths, port).status()
+        status = cast(dict[str, Any], _runtime(paths, port).status())
         log = log_path.read_text(encoding="utf-8")
     finally:
         foreign.close()
@@ -341,7 +342,7 @@ def test_crashing_embedding_never_restarts_local(
 ) -> None:
     flag = tmp_path / "crash"
     flag.write_text("", encoding="utf-8")
-    commands = {
+    commands: dict[str, Sequence[str]] = {
         "local": _local_command(),
         "embedding": _crashing_embedding(_free_port(), flag),
     }
@@ -391,7 +392,7 @@ def test_failing_embedding_is_retried_on_the_back_off_schedule(
     monkeypatch.setattr(RuntimeSupervisor, "_launch_embedding", counted_launch)
     flag = tmp_path / "crash"
     flag.write_text("", encoding="utf-8")
-    commands = {
+    commands: dict[str, Sequence[str]] = {
         "local": _local_command(),
         "embedding": _crashing_embedding(_free_port(), flag),
     }
@@ -436,7 +437,7 @@ def test_successful_start_resets_the_schedule(
 ) -> None:
     flag = tmp_path / "crash"
     flag.write_text("", encoding="utf-8")
-    commands = {
+    commands: dict[str, Sequence[str]] = {
         "local": _local_command(),
         "embedding": _crashing_embedding(_free_port(), flag),
     }

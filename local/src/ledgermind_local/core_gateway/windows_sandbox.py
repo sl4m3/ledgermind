@@ -128,7 +128,7 @@ def _bind_win32_apis() -> tuple[Any, Any, Any]:
     use_loaded = callable(win_dll) and (
         windll is None or type(windll).__name__ == "LibraryLoader"
     )
-    if use_loaded:
+    if use_loaded and win_dll is not None:
         kernel32 = win_dll("kernel32", use_last_error=True)
         advapi32 = win_dll("advapi32", use_last_error=True)
         userenv = win_dll("userenv", use_last_error=True)

@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
-from ...platform import IS_WINDOWS, executable_name, set_private_dir_mode, set_private_file_mode
+from ...platform import (
+    IS_WINDOWS,
+    executable_name,
+    set_private_dir_mode,
+    set_private_file_mode,
+)
 from ..config_writer import load_installer_config
 from ..download import download_artifact
 from ..errors import ConfigurationError, InstallerError, TransactionError

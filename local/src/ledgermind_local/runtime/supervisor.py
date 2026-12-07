@@ -29,6 +29,10 @@ from ..platform import (
     is_pid_running,
 )
 from .endpoint import DEFAULT_ENDPOINT, validate_endpoint
+from .leases import LeaseStore
+from .process import ProcessManager, process_start_ticks
+from .shutdown import should_shutdown
+from .state import load_state, write_state
 
 
 def _is_managed_local_launcher(command_token: object) -> bool:
@@ -37,10 +41,6 @@ def _is_managed_local_launcher(command_token: object) -> bool:
         "ledgermind-local.cmd",
         "ledgermind-local.exe",
     }
-from .leases import LeaseStore
-from .process import ProcessManager, process_start_ticks
-from .shutdown import should_shutdown
-from .state import load_state, write_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +116,11 @@ def _wall_clock() -> float:
     """Epoch seconds: the retry schedule is shared by separate CLI processes."""
 
     return time.time()
+
+
+def _failure_count(record: Mapping[str, object]) -> int:
+    failures = record.get("failures")
+    return failures if isinstance(failures, int) else 0
 
 
 def _embedding_retry_delay(failures: int) -> float:
@@ -439,13 +444,19 @@ class RuntimeSupervisor:
             commands = {}
         if "local" not in commands:
             names = (
-                ("ledgermind-local.cmd", executable_name("ledgermind-local"), "ledgermind-local")
+                (
+                    "ledgermind-local.cmd",
+                    executable_name("ledgermind-local"),
+                    "ledgermind-local",
+                )
                 if IS_WINDOWS
                 else ("ledgermind-local",)
             )
             for name in names:
                 local = self.paths.current_link / "bin" / name
-                if local.is_file() and (IS_WINDOWS or name.endswith(".cmd") or os.access(local, os.X_OK)):
+                if local.is_file() and (
+                    IS_WINDOWS or name.endswith(".cmd") or os.access(local, os.X_OK)
+                ):
                     commands["local"] = (
                         str(local),
                         "--home",
@@ -491,7 +502,9 @@ class RuntimeSupervisor:
         if not self._process_registry_path.is_file():
             return {}
         try:
-            return self._live_records(load_state(self._process_registry_path).get("processes"))
+            return self._live_records(
+                load_state(self._process_registry_path).get("processes")
+            )
         except (OSError, ValueError, json.JSONDecodeError):
             return {}
 
@@ -510,7 +523,9 @@ class RuntimeSupervisor:
         registered = self._registered_processes()
         recorded = self._live_records(state.get("processes", {}))
         processes = {**recorded, **registered}
-        if processes != registered or (not processes and self._process_registry_path.exists()):
+        if processes != registered or (
+            not processes and self._process_registry_path.exists()
+        ):
             self._register_processes(processes)
         if processes and self._all_commands_running(processes):
             if not state.get("running") or state.get("processes") != processes:
@@ -699,7 +714,7 @@ class RuntimeSupervisor:
     def _record_failure(
         self, record: Mapping[str, object], *, kind: str, reason: str, now: float
     ) -> dict[str, object]:
-        failures = int(record.get("failures") or 0) + 1
+        failures = _failure_count(record) + 1
         delay = _embedding_retry_delay(failures)
         updated: dict[str, object] = {
             "port": record.get("port"),
@@ -773,7 +788,7 @@ class RuntimeSupervisor:
                 "launched_at": now,
             }
         )
-        failures = int(record.get("failures") or 0)
+        failures = _failure_count(record)
         if failures:
             self._append_log(
                 "embedding", f"embedding started after {failures} failed attempt(s)"
@@ -791,7 +806,7 @@ class RuntimeSupervisor:
             return
         now = _wall_clock()
         record = self._settle_embedding(now)
-        failures = int(record.get("failures") or 0)
+        failures = _failure_count(record)
         if self._embedding_live():
             launched_at = record.get("launched_at")
             if (

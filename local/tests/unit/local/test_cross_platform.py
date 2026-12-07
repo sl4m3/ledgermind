@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import select
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +18,7 @@ import pytest
 from ledgermind_local import paths as service_paths_mod
 from ledgermind_local import platform as lm_platform
 from ledgermind_local.core_gateway import sandbox, windows_sandbox
+from ledgermind_local.core_gateway.isolation import IsolationCapabilities
 from ledgermind_local.installer import hardware, preflight
 from ledgermind_local.installer import paths as installer_paths_mod
 from ledgermind_local.installer.errors import UnsupportedPlatformError
@@ -403,7 +406,7 @@ def test_core_supervisor_windows_pipe_thread_real_ipc_timeout_and_crash(
         "build_sandbox_plan",
         lambda cmd, **_kw: SimpleNamespace(
             command=tuple(cmd),
-            capabilities=sandbox.IsolationCapabilities(sandbox_backend="test-pipe"),
+            capabilities=IsolationCapabilities(sandbox_backend="test-pipe"),
         ),
     )
 
@@ -461,7 +464,7 @@ def test_core_supervisor_windows_pipe_thread_real_ipc_timeout_and_crash(
         strict_isolation=False,
     )
     with mock.patch.object(
-        supervisor_mod.select,
+        select,
         "select",
         side_effect=AssertionError("select.select must not be used on Windows pipes"),
     ):
@@ -533,7 +536,7 @@ def test_windows_junction_and_bin_copy_fallback_without_symlink_privilege(
     from ledgermind_local.installer.operations import common as common_ops
 
     paths = paths_mod.InstallerPaths(home_override=tmp_path / "home")
-    release = paths.release_dir("5.3.0")
+    release = paths.release_dir("5.4.0")
     bin_dir = release / "bin"
     bin_dir.mkdir(parents=True)
     exe = bin_dir / "ledgermind.exe"
@@ -594,7 +597,7 @@ def test_runtime_supervisor_windows_and_coordinated_restore_sync_and_lifecycle(
     # 1. RuntimeSupervisor._live_pid uses is_pid_running on Windows (never os.kill)
     with (
         mock.patch.object(rt_sup, "is_pid_running", return_value=True) as running_mock,
-        mock.patch.object(rt_sup.os, "kill", side_effect=AssertionError("os.kill forbidden")),
+        mock.patch.object(os, "kill", side_effect=AssertionError("os.kill forbidden")),
     ):
         assert rt_sup.RuntimeSupervisor._live_pid(4242) == 4242
         running_mock.assert_called_once_with(4242)
@@ -602,7 +605,7 @@ def test_runtime_supervisor_windows_and_coordinated_restore_sync_and_lifecycle(
     # 2. CoordinatedRestoreService._sync_directory is a no-op on Windows even without os.O_DIRECTORY
     with (
         mock.patch.object(coordinated_restore, "IS_WINDOWS", True),
-        mock.patch.object(coordinated_restore.os, "open", side_effect=AssertionError("no open on win")),
+        mock.patch.object(os, "open", side_effect=AssertionError("no open on win")),
     ):
         coordinated_restore._sync_directory(tmp_path)
 
@@ -655,23 +658,30 @@ def test_runtime_supervisor_windows_and_coordinated_restore_sync_and_lifecycle(
     hook_cfg = tmp_path / "int-config.json"
     hook_cfg.write_text('{"target":"codex"}', encoding="utf-8")
     seen_payloads: list[dict[str, object]] = []
+
+    def fake_handle_hook(
+        _config: object, _event: object, payload: dict[str, object]
+    ) -> dict[str, str]:
+        seen_payloads.append(payload)
+        return {"additional_context": "Привет"}
+
     fake_lifecycle = SimpleNamespace(
         load_lifecycle_config=lambda _p: SimpleNamespace(target="codex"),
-        handle_hook=lambda _c, _e, p: seen_payloads.append(p) or {"additional_context": "Привет"},
+        handle_hook=fake_handle_hook,
         format_hook_output=lambda _t, _e, r: json.dumps(r, ensure_ascii=False),
     )
     with (
-        mock.patch.object(installer_cli.importlib, "import_module", return_value=fake_lifecycle),
-        mock.patch.object(installer_cli.sys, "stdin", io.StringIO('\ufeff{"session_id":"s1","prompt":"Тест"}')),
-        mock.patch.object(installer_cli.sys, "stdout", io.StringIO()),
+        mock.patch.object(importlib, "import_module", return_value=fake_lifecycle),
+        mock.patch.object(sys, "stdin", io.StringIO('\ufeff{"session_id":"s1","prompt":"Тест"}')),
+        mock.patch.object(sys, "stdout", io.StringIO()),
     ):
         assert installer_cli.main(["integration-hook", "--config", str(hook_cfg), "--event", "UserPromptSubmit"]) == 0
     assert seen_payloads[-1]["prompt"] == "Тест"
 
     with (
-        mock.patch.object(installer_cli.importlib, "import_module", return_value=fake_lifecycle),
-        mock.patch.object(installer_cli.sys, "stdin", io.StringIO("")),
-        mock.patch.object(installer_cli.sys, "stdout", io.StringIO()),
+        mock.patch.object(importlib, "import_module", return_value=fake_lifecycle),
+        mock.patch.object(sys, "stdin", io.StringIO("")),
+        mock.patch.object(sys, "stdout", io.StringIO()),
     ):
         assert installer_cli.main(["integration-hook", "--config", str(hook_cfg), "--event", "SessionStart"]) == 0
     assert seen_payloads[-1] == {}
@@ -698,7 +708,7 @@ def test_windows_probe_context_uses_crt_pipe_instead_of_socket_fileno(tmp_path: 
 
     with (
         mock.patch.object(sandbox, "IS_WINDOWS", True),
-        mock.patch.object(sandbox.socket, "socket", return_value=_FakeWinSock()),
+        mock.patch.object(socket, "socket", return_value=_FakeWinSock()),
     ):
         with sandbox._ProbeContext(
             core_data_dir=tmp_path,

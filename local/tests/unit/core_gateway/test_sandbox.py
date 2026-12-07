@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ def _fake_probe_context(
     tmp_path: Path,
     rounds_database_path: Path | None,
     blocked_data_dirs: tuple[Path, ...],
-):
+) -> Any:
     return SimpleNamespace(
         core_data_dir=tmp_path / "core",
         blocked_data_dirs=blocked_data_dirs,

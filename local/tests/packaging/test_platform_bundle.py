@@ -92,7 +92,9 @@ def _fixture(tmp_path: Path) -> tuple[list[str], Path, Ed25519PrivateKey]:
 
 
 @requires_bundle_tools
-def test_bundle_ships_local_and_core_licenses_under_the_signed_manifest(tmp_path):
+def test_bundle_ships_local_and_core_licenses_under_the_signed_manifest(
+    tmp_path: Path,
+) -> None:
     command, output, key = _fixture(tmp_path)
 
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -116,7 +118,7 @@ def test_bundle_ships_local_and_core_licenses_under_the_signed_manifest(tmp_path
         ).hexdigest()
 
 
-def test_bundle_build_fails_without_the_core_license(tmp_path):
+def test_bundle_build_fails_without_the_core_license(tmp_path: Path) -> None:
     command, output, _ = _fixture(tmp_path)
     missing = tmp_path / "missing-LICENSE"
     command[command.index("--core-license") + 1] = str(missing)
@@ -128,7 +130,7 @@ def test_bundle_build_fails_without_the_core_license(tmp_path):
     assert not output.exists()
 
 
-def test_bundle_builder_refuses_linux_aarch64(tmp_path):
+def test_bundle_builder_refuses_linux_aarch64(tmp_path: Path) -> None:
     command, output, _ = _fixture(tmp_path)
     command[command.index("--platform") + 1] = "linux-aarch64"
 

@@ -26,7 +26,6 @@ from ledgermind_local.core_gateway.maintenance import (
     RollbackRestoreCommand,
     RollbackRestoreResult,
 )
-
 from ledgermind_local.platform import IS_WINDOWS
 
 from .core_backup import (

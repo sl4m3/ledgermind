@@ -145,7 +145,7 @@ def test_stale_lock_race_admits_exactly_one_owner(
         encoding="utf-8",
     )
     monkeypatch.setattr(service_lock, "_GUARD_TIMEOUT_SECONDS", 0.2)
-    real_is_pid_running = service_lock.is_pid_running
+    real_is_pid_running = service_lock.is_pid_running  # type: ignore[attr-defined]
     first = ServiceLock(lock)
     second = ServiceLock(lock)
     second_errors: list[str] = []

@@ -33,7 +33,7 @@ def test_lock_file_is_not_opened_for_writing_while_held(
     open_lock: Callable[[Path], Any],
 ) -> None:
     lock_path = tmp_path / "install.lock"
-    real_file_lock = lock_module.file_lock
+    real_file_lock = lock_module.file_lock  # type: ignore[attr-defined]
     real_open = Path.open
     held = False
     write_modes: list[str] = []

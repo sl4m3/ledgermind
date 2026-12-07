@@ -563,7 +563,7 @@ def test_failed_core_sweep_is_retried_after_an_hour_and_purge_keeps_running(
         for item in caplog.records
         if item.getMessage() == "core round text sweep failed"
     ]
-    assert record.error_code == "core_unreachable"
+    assert getattr(record, "error_code", None) == "core_unreachable"
     assert "payload fragment" not in caplog.text
 
     clock.now = 3_599.0
