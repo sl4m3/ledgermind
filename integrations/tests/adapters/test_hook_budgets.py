@@ -77,6 +77,18 @@ class _SlowSubmitClient:
         return {"status": "accepted"}
 
 
+class _ConfirmingClient:
+    """Fake client whose reply is a confirmed durable round acceptance."""
+
+    def __init__(self) -> None:
+        self.timeout: float = 0.0
+        self.submitted: list[str] = []
+
+    def submit_round(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.submitted.append(str(payload["idempotency_key"]))
+        return {"accepted": True, "raw_round_id": "r1", "status": "accepted"}
+
+
 def _session_config(tmp_path: Path, **overrides: Any) -> LifecycleConfig:
     config = LifecycleConfig(
         target="codex",
@@ -243,6 +255,42 @@ def test_stop_delivery_starts_no_round_the_budget_cannot_finish(
     # so the other two rounds stay in the spool for the background worker or the next Stop.
     assert client.submitted == ["a"]
     assert spool.stats().ready_delivery == 2
+
+
+def test_stop_delivery_with_a_realistic_timeout_finishes_the_round(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _session_config(tmp_path, target="claude-code", request_timeout_seconds=30.0)
+    spool = FileSpool(config.spool_dir)
+    spool.enqueue_ready("r1", {"idempotency_key": "r1", "schema_version": 2})
+    client = _ConfirmingClient()
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    budget = hook_budget_seconds("claude-code", "Stop")
+    assert budget is not None and budget > config.request_timeout_seconds
+
+    bridge_module._deliver_ready(config, "session-1", deadline=time.monotonic() + budget)
+
+    assert client.submitted == ["r1"]
+    assert spool.stats().ready_delivery == 0
+
+
+def test_stop_delivery_with_a_timeout_longer_than_the_budget_starts_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = _session_config(tmp_path, target="claude-code", request_timeout_seconds=60.0)
+    spool = FileSpool(config.spool_dir)
+    spool.enqueue_ready("r1", {"idempotency_key": "r1", "schema_version": 2})
+    client = _ConfirmingClient()
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    budget = hook_budget_seconds("claude-code", "Stop")
+    assert budget is not None and budget < config.request_timeout_seconds
+
+    bridge_module._deliver_ready(config, "session-1", deadline=time.monotonic() + budget)
+
+    # A whole 60 s timeout never fits the 59 s Stop budget: the round waits for
+    # the background worker. This is the configuration behind the earlier race.
+    assert client.submitted == []
+    assert spool.stats().ready_delivery == 1
 
 
 def test_bootstrap_health_probes_never_wait_past_the_deadline(monkeypatch) -> None:

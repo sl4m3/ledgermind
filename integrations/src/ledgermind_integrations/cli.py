@@ -52,8 +52,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "drain":
         from .adapters.lifecycle.bridge import drain_ready
         from .adapters.lifecycle.config import load_lifecycle_config
+        from .runtime.spool import FileSpool
 
-        print(json.dumps({"delivered": drain_ready(load_lifecycle_config(args.config))}))
+        config = load_lifecycle_config(args.config)
+        delivered = drain_ready(config)
+        stats = FileSpool(config.spool_dir).stats()
+        # One machine-readable line is the public delivery signal for clients.
+        print(
+            json.dumps(
+                {
+                    "delivered": delivered,
+                    "pending_capture": stats.pending_capture,
+                    "ready_delivery": stats.ready_delivery,
+                    "inflight": stats.inflight,
+                    "failed": stats.failed,
+                }
+            )
+        )
         return 0
     parser.error("unsupported command")
 
