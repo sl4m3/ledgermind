@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.4.1 - 2026-12-09
+
+### Changed
+
+- The hook queue drain now reports how many captures are pending, ready to deliver, in flight, or failed, alongside the delivered count.
+
+### Fixed
+
+- Tool activity from agent hosts is recorded consistently: arguments sent as JSON text, empty arguments, and differently worded statuses no longer lose the call, a cancelled call is shown as cancelled rather than failed, and observed evidence of failure is no longer overridden by a reported success.
+- Tool results from hosts that do not label a call with a matching identifier are now paired with their call, and a result that arrives on its own is still recorded; duplicate or unmatched events are skipped and logged instead of silently dropped.
+- Conversations processed by LedgerMind Cloud no longer fail as a whole when a round contains malformed tool-call data; the malformed parts are cleaned up and the round continues to be processed.
+- Model reasoning is no longer carried into the conversation captured for processing.
+
 ## 5.4.0 - 2026-12-07
 
 ### Added

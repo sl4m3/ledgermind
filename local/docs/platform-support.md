@@ -15,12 +15,12 @@ The supported secure release target is deliberately narrow:
 | Linux | x86_64 | directly on the host | mandatory, verified bubblewrap (`bwrap`) |
 
 Linux x86_64 is the only platform that `install.md` lists as supported for
-installation in 5.4.0, and it is the only platform with a signed installer in
+installation in 5.4.1, and it is the only platform with a signed installer in
 that release. Builds are published for Linux x86_64 only (glibc 2.34+).
 Linux aarch64 is not a supported secure-release target for this release, and no
 build of it is published.
 
-macOS and Windows 10/11 are not supported secure-release targets in 5.4.0.
+macOS and Windows 10/11 are not supported secure-release targets in 5.4.1.
 The code has native isolation paths for them: Seatbelt `sandbox-exec` on macOS,
 and AppContainer with Job Object on Windows. macOS, Windows and Linux on ARM are
 not available yet: no installer or build is published for them, and this
