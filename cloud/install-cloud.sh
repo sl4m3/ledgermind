@@ -8,7 +8,7 @@ DEFAULT_AGENT=""
 DEFAULT_MEMORY="shared"
 DEFAULT_LANGUAGE="en"
 
-VERSION="${LEDGERMIND_CLOUD_VERSION:-0.6.0}"
+VERSION="${LEDGERMIND_CLOUD_VERSION:-0.6.1}"
 BASE_URL="${LEDGERMIND_CLOUD_RELEASE_URL:-https://github.com/sl4m3/ledgermind/releases/download/cloud-v${VERSION}}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ledgermind/cloud"
 BIN_DIR="${HOME}/.local/bin"
