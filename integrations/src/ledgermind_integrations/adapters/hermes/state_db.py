@@ -11,6 +11,8 @@ from typing import Any
 
 from ledgermind_protocol import build_resolution_extension
 
+from ..normalization import normalize_arguments, normalize_status
+
 
 class HermesStateReader:
     def __init__(self, path: str | Path) -> None:
@@ -305,17 +307,16 @@ class HermesStateReader:
             tool_name = row["tool_name"] if "tool_name" in columns else "unknown"
         if not isinstance(tool_name, str) or not tool_name.strip():
             tool_name = "unknown"
-        arguments = function_mapping.get("arguments", call_mapping.get("arguments", {}))
-        if isinstance(arguments, str):
-            decoded_arguments = cls._decode_json(arguments)
-            arguments = decoded_arguments if decoded_arguments is not None else arguments
+        arguments = normalize_arguments(
+            function_mapping.get("arguments", call_mapping.get("arguments", {}))
+        )
         call_id_text = str(call_id).strip()
         event = {
             "event_id": f"{row_id}:tool_call:{index}",
             "kind": "tool_call",
             "tool_call_id": call_id_text,
             "tool_name": tool_name.strip(),
-            "arguments": arguments if arguments is not None else {},
+            "arguments": arguments,
         }
         if synthetic:
             event["_synthetic_tool_call"] = True
@@ -375,8 +376,7 @@ class HermesStateReader:
         known_call_ids = {
             str(event.get("tool_call_id"))
             for event in events
-            if event.get("kind") == "tool_call"
-            and not event.get("_synthetic_tool_call")
+            if event.get("kind") == "tool_call" and not event.get("_synthetic_tool_call")
         }
         anonymous_calls = [
             event
@@ -445,26 +445,16 @@ class HermesStateReader:
             return None
 
     @staticmethod
-    def _result_status(
-        content: object, row: sqlite3.Row, columns: set[str]
-    ) -> str:
-        if "effect_disposition" in columns:
-            disposition = row["effect_disposition"]
-            if isinstance(disposition, str):
-                normalized = disposition.strip().lower()
-                if normalized in {"success", "ok", "completed"}:
-                    return "success"
-                if normalized in {"error", "failed", "failure"}:
-                    return "error"
-                if normalized in {"cancelled", "canceled"}:
-                    return "cancelled"
+    def _result_status(content: object, row: sqlite3.Row, columns: set[str]) -> str:
+        disposition = row["effect_disposition"] if "effect_disposition" in columns else None
+        has_error = False
         if isinstance(content, Mapping) and content.get("error"):
-            return "error"
-        if isinstance(content, str):
+            has_error = True
+        elif isinstance(content, str):
             decoded = HermesStateReader._decode_json(content)
             if isinstance(decoded, Mapping) and decoded.get("error"):
-                return "error"
-        return "success"
+                has_error = True
+        return normalize_status(disposition, error_signal=has_error)
 
     @staticmethod
     def _timestamp_value(value: str | None) -> float | None:

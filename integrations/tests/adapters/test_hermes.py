@@ -380,3 +380,147 @@ def test_load_config_accepts_cloud_spool_aliases(tmp_path: Path) -> None:
     assert config.max_spool_bytes == 123_456
     assert config.max_spool_files == 42
     assert config.max_raw_round_bytes == 65_432
+
+
+def test_build_raw_round_drops_duplicate_calls_and_orphan_results() -> None:
+    events = _events()
+    events.insert(
+        2,
+        {
+            "event_id": "1002b",
+            "kind": "tool_call",
+            "tool_call_id": "call_1",
+            "tool_name": "read_file",
+            "arguments": {"path": "OTHER.md"},
+        },
+    )
+    events.insert(
+        3,
+        {
+            "event_id": "1003x",
+            "kind": "tool_result",
+            "tool_call_id": "ghost",
+            "status": "success",
+            "content": "lost",
+        },
+    )
+    # _events() ends with the final assistant at index 2; the inserts above
+    # keep the final flag on the last event.
+    payload = build_raw_round(
+        memory_space_id="workspace_01",
+        source_system="hermes",
+        source_instance_id="src_hermes_local",
+        profile_id="default",
+        session_id="session_01",
+        round_id="1001:1003",
+        started_at="2026-08-02T20:00:00Z",
+        completed_at="2026-08-02T20:01:05Z",
+        events=events,
+    )
+
+    built = payload["round"]["events"]
+    calls = [event for event in built if event["kind"] == "tool_call"]
+    assert len(calls) == 1
+    assert calls[0]["arguments"] == {"path": "README.md"}
+    assert all(event.get("tool_call_id") != "ghost" for event in built)
+
+
+def test_build_raw_round_strips_kind_forbidden_fields() -> None:
+    events = [
+        {
+            "event_id": "1",
+            "kind": "message",
+            "role": "user",
+            "content": "question",
+            "tool_name": "shell",
+            "status": "success",
+        },
+        {
+            "event_id": "2",
+            "kind": "message",
+            "role": "assistant",
+            "final": True,
+            "content": "answer",
+        },
+    ]
+    payload = build_raw_round(
+        memory_space_id="workspace_01",
+        source_system="hermes",
+        source_instance_id="src_hermes_local",
+        profile_id="default",
+        session_id="session_01",
+        round_id="1:2",
+        started_at="2026-08-02T20:00:00Z",
+        completed_at="2026-08-02T20:01:05Z",
+        events=events,
+    )
+
+    first = payload["round"]["events"][0]
+    assert "tool_name" not in first
+    assert "status" not in first
+
+
+def test_state_reader_maps_disposition_synonyms_and_keeps_bad_arguments_verbatim(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "state.db"
+    connection = sqlite3.connect(db_path)
+    connection.executescript(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT,
+            tool_call_id TEXT,
+            tool_calls TEXT,
+            tool_name TEXT,
+            timestamp REAL NOT NULL,
+            api_content TEXT,
+            effect_disposition TEXT
+        );
+        """
+    )
+    rows = [
+        (1, "s1", "user", "question", None, None, None, 10.0, None, None),
+        (
+            2,
+            "s1",
+            "assistant",
+            "",
+            None,
+            json.dumps(
+                [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{not json"},
+                    }
+                ]
+            ),
+            None,
+            11.0,
+            None,
+            None,
+        ),
+        (3, "s1", "tool", "output", "call-1", None, "shell", 12.0, None, "canceled"),
+        (4, "s1", "assistant", "answer", None, None, None, 13.0, None, None),
+    ]
+    connection.executemany(
+        "INSERT INTO messages "
+        "(id, session_id, role, content, tool_call_id, tool_calls, tool_name, "
+        "timestamp, api_content, effect_disposition) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    connection.commit()
+    connection.close()
+
+    events = HermesStateReader(db_path).round_events(
+        "s1", first_message_id=1, last_message_id=4
+    )
+
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert calls[0]["arguments"] == "{not json"
+    assert results[0]["status"] == "cancelled"

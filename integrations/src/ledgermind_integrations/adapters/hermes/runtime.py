@@ -26,6 +26,7 @@ from ...runtime.spool import FileSpool
 from ...runtime.spool_migration import SpoolMigrationError, migrate_spool
 from ...runtime.worker_loop import HermesWorkerLoop
 from ..lifecycle.visibility import advance_epoch, assume_hook_returned, note_content, visible_ids
+from ..normalization import normalize_arguments, normalize_status
 from .config import HermesConfig, load_config
 from .hook_contracts import HermesPluginContext
 from .hooks import HermesRoundCapture, PendingCaptureWorker
@@ -354,7 +355,9 @@ class HermesPluginRuntime:
         if not isinstance(query, str) or not query.strip():
             return None
         note_content(
-            self.config, state.session_id, f"{state.round_id}:user",
+            self.config,
+            state.session_id,
+            f"{state.round_id}:user",
             query,
         )
         context_turn_key = self._context_turn_key(kwargs)
@@ -390,9 +393,7 @@ class HermesPluginRuntime:
                     limit=self.config.context_limit,
                     conversation_id=state.session_id,
                     project_id=self.config.project_id,
-                    repository_id=(
-                        self.config.repository_id if self.config.project_id else None
-                    ),
+                    repository_id=(self.config.repository_id if self.config.project_id else None),
                     task_id=self.config.task_id,
                     schema_version=self.config.retrieval_schema_version,
                     request_time=self._now(),
@@ -476,7 +477,9 @@ class HermesPluginRuntime:
         context = self._format_context(context_view)
         if context and state.retrieval_request_id and state.delivered_value_ids:
             assume_hook_returned(
-                self.config, state.session_id, state.retrieval_request_id,
+                self.config,
+                state.session_id,
+                state.retrieval_request_id,
                 state.delivered_value_ids,
             )
             try:
@@ -547,21 +550,21 @@ class HermesPluginRuntime:
                 "kind": "tool_call",
                 "tool_call_id": tool_call_id,
                 "tool_name": self._text(kwargs.get("tool_name"), "unknown"),
-                "arguments": dict(kwargs.get("args", {}))
-                if isinstance(kwargs.get("args"), Mapping)
-                else {},
+                "arguments": normalize_arguments(kwargs.get("args")),
                 "started_at": self._now(),
             }
             state.captured_events.append(event)
             state.tool_calls_by_id[tool_call_id] = event
             self._update_bounds(state, kwargs)
-        note_content(self.config, session_id, f"{state.round_id}:call:{tool_call_id}", kwargs.get("args"))
+        note_content(
+            self.config, session_id, f"{state.round_id}:call:{tool_call_id}", kwargs.get("args")
+        )
 
     def on_post_tool_call(self, **kwargs: Any) -> None:
         session_id = self._text(kwargs.get("session_id"), "session")
         state = self._get_or_create_for_hook(session_id, kwargs.get("turn_id"), kwargs)
         self._update_resolution_metadata(state, kwargs)
-        tool_call_id = self._tool_call_id(state, kwargs.get("tool_call_id"))
+        tool_call_id = self._tool_call_id(state, kwargs.get("tool_call_id"), for_result=True)
         with self._lock:
             if tool_call_id not in state.tool_calls_by_id:
                 state.tool_calls_by_id[tool_call_id] = {
@@ -569,7 +572,7 @@ class HermesPluginRuntime:
                     "kind": "tool_call",
                     "tool_call_id": tool_call_id,
                     "tool_name": self._text(kwargs.get("tool_name"), "unknown"),
-                    "arguments": {},
+                    "arguments": normalize_arguments(kwargs.get("args")),
                     "started_at": self._now(),
                 }
                 state.captured_events.append(state.tool_calls_by_id[tool_call_id])
@@ -578,11 +581,9 @@ class HermesPluginRuntime:
                 for event in state.captured_events
             ):
                 return
-            status = self._text(kwargs.get("status"), "success")
-            if status not in {"success", "error", "cancelled", "unknown"}:
-                status = "unknown"
             result = kwargs.get("result")
             error_message = kwargs.get("error_message")
+            status = normalize_status(kwargs.get("status"), error_signal=bool(error_message))
             if error_message and not result:
                 result = str(error_message)
             completed_at = self._now()
@@ -1070,19 +1071,26 @@ class HermesPluginRuntime:
             state.assistant_message_id = assistant_message_id
 
     @classmethod
-    def _tool_call_id(cls, state: ActiveRoundState, value: object) -> str:
+    def _tool_call_id(
+        cls, state: ActiveRoundState, value: object, *, for_result: bool = False
+    ) -> str:
         explicit = cls._text(value, "")
         if explicit:
             return explicit
+        if not for_result:
+            # An anonymous pre-call must never reuse a pending call's id:
+            # two anonymous calls are two distinct calls.
+            return f"{state.round_id}:tool:{uuid4().hex}"
+        closed_ids = {
+            str(previous.get("tool_call_id"))
+            for previous in state.captured_events
+            if previous.get("kind") == "tool_result"
+        }
         for event in reversed(state.captured_events):
             if event.get("kind") != "tool_call":
                 continue
             candidate = cls._text(event.get("tool_call_id"), "")
-            if candidate and candidate not in {
-                str(previous.get("tool_call_id"))
-                for previous in state.captured_events
-                if previous.get("kind") == "tool_result"
-            }:
+            if candidate and candidate not in closed_ids:
                 return candidate
         return f"{state.round_id}:tool:{len(state.captured_events)}"
 

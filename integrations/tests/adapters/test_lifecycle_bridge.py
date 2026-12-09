@@ -14,6 +14,10 @@ import pytest
 from ledgermind_integrations.adapters.lifecycle import LifecycleConfig, handle_hook
 from ledgermind_integrations.adapters.lifecycle import bridge as bridge_module
 from ledgermind_integrations.adapters.lifecycle.config import load_lifecycle_config
+from ledgermind_integrations.adapters.normalization import (
+    normalize_arguments,
+    normalize_status,
+)
 from ledgermind_integrations.runtime.client import LedgerMindPlanRequiredError
 from ledgermind_integrations.runtime.platform import detached_popen_kwargs
 
@@ -1027,7 +1031,9 @@ def test_stop_discards_unusable_tool_only_state(tmp_path: Path, monkeypatch) -> 
     assert not list((tmp_path / "spool" / "ready-delivery").glob("*.json"))
 
 
-def test_stop_drops_orphan_tool_result_after_process_restart(tmp_path: Path, monkeypatch) -> None:
+def test_stop_synthesizes_tool_call_for_named_orphan_result_after_process_restart(
+    tmp_path: Path, monkeypatch
+) -> None:
     client = _Client()
     config = _config(tmp_path)
     monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
@@ -1054,7 +1060,15 @@ def test_stop_drops_orphan_tool_result_after_process_restart(tmp_path: Path, mon
     )
 
     events = client.submitted[0]["round"]["events"]
-    assert [event["kind"] for event in events] == ["message", "message"]
+    assert [event["kind"] for event in events] == [
+        "message",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
+    assert events[1]["tool_call_id"] == "orphan-call"
+    assert events[1]["tool_name"] == "shell"
+    assert events[2]["tool_call_id"] == "orphan-call"
 
 
 def test_empty_selection_does_not_inject_legend_only() -> None:
@@ -1530,3 +1544,447 @@ def test_injection_event_refused_without_package_is_dropped_without_retry(
     assert response["additional_context"]
     assert client.reports == 1
     assert bridge_module._spool(config).stats().ready_delivery == 0
+
+
+def _claude_transcript(
+    path: Path, session_id: str = "session-1", tool_output: str = "4 segments from Groq"
+) -> Path:
+    def record(entry_type: str, content: object) -> dict[str, Any]:
+        return {
+            "type": entry_type,
+            "message": {"role": entry_type, "content": content},
+            "sessionId": session_id,
+            "timestamp": "2026-12-07T00:00:00Z",
+        }
+
+    rows = [
+        record("user", "probe question that must not enter the round"),
+        record("assistant", [{"type": "text", "text": "old round answer"}]),
+        record("user", "current question"),
+        record("assistant", [{"type": "text", "text": "first"}]),
+        record(
+            "assistant",
+            [
+                {
+                    "type": "tool_use",
+                    "id": "call-1",
+                    "name": "terminal",
+                    "input": {"command": "run tests"},
+                }
+            ],
+        ),
+        record(
+            "user",
+            [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call-1",
+                    "content": tool_output,
+                    "is_error": False,
+                }
+            ],
+        ),
+        record("assistant", [{"type": "text", "text": "final"}]),
+    ]
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize("path_key", ["transcript_path", "transcriptPath"])
+def test_stop_builds_round_from_claude_code_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_key: str
+) -> None:
+    config = replace(_config(tmp_path), target="claude-code")
+    transcript = _claude_transcript(tmp_path / "transcript.jsonl")
+    captured: dict[str, Any] = {}
+    original_enqueue = bridge_module._enqueue_finished_round
+
+    def capture_enqueue(_config: object, _session_id: str, state: dict[str, Any]) -> bool:
+        captured["events"] = json.loads(json.dumps(state.get("events")))
+        captured["round_id"] = state.get("round_id")
+        captured["delivered_context"] = state.get("delivered_context")
+        return original_enqueue(_config, _session_id, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_module, "_enqueue_finished_round", capture_enqueue)
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+    with bridge_module._locked_capture_state(
+        config, "session-1", {"session_id": "session-1"}
+    ) as state:
+        state["round_id"] = "probe-round"
+        state["events"] = [{"kind": "message", "role": "user", "content": "probe question"}]
+        state["delivered_context"] = {"retrieval_request_id": "probe-retrieval"}
+
+    handle_hook(
+        config,
+        "Stop",
+        {
+            "session_id": "session-1",
+            path_key: str(transcript),
+            "last_assistant_message": "joined old answer",
+        },
+    )
+
+    events = captured["events"]
+    assert [(event.get("kind"), event.get("role")) for event in events] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("tool_call", None),
+        ("tool_result", None),
+        ("message", "assistant"),
+    ]
+    assert [event["content"] for event in events if event["kind"] == "message"] == [
+        "current question",
+        "first",
+        "final",
+    ]
+    assert events[0]["content"] == "current question"
+    assert events[2]["tool_call_id"] == "call-1"
+    assert events[2]["tool_name"] == "terminal"
+    assert events[2]["arguments"] == {"command": "run tests"}
+    assert events[3]["tool_call_id"] == "call-1"
+    assert events[3]["status"] == "success"
+    assert events[3]["content"] == "4 segments from Groq"
+    assert events[-1]["final"] is True
+    assert sum(bool(event.get("final")) for event in events) == 1
+    assert "probe question" not in json.dumps(events, ensure_ascii=False)
+    assert captured["round_id"] != "probe-round"
+    assert captured["delivered_context"] is None
+
+
+def test_stop_transcript_preserves_unicode_line_separators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), target="claude-code")
+    output = "first line\u2028second line\u2029third line"
+    transcript = _claude_transcript(tmp_path / "transcript.jsonl", tool_output=output)
+    captured: dict[str, Any] = {}
+    original_enqueue = bridge_module._enqueue_finished_round
+
+    def capture_enqueue(_config: object, _session_id: str, state: dict[str, Any]) -> bool:
+        captured["events"] = json.loads(json.dumps(state.get("events")))
+        return original_enqueue(_config, _session_id, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_module, "_enqueue_finished_round", capture_enqueue)
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "session-1", "transcript_path": str(transcript)},
+    )
+
+    events = captured["events"]
+    tool_results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(tool_results) == 1
+    assert tool_results[0]["content"] == output
+
+
+@pytest.mark.parametrize("path_value", [None, "missing-transcript.jsonl"])
+def test_stop_without_readable_transcript_keeps_legacy_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_value: str | None
+) -> None:
+    config = replace(_config(tmp_path), target="claude-code")
+    captured: dict[str, Any] = {}
+    original_enqueue = bridge_module._enqueue_finished_round
+
+    def capture_enqueue(_config: object, _session_id: str, state: dict[str, Any]) -> bool:
+        captured["events"] = json.loads(json.dumps(state.get("events")))
+        captured["round_id"] = state.get("round_id")
+        captured["delivered_context"] = state.get("delivered_context")
+        return original_enqueue(_config, _session_id, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_module, "_enqueue_finished_round", capture_enqueue)
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+    with bridge_module._locked_capture_state(
+        config, "session-1", {"session_id": "session-1"}
+    ) as state:
+        state["round_id"] = "legacy-round"
+        state["events"] = [{"kind": "message", "role": "user", "content": "legacy prompt"}]
+        state["delivered_context"] = {
+            "schema_version": 1,
+            "retrieval_request_id": "probe-retrieval",
+            "delivered_value_ids": [],
+        }
+
+    payload: dict[str, Any] = {
+        "session_id": "session-1",
+        "last_assistant_message": "legacy answer",
+    }
+    if path_value is not None:
+        payload["transcript_path"] = path_value
+    handle_hook(config, "Stop", payload)
+
+    assert captured["events"] == [
+        {"kind": "message", "role": "user", "content": "legacy prompt"},
+        {
+            "kind": "message",
+            "role": "assistant",
+            "content": "legacy answer",
+            "final": True,
+            "event_id": "legacy-round:1",
+        },
+    ]
+    assert captured["round_id"] == "legacy-round"
+    assert captured["delivered_context"] == {
+        "schema_version": 1,
+        "retrieval_request_id": "probe-retrieval",
+        "delivered_value_ids": [],
+    }
+
+
+def test_normalize_arguments_table() -> None:
+    assert normalize_arguments({"a": 1}) == {"a": 1}
+    assert normalize_arguments('{"a": 1}') == {"a": 1}
+    assert normalize_arguments("") == {}
+    assert normalize_arguments(None) == {}
+    assert normalize_arguments("{not json") == "{not json"
+    assert normalize_arguments([1, 2]) == [1, 2]
+    assert normalize_arguments('["x"]') == ["x"]
+
+
+def test_normalize_status_table() -> None:
+    assert normalize_status("canceled") == "cancelled"
+    assert normalize_status("cancelled") == "cancelled"
+    # Explicit cancelled is the most specific terminal signal: it keeps
+    # winning even next to a generic error signal.
+    assert normalize_status("cancelled", error_signal=True) == "cancelled"
+    assert normalize_status("FAILED") == "error"
+    assert normalize_status("error", error_signal=True) == "error"
+    assert normalize_status("ok") == "success"
+    assert normalize_status("completed") == "success"
+    assert normalize_status("") == "success"
+    assert normalize_status("unknown") == "unknown"
+    assert normalize_status(None, error_signal=True) == "error"
+    assert normalize_status("weird", error_signal=True) == "error"
+    # A strong error signal beats a contradictory explicit success.
+    assert normalize_status("success", error_signal=True) == "error"
+    assert normalize_status("ok", error_signal=True) == "error"
+    assert normalize_status("unknown", error_signal=True) == "error"
+    assert normalize_status(None) == "success"
+
+
+def test_result_reads_status_and_error_nested_in_tool_response() -> None:
+    _value, status = bridge_module._result(
+        {"tool_response": {"status": "canceled", "output": "halted"}}, "posttooluse"
+    )
+    assert status == "cancelled"
+
+    _value, status = bridge_module._result({"tool_response": {"error": "boom"}}, "posttooluse")
+    assert status == "error"
+
+
+def test_anonymous_pre_post_pair_fifo_without_ids(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    config = _config(tmp_path)
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    handle_hook(
+        config,
+        "UserPromptSubmit",
+        {"session_id": "session-1", "prompt": "Run both"},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_input": {"command": "a"}},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_input": {"command": "b"}},
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_response": "first done"},
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_response": "second done"},
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "session-1", "last_assistant_message": "Done"},
+    )
+
+    events = client.submitted[0]["round"]["events"]
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(calls) == 2
+    assert calls[0]["tool_call_id"] != calls[1]["tool_call_id"]
+    assert [result["tool_call_id"] for result in results] == [
+        calls[0]["tool_call_id"],
+        calls[1]["tool_call_id"],
+    ]
+
+
+def test_anonymous_post_prefers_pending_call_with_equal_arguments(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    config = _config(tmp_path)
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    handle_hook(
+        config,
+        "UserPromptSubmit",
+        {"session_id": "session-1", "prompt": "Run both"},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_input": {"command": "a"}},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {"session_id": "session-1", "tool_name": "shell", "tool_input": {"command": "b"}},
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {
+            "session_id": "session-1",
+            "tool_name": "shell",
+            "tool_input": {"command": "b"},
+            "tool_response": "b done",
+        },
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "session-1", "last_assistant_message": "Done"},
+    )
+
+    events = client.submitted[0]["round"]["events"]
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(results) == 1
+    assert results[0]["tool_call_id"] == calls[1]["tool_call_id"]
+
+
+def test_anonymous_orphan_post_without_name_is_dropped(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    config = _config(tmp_path)
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    handle_hook(
+        config,
+        "UserPromptSubmit",
+        {"session_id": "session-1", "prompt": "Run the workflow"},
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {"session_id": "session-1", "tool_response": "done"},
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "session-1", "last_assistant_message": "Done"},
+    )
+
+    events = client.submitted[0]["round"]["events"]
+    assert [event["kind"] for event in events] == ["message", "message"]
+
+
+def _transcript_rows(rows: list[dict[str, Any]]) -> str:
+    return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n"
+
+
+def test_transcript_synthesizes_missing_ids_and_drops_thinking(tmp_path: Path, monkeypatch) -> None:
+    config = replace(_config(tmp_path), target="claude-code")
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+
+    def record(entry_type: str, content: object) -> dict[str, Any]:
+        return {
+            "type": entry_type,
+            "message": {"role": entry_type, "content": content},
+            "sessionId": "session-1",
+            "timestamp": "2026-12-07T00:00:00Z",
+        }
+
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        _transcript_rows(
+            [
+                record("user", "current question"),
+                record(
+                    "assistant",
+                    [
+                        {"type": "thinking", "thinking": "secret reasoning"},
+                        {"type": "text", "text": "working"},
+                    ],
+                ),
+                record(
+                    "assistant",
+                    [
+                        {
+                            "type": "tool_use",
+                            "name": "terminal",
+                            "input": {"command": "run tests"},
+                        }
+                    ],
+                ),
+                record(
+                    "user",
+                    [
+                        {
+                            "type": "tool_result",
+                            "content": "ok output",
+                            "is_error": False,
+                        }
+                    ],
+                ),
+                record("assistant", [{"type": "text", "text": "final"}]),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    handle_hook(
+        config,
+        "Stop",
+        {"session_id": "session-1", "transcript_path": str(transcript)},
+    )
+
+    ready = list((tmp_path / "spool" / "ready-delivery").glob("*.json"))
+    assert len(ready) == 1
+    payload = json.loads(ready[0].read_text(encoding="utf-8"))["request"]
+    events = payload["round"]["events"]
+    assert "secret reasoning" not in json.dumps(events, ensure_ascii=False)
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(calls) == 1
+    assert calls[0]["tool_call_id"].startswith("transcript:")
+    assert results[0]["tool_call_id"] == calls[0]["tool_call_id"]
+    assert calls[0]["arguments"] == {"command": "run tests"}
+    assert events[-1]["final"] is True
+
+
+def test_result_error_signal_beats_explicit_nested_success() -> None:
+    _value, status = bridge_module._result(
+        {
+            "tool_response": {"status": "success", "output": "boom"},
+            "is_error": True,
+        },
+        "posttoolusefailure",
+    )
+    assert status == "error"
+
+    _value, status = bridge_module._result(
+        {"tool_response": {"status": "success", "error": "kaboom"}},
+        "posttooluse",
+    )
+    assert status == "error"
+
+    _value, status = bridge_module._result(
+        {"tool_response": {"status": "canceled"}, "is_error": True},
+        "posttoolusefailure",
+    )
+    assert status == "cancelled"

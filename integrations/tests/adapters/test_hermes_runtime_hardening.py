@@ -626,3 +626,146 @@ def test_pending_capture_uses_configured_backoff(tmp_path: Path) -> None:
     assert pending_payload["delivery"]["next_attempt_at"] == pytest.approx(
         time.time() + 5.0, abs=3.0
     )
+
+
+def _hermes_runtime(tmp_path: Path) -> HermesPluginRuntime:
+    from ledgermind_integrations.runtime.client import LedgerMindClient
+
+    spool = FileSpool(tmp_path / "spool")
+    client = LedgerMindClient(
+        endpoint="http://127.0.0.1:8765",
+        token_file="",
+        timeout=1.0,
+        allow_remote=False,
+        semantic_language="en",
+    )
+    return HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)
+
+
+def _captured_events(runtime: HermesPluginRuntime) -> list[dict[str, Any]]:
+    state = next(iter(runtime.active_rounds.values()))
+    return list(state.captured_events)
+
+
+def test_anonymous_pre_tool_calls_get_distinct_ids_and_decoded_args(tmp_path: Path) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_pre_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_name="shell",
+        args='{"command": "ls"}',
+    )
+    runtime.on_pre_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_name="shell",
+        args={"command": "pwd"},
+    )
+
+    calls = [event for event in _captured_events(runtime) if event["kind"] == "tool_call"]
+    assert len(calls) == 2
+    assert calls[0]["tool_call_id"] != calls[1]["tool_call_id"]
+    assert calls[0]["arguments"] == {"command": "ls"}
+    assert calls[1]["arguments"] == {"command": "pwd"}
+
+
+def test_anonymous_post_tool_call_reuses_last_unclosed_call(tmp_path: Path) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_pre_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-a",
+        tool_name="shell",
+        args={"command": "a"},
+    )
+    runtime.on_pre_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-b",
+        tool_name="shell",
+        args={"command": "b"},
+    )
+    runtime.on_post_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_name="shell",
+        result="done",
+        status="success",
+    )
+
+    events = _captured_events(runtime)
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(results) == 1
+    assert results[0]["tool_call_id"] == "call-b"
+
+
+def test_post_only_call_uses_post_arguments_and_error_message_status(
+    tmp_path: Path,
+) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_post_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-x",
+        tool_name="shell",
+        args={"command": "boom"},
+        error_message="exit failed",
+    )
+
+    events = _captured_events(runtime)
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert calls[0]["arguments"] == {"command": "boom"}
+    assert results[0]["status"] == "error"
+
+
+def test_post_explicit_canceled_status_is_not_rewritten_to_error(tmp_path: Path) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_post_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-y",
+        tool_name="shell",
+        result="",
+        status="canceled",
+    )
+
+    results = [
+        event for event in _captured_events(runtime) if event["kind"] == "tool_result"
+    ]
+    assert results[0]["status"] == "cancelled"
+
+
+def test_post_explicit_success_with_error_message_is_error(tmp_path: Path) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_post_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-z",
+        tool_name="shell",
+        result="partial output",
+        status="success",
+        error_message="later failure",
+    )
+
+    results = [
+        event for event in _captured_events(runtime) if event["kind"] == "tool_result"
+    ]
+    assert results[0]["status"] == "error"
+
+
+def test_post_explicit_canceled_with_error_message_stays_cancelled(tmp_path: Path) -> None:
+    runtime = _hermes_runtime(tmp_path)
+    runtime.on_post_tool_call(
+        session_id="session-1",
+        turn_id="turn-1",
+        tool_call_id="call-w",
+        tool_name="shell",
+        status="canceled",
+        error_message="interrupted by user",
+    )
+
+    results = [
+        event for event in _captured_events(runtime) if event["kind"] == "tool_result"
+    ]
+    assert results[0]["status"] == "cancelled"

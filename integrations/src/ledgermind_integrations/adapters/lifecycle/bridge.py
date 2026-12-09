@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -33,6 +34,7 @@ from ...runtime.platform import (
 from ...runtime.spool import FileSpool, SpoolFullError
 from ...runtime.spool_migration import SpoolMigrationError, migrate_spool
 from ..hermes.round_capture import build_raw_round
+from ..normalization import normalize_arguments, normalize_status
 from .capture_backlog import (
     capture_was_enqueued,
     complete_capture,
@@ -45,6 +47,8 @@ from .config import LifecycleConfig
 from .visibility import advance_epoch, assume_hook_returned, note_content, visible_ids
 from .visibility import diagnostics as visibility_diagnostics
 
+logger = logging.getLogger(__name__)
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -56,6 +60,11 @@ def _text(value: object) -> str:
     if value is None:
         return ""
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+# A single round can be large; a bounded tail still covers the whole current
+# turn and keeps a long-lived transcript cheap to parse inside a hook budget.
+_TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
 
 
 _WINDSURF_EVENT_TOOLS = {
@@ -170,12 +179,12 @@ def _tool(payload: Mapping[str, Any], event: str = "") -> tuple[str, object, str
     if isinstance(pre_tool, Mapping):
         name = pre_tool.get("toolName", "tool")
         arguments = pre_tool.get("parameters", {})
-        return _text(name) or "tool", arguments, ""
+        return _text(name) or "tool", arguments, _tool_call_id_from(pre_tool, payload)
     post_tool = payload.get("postToolUse")
     if isinstance(post_tool, Mapping):
         name = post_tool.get("toolName", "tool")
         arguments = post_tool.get("parameters", {})
-        return _text(name) or "tool", arguments, ""
+        return _text(name) or "tool", arguments, _tool_call_id_from(post_tool, payload)
     tool_info = payload.get("tool_info")
     if isinstance(tool_info, Mapping):
         name = (
@@ -248,11 +257,10 @@ def _result(payload: Mapping[str, Any], event: str) -> tuple[object, str]:
         has_error = bool(cline_result.get("error")) or (
             isinstance(post_tool, Mapping) and post_tool.get("success") is False
         )
-        return value, "error" if has_error else "success"
+        return value, normalize_status(error_signal=has_error)
     if isinstance(post_tool, Mapping):
         value = post_tool.get("result", "")
-        status = "error" if post_tool.get("success") is False else "success"
-        return value, status
+        return value, normalize_status(error_signal=post_tool.get("success") is False)
     value = payload.get(
         "tool_response",
         payload.get(
@@ -273,17 +281,14 @@ def _result(payload: Mapping[str, Any], event: str) -> tuple[object, str]:
         ),
     )
     exit_code = _exit_code(payload)
-    explicit_status = _text(_nested_value(payload, ("status",))).lower()
-    status = (
-        "error"
-        if event == "posttoolusefailure"
+    explicit_status = _nested_value(payload, ("status",))
+    error_signal = (
+        event == "posttoolusefailure"
         or payload.get("is_error") is True
-        or bool(payload.get("error"))
-        or exit_code is not None
-        and exit_code != 0
-        or explicit_status in {"error", "failed", "failure", "cancelled", "canceled"}
-        else "success"
+        or bool(_nested_value(payload, ("error",)))
+        or (exit_code is not None and exit_code != 0)
     )
+    status = normalize_status(explicit_status, error_signal=error_signal)
     if exit_code is not None:
         if isinstance(value, Mapping):
             value = dict(value)
@@ -291,6 +296,69 @@ def _result(payload: Mapping[str, Any], event: str) -> tuple[object, str]:
         else:
             value = {"output": value, "exit_code": exit_code}
     return value, status
+
+
+def _tool_call_id_from(*sources: Mapping[str, Any]) -> str:
+    for source in sources:
+        for key in ("id", "tool_call_id", "toolCallId", "tool_use_id", "toolUseId", "call_id"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _has_explicit_tool_name(payload: Mapping[str, Any], event: str = "") -> bool:
+    """True when the host actually named the tool (vs. the ``_tool`` default)."""
+
+    for container_key in ("toolCall", "tool_call", "tool_result", "preToolUse", "postToolUse"):
+        container = payload.get(container_key)
+        if isinstance(container, Mapping):
+            for key in ("name", "toolName", "tool_name"):
+                if _text(container.get(key)):
+                    return True
+    tool_info = payload.get("tool_info")
+    if isinstance(tool_info, Mapping):
+        for key in ("mcp_tool_name", "tool_name", "name"):
+            if _text(tool_info.get(key)):
+                return True
+    for key in ("tool_name", "toolName", "tool"):
+        if _text(payload.get(key)):
+            return True
+    return bool(_WINDSURF_EVENT_TOOLS.get(event))
+
+
+def _state_events(state: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    events = state.get("events")
+    if not isinstance(events, list):
+        return []
+    return [event for event in events if isinstance(event, Mapping)]
+
+
+def _find_tool_call(state: Mapping[str, Any], call_id: str) -> Mapping[str, Any] | None:
+    for event in _state_events(state):
+        if event.get("kind") == "tool_call" and event.get("tool_call_id") == call_id:
+            return event
+    return None
+
+
+def _pending_tool_call(state: Mapping[str, Any], arguments: object) -> Mapping[str, Any] | None:
+    """Oldest unclosed tool_call in captured events (FIFO), arguments tie-break."""
+
+    events = _state_events(state)
+    closed_ids = {
+        str(event.get("tool_call_id")) for event in events if event.get("kind") == "tool_result"
+    }
+    candidates = [
+        event
+        for event in events
+        if event.get("kind") == "tool_call"
+        and str(event.get("tool_call_id")) not in closed_ids
+        and bool(_text(event.get("tool_call_id")))
+    ]
+    for candidate in candidates:
+        if candidate.get("arguments") == arguments:
+            return candidate
+    return candidates[0] if candidates else None
 
 
 def _state_root(config: LifecycleConfig) -> Path:
@@ -729,20 +797,6 @@ def _enqueue_capture_snapshot(
         # state would mix separate turns when the next prompt arrives.
         state.clear()
         return None
-    known_tool_calls = {
-        event.get("tool_call_id")
-        for event in events
-        if isinstance(event, Mapping) and event.get("kind") == "tool_call"
-    }
-    events[:] = [
-        event
-        for event in events
-        if not (
-            isinstance(event, Mapping)
-            and event.get("kind") == "tool_result"
-            and event.get("tool_call_id") not in known_tool_calls
-        )
-    ]
     if not any(isinstance(event, Mapping) and event.get("final") for event in events):
         _append(
             state,
@@ -1032,7 +1086,7 @@ def _last_assistant_from_transcript(path_value: object) -> str:
             raw = handle.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
-    for line in reversed(raw.splitlines()):
+    for line in reversed(raw.split("\n")):
         stripped = line.strip()
         if not stripped:
             continue
@@ -1063,6 +1117,217 @@ def _last_assistant_from_transcript(path_value: object) -> str:
         if assistant_response:
             return assistant_response
     return ""
+
+
+def _transcript_content(entry: Mapping[str, Any]) -> object:
+    message = entry.get("message")
+    if isinstance(message, Mapping) and "content" in message:
+        return message["content"]
+    return entry.get("content")
+
+
+def _transcript_message_text(content: object) -> str:
+    """Text of a user/assistant record, ignoring tool_result-only records."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            block.get("text")
+            for block in content
+            if isinstance(block, Mapping)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(part for part in parts if part).strip()
+    return ""
+
+
+def _transcript_tool_result_text(content: object) -> str:
+    """Keep tool output as text so extraction sees the same shape as direct capture."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text")
+            for block in content
+            if isinstance(block, Mapping)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(part for part in parts if part)
+    if content is None:
+        return ""
+    return json.dumps(content, ensure_ascii=False, sort_keys=True)
+
+
+def _transcript_tool_result_content(content: object) -> object:
+    """Text-shaped results stay text; non-text blocks become json parts."""
+
+    if not isinstance(content, list) or not content:
+        return _transcript_tool_result_text(content)
+    if all(isinstance(block, Mapping) and block.get("type") == "text" for block in content):
+        return _transcript_tool_result_text(content)
+    parts: list[dict[str, Any]] = []
+    for block in content:
+        if isinstance(block, Mapping) and block.get("type") == "text":
+            parts.append({"type": "text", "text": _text(block.get("text"))})
+        elif isinstance(block, str):
+            parts.append({"type": "text", "text": block})
+        elif isinstance(block, Mapping):
+            parts.append({"type": "json", "data": dict(block)})
+        else:
+            parts.append({"type": "json", "data": block})
+    return parts
+
+
+def _oldest_unclosed_tool_call_id(events: list[dict[str, Any]]) -> str:
+    closed_ids = {
+        str(event.get("tool_call_id")) for event in events if event.get("kind") == "tool_result"
+    }
+    for event in events:
+        if event.get("kind") == "tool_call":
+            call_id = _text(event.get("tool_call_id"))
+            if call_id and call_id not in closed_ids:
+                return call_id
+    return ""
+
+
+def _round_from_transcript(
+    path_value: object, session_id: str, fallback_answer: object = ""
+) -> list[dict[str, Any]]:
+    """Rebuild the current turn from a Claude Code JSONL transcript.
+
+    The last user record with text starts the turn; tool_result-only user records
+    are not prompts. A probe question delivered via UserPromptSubmit never enters
+    the transcript, so it cannot leak into the round built from this source.
+    """
+    if not isinstance(path_value, str) or not path_value.strip():
+        return []
+    try:
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            return []
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > _TRANSCRIPT_TAIL_BYTES:
+                handle.seek(size - _TRANSCRIPT_TAIL_BYTES)
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+
+    records: list[tuple[str, object]] = []
+    # Split on "\n" only: str.splitlines() also splits on U+2028/U+2029/U+0085,
+    # which occur inside valid JSON string content and would corrupt the record.
+    for line in raw.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(entry, Mapping):
+            continue
+        entry_type = entry.get("type")
+        if entry_type not in ("user", "assistant"):
+            continue
+        record_session = entry.get("sessionId")
+        if (
+            isinstance(record_session, str)
+            and record_session.strip()
+            and session_id
+            and record_session.strip() != session_id
+        ):
+            continue
+        records.append((entry_type, _transcript_content(entry)))
+
+    start: int | None = None
+    for index, (entry_type, content) in enumerate(records):
+        if entry_type == "user" and _transcript_message_text(content):
+            start = index
+    if start is None:
+        return []
+
+    events: list[dict[str, Any]] = []
+    final_index: int | None = None
+    for record_index, (entry_type, content) in enumerate(records[start:]):
+        blocks = content if isinstance(content, list) else [content]
+        for block_index, block in enumerate(blocks):
+            if isinstance(block, str):
+                text = block.strip()
+            elif isinstance(block, Mapping) and block.get("type") == "text":
+                text = _text(block.get("text"))
+            elif isinstance(block, Mapping) and block.get("type") in (
+                "thinking",
+                "redacted_thinking",
+            ):
+                # Thinking is not an observable action or answer; never send
+                # it as round evidence (the core also refuses it as completion).
+                logger.warning("dropping %s block from transcript round", block.get("type"))
+                continue
+            elif (
+                entry_type == "assistant"
+                and isinstance(block, Mapping)
+                and block.get("type") == "tool_use"
+            ):
+                call_id = _text(block.get("id")) or f"transcript:{record_index}:{block_index}"
+                events.append(
+                    {
+                        "kind": "tool_call",
+                        "tool_call_id": call_id,
+                        "tool_name": _text(block.get("name")) or "unknown",
+                        "arguments": normalize_arguments(
+                            _sanitize_inline_binary(block.get("input"))
+                        ),
+                    }
+                )
+                continue
+            elif (
+                entry_type == "user"
+                and isinstance(block, Mapping)
+                and block.get("type") == "tool_result"
+            ):
+                call_id = _text(block.get("tool_use_id")) or _oldest_unclosed_tool_call_id(events)
+                if not call_id:
+                    logger.warning(
+                        "dropping transcript tool_result without tool_use_id "
+                        "and no pending tool_call"
+                    )
+                    continue
+                events.append(
+                    {
+                        "kind": "tool_result",
+                        "tool_call_id": call_id,
+                        "status": "error" if block.get("is_error") else "success",
+                        "content": _transcript_tool_result_content(block.get("content")),
+                    }
+                )
+                continue
+            else:
+                continue
+            if text:
+                events.append(
+                    {
+                        "kind": "message",
+                        "role": "user" if entry_type == "user" else "assistant",
+                        "content": text,
+                    }
+                )
+                if entry_type == "assistant":
+                    final_index = len(events) - 1
+
+    if final_index is None:
+        events.append(
+            {
+                "kind": "message",
+                "role": "assistant",
+                "content": _text(fallback_answer) or "Session completed",
+                "final": True,
+            }
+        )
+    else:
+        events[final_index]["final"] = True
+    return events
 
 
 def format_hook_output(target: str | None, event: str, result: Mapping[str, Any]) -> str:
@@ -1341,7 +1606,7 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     "kind": "tool_call",
                     "tool_name": name,
                     "tool_call_id": call_id or f"call-{uuid4().hex}",
-                    "arguments": _sanitize_inline_binary(arguments),
+                    "arguments": normalize_arguments(_sanitize_inline_binary(arguments)),
                 },
             )
             note_content(
@@ -1366,14 +1631,51 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         with suppress(TimeoutError), capture as state:
             state.setdefault("round_id", uuid4().hex)
             state.setdefault("started_at", _now())
-            name, _arguments, call_id = _tool(payload, normalized)
+            name, raw_arguments, call_id = _tool(payload, normalized)
             value, status = _result(payload, normalized)
+            arguments = normalize_arguments(_sanitize_inline_binary(raw_arguments))
+            resolved_id = call_id
+            if resolved_id:
+                if _find_tool_call(state, resolved_id) is None:
+                    if not _has_explicit_tool_name(payload, normalized):
+                        logger.warning(
+                            "dropping orphan tool_result without a tool name (call_id=%s)",
+                            resolved_id,
+                        )
+                        return {}
+                    _append(
+                        state,
+                        {
+                            "kind": "tool_call",
+                            "tool_name": name,
+                            "tool_call_id": resolved_id,
+                            "arguments": arguments,
+                        },
+                    )
+            else:
+                pending = _pending_tool_call(state, arguments)
+                if pending is not None:
+                    resolved_id = _text(pending.get("tool_call_id"))
+                elif _has_explicit_tool_name(payload, normalized):
+                    resolved_id = f"call-{uuid4().hex}"
+                    _append(
+                        state,
+                        {
+                            "kind": "tool_call",
+                            "tool_name": name,
+                            "tool_call_id": resolved_id,
+                            "arguments": arguments,
+                        },
+                    )
+                else:
+                    logger.warning("dropping orphan tool_result without tool_call_id or tool name")
+                    return {}
             _append(
                 state,
                 {
                     "kind": "tool_result",
                     "tool_name": name,
-                    "tool_call_id": call_id or f"call-{uuid4().hex}",
+                    "tool_call_id": resolved_id,
                     "status": status,
                     "content": _sanitize_inline_binary(value),
                 },
@@ -1381,7 +1683,7 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
             note_content(
                 config,
                 session_id,
-                f"{state['round_id']}:tool-result:{call_id or len(state.get('events', []))}",
+                f"{state['round_id']}:tool-result:{resolved_id or len(state.get('events', []))}",
                 value,
             )
         return {}
@@ -1429,8 +1731,26 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 or ""
             )
             if not _text(answer):
-                answer = _last_assistant_from_transcript(payload.get("transcriptPath"))
-            if _text(answer):
+                answer = _last_assistant_from_transcript(
+                    payload.get("transcript_path") or payload.get("transcriptPath")
+                )
+            transcript_events: list[dict[str, Any]] = []
+            if normalized == "stop":
+                # Only Stop seals a turn. SessionEnd and the other events in this
+                # branch must not replay the same transcript round a second time.
+                transcript_events = _round_from_transcript(
+                    payload.get("transcript_path") or payload.get("transcriptPath"),
+                    session_id,
+                    answer,
+                )
+            if transcript_events:
+                # The transcript is the source of truth: it keeps assistant/tool
+                # interleaving and cannot contain a probe question that was never
+                # written to it. Probe metadata must not describe this round.
+                state["events"] = transcript_events
+                state["round_id"] = uuid4().hex
+                state.pop("delivered_context", None)
+            elif _text(answer):
                 _append(
                     state,
                     {"kind": "message", "role": "assistant", "content": answer, "final": True},

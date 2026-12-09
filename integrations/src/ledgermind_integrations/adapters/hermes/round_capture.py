@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -12,6 +13,61 @@ from ledgermind_protocol import (
     validate_raw_round_extensions,
     with_payload_digest,
 )
+
+from ..normalization import normalize_arguments, normalize_status
+
+_KIND_FIELDS: dict[str, frozenset[str]] = {
+    "message": frozenset({"role"}),
+    "tool_call": frozenset({"tool_call_id", "tool_name", "arguments"}),
+    "tool_result": frozenset({"tool_call_id", "tool_name", "arguments", "status"}),
+}
+
+logger = logging.getLogger(__name__)
+
+
+def _valid_tool_call_id(value: object) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
+def _prefilter_tool_events(
+    events: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """First-wins de-duplication and orphan-result drop before normalization.
+
+    Capture points synthesize missing calls; this central safety net only
+    drops events that cannot form a valid round, and logs every drop.
+    """
+
+    kept_call_ids: set[str] = set()
+    for event in events:
+        if event.get("kind") != "tool_call":
+            continue
+        call_id = _valid_tool_call_id(event.get("tool_call_id"))
+        if call_id and call_id not in kept_call_ids:
+            kept_call_ids.add(call_id)
+    result: list[Mapping[str, Any]] = []
+    seen_call_ids: set[str] = set()
+    for event in events:
+        kind = event.get("kind")
+        if kind == "tool_call":
+            call_id = _valid_tool_call_id(event.get("tool_call_id"))
+            if not call_id:
+                logger.warning("dropping tool_call without a tool_call_id")
+                continue
+            if call_id in seen_call_ids:
+                logger.warning("dropping duplicate tool_call id=%s", call_id)
+                continue
+            seen_call_ids.add(call_id)
+        elif kind == "tool_result":
+            call_id = _valid_tool_call_id(event.get("tool_call_id"))
+            if call_id not in kept_call_ids:
+                logger.warning(
+                    "dropping orphan tool_result id=%s",
+                    event.get("tool_call_id"),
+                )
+                continue
+        result.append(event)
+    return result
 
 
 def _is_canonical_content_part(value: object) -> bool:
@@ -34,9 +90,7 @@ def _content(value: object) -> list[dict[str, Any]]:
         return []
     if isinstance(value, str):
         return [{"type": "text", "text": value}]
-    if isinstance(value, list) and all(
-        _is_canonical_content_part(item) for item in value
-    ):
+    if isinstance(value, list) and all(_is_canonical_content_part(item) for item in value):
         return [dict(item) for item in value]
     return [{"type": "json", "data": value}]
 
@@ -53,9 +107,14 @@ def normalize_event(event: Mapping[str, Any], sequence: int, round_id: str) -> d
         "content": _content(event.get("content", event.get("api_content"))),
         "final": bool(event.get("final", False)),
     }
+    allowed = _KIND_FIELDS[kind]
     for key in ("role", "tool_call_id", "tool_name", "arguments", "status"):
-        if key in event and event[key] is not None:
+        if key in allowed and key in event and event[key] is not None:
             result[key] = event[key]
+    if "arguments" in result:
+        result["arguments"] = normalize_arguments(result["arguments"])
+    if "status" in result:
+        result["status"] = normalize_status(result["status"])
     if kind == "tool_call" and "arguments" not in result:
         result["arguments"] = {}
     if kind == "tool_result" and "status" not in result:
@@ -81,6 +140,7 @@ def build_raw_round(
     resolution: Mapping[str, Any] | LedgerMindResolution | None = None,
     resolution_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    events = _prefilter_tool_events(events)
     normalized = [normalize_event(event, index, round_id) for index, event in enumerate(events)]
     event_ids = [event["event_id"] for event in normalized]
     top_level_extensions = dict(extensions) if extensions is not None else None
@@ -109,7 +169,9 @@ def build_raw_round(
         )
         canonical_source_extensions["ledgermind_resolution"] = resolution_payload
     if source_system == "hermes" and "ledgermind_resolution" not in canonical_source_extensions:
-        canonical_source_extensions["ledgermind_resolution"] = build_resolution_extension(session_id)
+        canonical_source_extensions["ledgermind_resolution"] = build_resolution_extension(
+            session_id
+        )
 
     source: dict[str, Any] = {
         "system": source_system,
