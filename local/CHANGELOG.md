@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.5.0 - 2026-12-10
+
+### Added
+
+- Conversations from agent hosts that save a transcript file are now rebuilt from each host's own transcript when a turn ends, covering Codex, Cursor, GitHub Copilot, Windsurf, Kiro, Factory Droid, Cline and Antigravity in addition to Claude Code. Live tool activity is included where a host's transcript does not record it, and when no readable transcript is available, capture falls back to the live recording exactly as before.
+- Prompt caching can now be used with any generation service that uses the OpenAI-compatible format, not only the services supported previously. Repeated conversation processing can therefore reuse cached prompt prefixes on more setups.
+
+### Changed
+
+- Windsurf setup now registers the transcript-based completion recording and removes the older entry left by previous installs, so a conversation is not captured twice. Entries added manually under the older recording are kept.
+
+### Fixed
+
+- Knowledge saved from a conversation no longer presents tentative guesses or plans that have not been carried out as confirmed decisions or requirements; they are recorded as tentative or planned instead.
+- Saved knowledge is now grouped into fewer, clearer notes instead of many fragmented ones, and filler or transitional messages no longer create empty notes. Important values and error details carried in structured data are preserved instead of being dropped during processing.
+
 ## 5.4.1 - 2026-12-09
 
 ### Changed

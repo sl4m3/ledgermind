@@ -64,9 +64,12 @@ def test_inference_profile_rejects_invalid_provider_and_limits() -> None:
 
 
 def test_inference_profile_enables_prompt_cache_for_supported_hosts() -> None:
-    def profile(base_url: str) -> InferenceProfile:
+    def profile(
+        base_url: str, provider_kind: str = "openai_compatible"
+    ) -> InferenceProfile:
         return InferenceProfile(
             profile_id="generation",
+            provider_kind=provider_kind,
             base_url=base_url,
             model="test-model",
             secret_ref="generation-test",
@@ -74,7 +77,19 @@ def test_inference_profile_enables_prompt_cache_for_supported_hosts() -> None:
 
     assert profile("https://api.runinfra.ai/v1").supports_prompt_cache_key is True
     assert profile("https://openrouter.ai/api/v1").supports_prompt_cache_key is True
-    assert profile("https://provider.example/v1").supports_prompt_cache_key is False
+    assert profile("https://provider.example/v1").supports_prompt_cache_key is True
+    assert (
+        profile(
+            "https://provider.example/v1", provider_kind="google_genai"
+        ).supports_prompt_cache_key
+        is False
+    )
+    assert (
+        profile(
+            "https://provider.example/v1", provider_kind="nvidia_nim"
+        ).supports_prompt_cache_key
+        is False
+    )
 
 
 def test_embedding_profile_fingerprint_is_stable_token_free_and_config_sensitive() -> None:
