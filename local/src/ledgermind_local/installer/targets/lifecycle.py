@@ -144,6 +144,7 @@ SPECS = (
             ("preToolUse", "preToolUse", 5),
             ("postToolUse", "postToolUse", 5),
             ("preCompact", "preCompact", 5),
+            ("agentStop", "agentStop", 60),
             ("sessionEnd", "sessionEnd", 3),
         ),
         extra_executables=("code",),
@@ -164,7 +165,11 @@ SPECS = (
             ("post_write_code", "post_write_code", 5),
             ("pre_mcp_tool_use", "pre_mcp_tool_use", 5),
             ("post_mcp_tool_use", "post_mcp_tool_use", 5),
-            ("post_cascade_response", "post_cascade_response", 60),
+            (
+                "post_cascade_response_with_transcript",
+                "post_cascade_response_with_transcript",
+                60,
+            ),
         ),
         hook_format="windsurf",
     ),
@@ -380,6 +385,24 @@ def _merge_hooks(
         cmd_keys = (
             ("bash", "powershell") if spec.hook_format == "copilot" else ("command",)
         )
+        if spec.hook_format == "windsurf":
+            # The plain event was replaced by _with_transcript in SPECS; drop
+            # stale owned entries so verify()'s hook count stays exact. User
+            # entries under the plain event are retained untouched.
+            stale = hooks.get("post_cascade_response")
+            if isinstance(stale, list):
+                retained_stale = [
+                    entry
+                    for entry in stale
+                    if not (
+                        isinstance(entry, dict)
+                        and any(_owned(entry.get(key)) for key in cmd_keys)
+                    )
+                ]
+                if retained_stale:
+                    hooks["post_cascade_response"] = retained_stale
+                else:
+                    hooks.pop("post_cascade_response", None)
         for host_event, (command, timeout) in commands.items():
             entries = hooks.setdefault(host_event, [])
             if not isinstance(entries, list):

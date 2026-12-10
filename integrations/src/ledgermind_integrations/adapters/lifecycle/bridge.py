@@ -35,6 +35,8 @@ from ...runtime.spool import FileSpool, SpoolFullError
 from ...runtime.spool_migration import SpoolMigrationError, migrate_spool
 from ..hermes.round_capture import build_raw_round
 from ..normalization import normalize_arguments, normalize_status
+from ..normalization import sanitize_inline_binary as _sanitize_inline_binary
+from ..normalization import text_value as _text
 from .capture_backlog import (
     capture_was_enqueued,
     complete_capture,
@@ -44,27 +46,43 @@ from .capture_backlog import (
     sync_directory,
 )
 from .config import LifecycleConfig
+from .transcripts import (
+    last_assistant_from_native_transcript,
+    merge_antigravity_round,
+    native_transcript_anchor,
+    round_from_native_transcript,
+    transcript_path_from_payload,
+)
 from .visibility import advance_epoch, assume_hook_returned, note_content, visible_ids
 from .visibility import diagnostics as visibility_diagnostics
 
 logger = logging.getLogger(__name__)
 
+# Per-target full-round triggers (normalized event names, plan §3.A). Targets
+# without an entry never rebuild a round from a native transcript.
+_FULL_ROUND_TRIGGERS: Mapping[str, frozenset[str]] = {
+    "claude-code": frozenset({"stop"}),
+    "codex": frozenset({"stop"}),
+    "antigravity": frozenset({"stop"}),
+    "cursor": frozenset({"stop"}),
+    "factory-droid": frozenset({"stop"}),
+    "kiro": frozenset({"stop"}),
+    "copilot": frozenset({"agentstop", "stop"}),
+    "windsurf": frozenset({"postcascaderesponsewithtranscript"}),
+    "cline": frozenset({"taskcomplete"}),
+}
+
+# Targets whose sealing event can fire twice for one turn (plan §3.B); Stop
+# targets keep the continuation semantics and never dedup.
+_DEDUP_SEAL_TARGETS: frozenset[str] = frozenset({"windsurf", "copilot", "cline"})
+
+# Targets whose native transcript carries messages only: live tool events are
+# merged before the final message instead of being replaced (plan §4.1/§4.3).
+_MERGE_ROUND_TARGETS: frozenset[str] = frozenset({"antigravity", "cursor", "windsurf"})
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-
-def _text(value: object) -> str:
-    if isinstance(value, str):
-        return value.strip()
-    if value is None:
-        return ""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
-# A single round can be large; a bounded tail still covers the whole current
-# turn and keeps a long-lived transcript cheap to parse inside a hook budget.
-_TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
 
 
 _WINDSURF_EVENT_TOOLS = {
@@ -501,6 +519,40 @@ def _locked_capture_state(
         yield state
 
 
+def _canonical_events_hash(target: str, session_id: str, events: list[dict[str, Any]]) -> str:
+    """Hash fallback anchor from the canonical event sequence (plan §3.B.1)."""
+
+    canonical = [
+        [
+            event.get("kind"),
+            event.get("role"),
+            event.get("content"),
+            event.get("tool_call_id"),
+            event.get("tool_name"),
+        ]
+        for event in events
+        if isinstance(event, Mapping)
+    ]
+    digest = hashlib.sha256(
+        json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str).encode()
+    ).hexdigest()[:32]
+    return f"{target}:{session_id}:hash:{digest}"
+
+
+def _read_native_seal_anchor(config: LifecycleConfig, session_id: str) -> str:
+    with _locked_state(config, f"{session_id}-native-sealed") as sealed:
+        return _text(sealed.get("anchor"))
+
+
+def _write_native_seal_anchor(
+    config: LifecycleConfig, session_id: str, target: str, anchor: str
+) -> None:
+    with _locked_state(config, f"{session_id}-native-sealed") as sealed:
+        sealed["anchor"] = anchor
+        sealed["target"] = target
+        sealed["sealed_at"] = _now()
+
+
 def _spool(config: LifecycleConfig) -> FileSpool:
     return FileSpool(
         config.spool_dir,
@@ -715,33 +767,6 @@ def _omitted_tool_payload(value: object) -> dict[str, object]:
     if isinstance(value, str) and not (value.startswith("data:") and ";base64," in value[:256]):
         marker["preview"] = value[:512]
     return marker
-
-
-def _inline_binary_marker(value: str) -> dict[str, object]:
-    encoded = value.encode("utf-8")
-    header = value.split(",", 1)[0]
-    media_type = header[5:].split(";", 1)[0].strip().lower()
-    return {
-        "ledgermind_omitted": True,
-        "reason": "inline_binary_payload",
-        "media_type": media_type or "application/octet-stream",
-        "original_bytes": len(encoded),
-        "sha256": hashlib.sha256(encoded).hexdigest(),
-    }
-
-
-def _sanitize_inline_binary(value: object) -> object:
-    """Remove inline binary encodings without discarding surrounding evidence."""
-
-    if isinstance(value, str):
-        if value.startswith("data:") and ";base64," in value[:256]:
-            return _inline_binary_marker(value)
-        return value
-    if isinstance(value, list):
-        return [_sanitize_inline_binary(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _sanitize_inline_binary(item) for key, item in value.items()}
-    return value
 
 
 def _compact_tool_events(
@@ -1057,277 +1082,6 @@ def _launch_delivery_drain(config: LifecycleConfig) -> None:
         )
     except OSError:
         _spool(config).note_delivery_failure("delivery_worker_start_failed")
-
-
-def _extract_part_text(value: object) -> str:
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, list):
-        parts = [
-            item.get("text", "")
-            for item in value
-            if isinstance(item, Mapping) and isinstance(item.get("text"), str)
-        ]
-        return "\n".join(part for part in parts if part).strip()
-    return ""
-
-
-def _last_assistant_from_transcript(path_value: object) -> str:
-    if not isinstance(path_value, str) or not path_value.strip():
-        return ""
-    try:
-        path = Path(path_value).expanduser()
-        if not path.is_file():
-            return ""
-        size = path.stat().st_size
-        with path.open("rb") as handle:
-            if size > 262_144:
-                handle.seek(size - 262_144)
-            raw = handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-    for line in reversed(raw.split("\n")):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            entry = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(entry, Mapping):
-            continue
-        if entry.get("role") == "assistant":
-            text = _extract_part_text(entry.get("content")) or _extract_part_text(entry.get("text"))
-            if text:
-                return text
-        message = entry.get("message")
-        if isinstance(message, Mapping) and message.get("role") == "assistant":
-            text = _extract_part_text(message.get("content")) or _extract_part_text(
-                message.get("text")
-            )
-            if text:
-                return text
-        planner = entry.get("plannerResponse")
-        if isinstance(planner, Mapping):
-            for key in ("modifiedResponse", "response"):
-                text = _extract_part_text(planner.get(key))
-                if text:
-                    return text
-        assistant_response = _extract_part_text(entry.get("assistant_response"))
-        if assistant_response:
-            return assistant_response
-    return ""
-
-
-def _transcript_content(entry: Mapping[str, Any]) -> object:
-    message = entry.get("message")
-    if isinstance(message, Mapping) and "content" in message:
-        return message["content"]
-    return entry.get("content")
-
-
-def _transcript_message_text(content: object) -> str:
-    """Text of a user/assistant record, ignoring tool_result-only records."""
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        parts = [
-            block.get("text")
-            for block in content
-            if isinstance(block, Mapping)
-            and block.get("type") == "text"
-            and isinstance(block.get("text"), str)
-        ]
-        return "\n".join(part for part in parts if part).strip()
-    return ""
-
-
-def _transcript_tool_result_text(content: object) -> str:
-    """Keep tool output as text so extraction sees the same shape as direct capture."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = [
-            block.get("text")
-            for block in content
-            if isinstance(block, Mapping)
-            and block.get("type") == "text"
-            and isinstance(block.get("text"), str)
-        ]
-        return "\n".join(part for part in parts if part)
-    if content is None:
-        return ""
-    return json.dumps(content, ensure_ascii=False, sort_keys=True)
-
-
-def _transcript_tool_result_content(content: object) -> object:
-    """Text-shaped results stay text; non-text blocks become json parts."""
-
-    if not isinstance(content, list) or not content:
-        return _transcript_tool_result_text(content)
-    if all(isinstance(block, Mapping) and block.get("type") == "text" for block in content):
-        return _transcript_tool_result_text(content)
-    parts: list[dict[str, Any]] = []
-    for block in content:
-        if isinstance(block, Mapping) and block.get("type") == "text":
-            parts.append({"type": "text", "text": _text(block.get("text"))})
-        elif isinstance(block, str):
-            parts.append({"type": "text", "text": block})
-        elif isinstance(block, Mapping):
-            parts.append({"type": "json", "data": dict(block)})
-        else:
-            parts.append({"type": "json", "data": block})
-    return parts
-
-
-def _oldest_unclosed_tool_call_id(events: list[dict[str, Any]]) -> str:
-    closed_ids = {
-        str(event.get("tool_call_id")) for event in events if event.get("kind") == "tool_result"
-    }
-    for event in events:
-        if event.get("kind") == "tool_call":
-            call_id = _text(event.get("tool_call_id"))
-            if call_id and call_id not in closed_ids:
-                return call_id
-    return ""
-
-
-def _round_from_transcript(
-    path_value: object, session_id: str, fallback_answer: object = ""
-) -> list[dict[str, Any]]:
-    """Rebuild the current turn from a Claude Code JSONL transcript.
-
-    The last user record with text starts the turn; tool_result-only user records
-    are not prompts. A probe question delivered via UserPromptSubmit never enters
-    the transcript, so it cannot leak into the round built from this source.
-    """
-    if not isinstance(path_value, str) or not path_value.strip():
-        return []
-    try:
-        path = Path(path_value).expanduser()
-        if not path.is_file():
-            return []
-        size = path.stat().st_size
-        with path.open("rb") as handle:
-            if size > _TRANSCRIPT_TAIL_BYTES:
-                handle.seek(size - _TRANSCRIPT_TAIL_BYTES)
-            raw = handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        return []
-
-    records: list[tuple[str, object]] = []
-    # Split on "\n" only: str.splitlines() also splits on U+2028/U+2029/U+0085,
-    # which occur inside valid JSON string content and would corrupt the record.
-    for line in raw.split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            entry = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(entry, Mapping):
-            continue
-        entry_type = entry.get("type")
-        if entry_type not in ("user", "assistant"):
-            continue
-        record_session = entry.get("sessionId")
-        if (
-            isinstance(record_session, str)
-            and record_session.strip()
-            and session_id
-            and record_session.strip() != session_id
-        ):
-            continue
-        records.append((entry_type, _transcript_content(entry)))
-
-    start: int | None = None
-    for index, (entry_type, content) in enumerate(records):
-        if entry_type == "user" and _transcript_message_text(content):
-            start = index
-    if start is None:
-        return []
-
-    events: list[dict[str, Any]] = []
-    final_index: int | None = None
-    for record_index, (entry_type, content) in enumerate(records[start:]):
-        blocks = content if isinstance(content, list) else [content]
-        for block_index, block in enumerate(blocks):
-            if isinstance(block, str):
-                text = block.strip()
-            elif isinstance(block, Mapping) and block.get("type") == "text":
-                text = _text(block.get("text"))
-            elif isinstance(block, Mapping) and block.get("type") in (
-                "thinking",
-                "redacted_thinking",
-            ):
-                # Thinking is not an observable action or answer; never send
-                # it as round evidence (the core also refuses it as completion).
-                logger.warning("dropping %s block from transcript round", block.get("type"))
-                continue
-            elif (
-                entry_type == "assistant"
-                and isinstance(block, Mapping)
-                and block.get("type") == "tool_use"
-            ):
-                call_id = _text(block.get("id")) or f"transcript:{record_index}:{block_index}"
-                events.append(
-                    {
-                        "kind": "tool_call",
-                        "tool_call_id": call_id,
-                        "tool_name": _text(block.get("name")) or "unknown",
-                        "arguments": normalize_arguments(
-                            _sanitize_inline_binary(block.get("input"))
-                        ),
-                    }
-                )
-                continue
-            elif (
-                entry_type == "user"
-                and isinstance(block, Mapping)
-                and block.get("type") == "tool_result"
-            ):
-                call_id = _text(block.get("tool_use_id")) or _oldest_unclosed_tool_call_id(events)
-                if not call_id:
-                    logger.warning(
-                        "dropping transcript tool_result without tool_use_id "
-                        "and no pending tool_call"
-                    )
-                    continue
-                events.append(
-                    {
-                        "kind": "tool_result",
-                        "tool_call_id": call_id,
-                        "status": "error" if block.get("is_error") else "success",
-                        "content": _transcript_tool_result_content(block.get("content")),
-                    }
-                )
-                continue
-            else:
-                continue
-            if text:
-                events.append(
-                    {
-                        "kind": "message",
-                        "role": "user" if entry_type == "user" else "assistant",
-                        "content": text,
-                    }
-                )
-                if entry_type == "assistant":
-                    final_index = len(events) - 1
-
-    if final_index is None:
-        events.append(
-            {
-                "kind": "message",
-                "role": "assistant",
-                "content": _text(fallback_answer) or "Session completed",
-                "final": True,
-            }
-        )
-    else:
-        events[final_index]["final"] = True
-    return events
 
 
 def format_hook_output(target: str | None, event: str, result: Mapping[str, Any]) -> str:
@@ -1711,6 +1465,7 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         "stop",
         "sessionend",
         "agentend",
+        "agentstop",
         "postcascaderesponse",
         "postcascaderesponsewithtranscript",
         "taskcomplete",
@@ -1730,16 +1485,21 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 or (tool_info.get("response") if isinstance(tool_info, Mapping) else None)
                 or ""
             )
+            transcript_path_value = transcript_path_from_payload(config.target, payload)
             if not _text(answer):
-                answer = _last_assistant_from_transcript(
-                    payload.get("transcript_path") or payload.get("transcriptPath")
+                answer = last_assistant_from_native_transcript(
+                    config.target,
+                    transcript_path_value,
+                    session_id,
                 )
             transcript_events: list[dict[str, Any]] = []
-            if normalized == "stop":
-                # Only Stop seals a turn. SessionEnd and the other events in this
-                # branch must not replay the same transcript round a second time.
-                transcript_events = _round_from_transcript(
-                    payload.get("transcript_path") or payload.get("transcriptPath"),
+            if normalized in _FULL_ROUND_TRIGGERS.get(config.target, frozenset()):
+                # Only the per-target full-round trigger seals from the native
+                # transcript. Other sealing events in this branch are final-only
+                # live paths and must not replay the same transcript round.
+                transcript_events = round_from_native_transcript(
+                    config.target,
+                    transcript_path_value,
                     session_id,
                     answer,
                 )
@@ -1747,7 +1507,14 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 # The transcript is the source of truth: it keeps assistant/tool
                 # interleaving and cannot contain a probe question that was never
                 # written to it. Probe metadata must not describe this round.
-                state["events"] = transcript_events
+                # Messages-only transcripts (antigravity/cursor/windsurf) keep
+                # the live tool events captured by hooks via the merge.
+                if config.target in _MERGE_ROUND_TARGETS:
+                    state["events"] = merge_antigravity_round(
+                        transcript_events, state.get("events") or []
+                    )
+                else:
+                    state["events"] = transcript_events
                 state["round_id"] = uuid4().hex
                 state.pop("delivered_context", None)
             elif _text(answer):
@@ -1761,7 +1528,28 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}",
                     answer,
                 )
-            enqueued = _enqueue_finished_round(config, session_id, state)
+            enqueued = False
+            if config.target in _DEDUP_SEAL_TARGETS:
+                anchor = native_transcript_anchor(
+                    config.target,
+                    transcript_path_value,
+                    session_id,
+                    payload,
+                    events=state.get("events") or [],
+                ) or _canonical_events_hash(config.target, session_id, state.get("events") or [])
+                if anchor == _read_native_seal_anchor(config, session_id):
+                    logger.warning(
+                        "dropping duplicate native-transcript seal for %s (anchor=%s…)",
+                        config.target,
+                        anchor[:32],
+                    )
+                    state.clear()
+                else:
+                    enqueued = _enqueue_finished_round(config, session_id, state)
+                    if enqueued:
+                        _write_native_seal_anchor(config, session_id, config.target, anchor)
+            else:
+                enqueued = _enqueue_finished_round(config, session_id, state)
         turn_id = _text(payload.get("turn_id"))
         if config.target == "codex" and turn_id:
             with _locked_state(config, session_id) as lease_state:

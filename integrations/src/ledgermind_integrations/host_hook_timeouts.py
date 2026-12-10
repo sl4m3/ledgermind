@@ -62,6 +62,7 @@ HOST_HOOK_TIMEOUTS: Mapping[str, tuple[tuple[str, int], ...]] = {
         ("preToolUse", 5),
         ("postToolUse", 5),
         ("preCompact", 5),
+        ("agentStop", 60),
         ("sessionEnd", 3),
     ),
     "windsurf": (
@@ -72,7 +73,7 @@ HOST_HOOK_TIMEOUTS: Mapping[str, tuple[tuple[str, int], ...]] = {
         ("post_write_code", 5),
         ("pre_mcp_tool_use", 5),
         ("post_mcp_tool_use", 5),
-        ("post_cascade_response", 60),
+        ("post_cascade_response_with_transcript", 60),
     ),
     "kiro": (
         ("SessionStart", 5),

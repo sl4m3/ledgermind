@@ -9,6 +9,7 @@ tool response.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -76,3 +77,38 @@ def normalize_status(explicit: object = None, *, error_signal: bool = False) -> 
     if mapped == "unknown":
         return "unknown"
     return "success"
+
+
+def text_value(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if value is None:
+        return ""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _inline_binary_marker(value: str) -> dict[str, object]:
+    encoded = value.encode("utf-8")
+    header = value.split(",", 1)[0]
+    media_type = header[5:].split(";", 1)[0].strip().lower()
+    return {
+        "ledgermind_omitted": True,
+        "reason": "inline_binary_payload",
+        "media_type": media_type or "application/octet-stream",
+        "original_bytes": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
+def sanitize_inline_binary(value: object) -> object:
+    """Remove inline binary encodings without discarding surrounding evidence."""
+
+    if isinstance(value, str):
+        if value.startswith("data:") and ";base64," in value[:256]:
+            return _inline_binary_marker(value)
+        return value
+    if isinstance(value, list):
+        return [sanitize_inline_binary(item) for item in value]
+    if isinstance(value, dict):
+        return {key: sanitize_inline_binary(item) for key, item in value.items()}
+    return value

@@ -32,6 +32,12 @@ MIGRATION_COMPATIBILITY_VALUES = {
         {"ledgermind_context_v1"}
     ),
     "tests/test_spool_migration.py": frozenset({"ledgermind_context_v1"}),
+    # Host-owned kiro gen1 table name in the SQL literal only; the same
+    # exact value anywhere else (and any other version token in this file)
+    # remains rejected.
+    "src/ledgermind_integrations/adapters/lifecycle/transcripts.py": frozenset(
+        {"conversations_v2"}
+    ),
 }
 PORCELAIN_PATHS = frozenset({"scripts/release-integrations.py"})
 SEMANTIC_CONTRACT_PATHS = frozenset({

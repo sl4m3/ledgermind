@@ -72,6 +72,15 @@ class IntegrationsVersionlessNamesTests(unittest.TestCase):
                     'legacy = "ledgermind_context_v1"\n'
                     'operation = "retrieve_context_v2"\n'
                 ),
+                "src/ledgermind_integrations/adapters/lifecycle/transcripts.py": (
+                    'query = "SELECT value FROM conversations_v2 '
+                    'WHERE conversation_id = ?"\n'
+                    'other = "conversations_v9"\n'
+                ),
+                "src/other.py": (
+                    'query = "SELECT value FROM conversations_v2 '
+                    'WHERE conversation_id = ?"\n'
+                ),
                 "migrations/0001_historical-v2.sql": "SELECT 1;\n",
                 "scripts/release-integrations.py": 'status = "--porcelain=v1"\n',
             }
@@ -90,6 +99,9 @@ class IntegrationsVersionlessNamesTests(unittest.TestCase):
         self.assertIn("src/contracts.py:1:", rendered)
         self.assertIn("src/contracts.py:3:", rendered)
         self.assertIn("spool_migration.py:2:", rendered)
+        self.assertNotIn("transcripts.py:1:", rendered)
+        self.assertIn("transcripts.py:2:", rendered)
+        self.assertIn("src/other.py:1:", rendered)
         self.assertNotIn("untracked_v9.py", rendered)
         self.assertNotIn("provider.example/v1", rendered)
         self.assertNotIn("new_v4", rendered)

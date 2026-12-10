@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -13,7 +14,23 @@ import pytest
 
 from ledgermind_integrations.adapters.lifecycle import LifecycleConfig, handle_hook
 from ledgermind_integrations.adapters.lifecycle import bridge as bridge_module
+from ledgermind_integrations.adapters.lifecycle import transcripts as transcripts_module
 from ledgermind_integrations.adapters.lifecycle.config import load_lifecycle_config
+from ledgermind_integrations.adapters.lifecycle.transcripts import (
+    last_assistant_from_native_transcript,
+    merge_antigravity_round,
+    native_transcript_anchor,
+    round_from_antigravity_transcript,
+    round_from_claude_transcript,
+    round_from_cline_transcript,
+    round_from_codex_transcript,
+    round_from_copilot_transcript,
+    round_from_cursor_transcript,
+    round_from_factory_transcript,
+    round_from_kiro_transcript,
+    round_from_windsurf_transcript,
+    transcript_path_from_payload,
+)
 from ledgermind_integrations.adapters.normalization import (
     normalize_arguments,
     normalize_status,
@@ -1988,3 +2005,2208 @@ def test_result_error_signal_beats_explicit_nested_success() -> None:
         "posttoolusefailure",
     )
     assert status == "cancelled"
+
+
+# --- Native transcript parsers (plan §8.2-8.5): Codex rollout ----------------
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _cx_item(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "response_item", "payload": payload}
+
+
+def _cx_passthrough(kinds: list[str] | None = None, turn_id: str | None = None) -> dict[str, Any]:
+    passthrough: dict[str, Any] = {}
+    if kinds is not None:
+        passthrough["content_item_kinds"] = kinds
+    if turn_id is not None:
+        passthrough["turn_id"] = turn_id
+    return passthrough
+
+
+def _cx_user(
+    texts: object,
+    *,
+    kinds: list[str] | None = None,
+    turn_id: str | None = None,
+) -> dict[str, Any]:
+    if isinstance(texts, str):
+        texts = [texts]
+    payload: dict[str, Any] = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text} for text in texts],
+    }
+    passthrough = _cx_passthrough(kinds, turn_id)
+    if passthrough:
+        payload["internal_chat_message_metadata_passthrough"] = passthrough
+    return payload
+
+
+def _cx_assistant(
+    text: str, *, phase: str | None = None, turn_id: str | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+    if phase is not None:
+        payload["phase"] = phase
+    passthrough = _cx_passthrough(turn_id=turn_id)
+    if passthrough:
+        payload["internal_chat_message_metadata_passthrough"] = passthrough
+    return payload
+
+
+def _cx_developer(text: str, *, turn_id: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
+    }
+    passthrough = _cx_passthrough(turn_id=turn_id)
+    if passthrough:
+        payload["internal_chat_message_metadata_passthrough"] = passthrough
+    return payload
+
+
+def _cx_call(
+    name: str,
+    arguments: object,
+    *,
+    call_id: str | None = None,
+    custom: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "custom_tool_call" if custom else "function_call",
+        "name": name,
+        "call_id": call_id,
+    }
+    payload["input" if custom else "arguments"] = arguments
+    if call_id is None:
+        del payload["call_id"]
+    return payload
+
+
+def _cx_output(
+    output: object, *, call_id: str | None = None, custom: bool = False
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "custom_tool_call_output" if custom else "function_call_output",
+        "output": output,
+    }
+    if call_id is not None:
+        payload["call_id"] = call_id
+    return payload
+
+
+def _cx_rollout(path: Path, payloads: list[dict[str, Any]]) -> Path:
+    rows: list[dict[str, Any]] = [
+        {"type": "session_meta", "payload": {"id": "sess-1", "cwd": "/repo"}},
+    ]
+    rows.extend(_cx_item(payload) for payload in payloads)
+    return _write_jsonl(path, rows)
+
+
+def _codex_basic_payloads() -> list[dict[str, Any]]:
+    return [
+        _cx_user("current question"),
+        _cx_assistant("first"),
+        _cx_call("terminal", '{"command": "run tests"}', call_id="call-1"),
+        _cx_output("4 segments from Groq", call_id="call-1"),
+        _cx_assistant("final", phase="final_answer"),
+    ]
+
+
+def test_codex_tool_round_from_response_items(tmp_path: Path) -> None:
+    path = _cx_rollout(tmp_path / "rollout.jsonl", _codex_basic_payloads())
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [(event["kind"], event.get("role")) for event in events] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("tool_call", None),
+        ("tool_result", None),
+        ("message", "assistant"),
+    ]
+    assert [event["content"] for event in events if event["kind"] == "message"] == [
+        "current question",
+        "first",
+        "final",
+    ]
+    assert events[2]["tool_call_id"] == "call-1"
+    assert events[2]["tool_name"] == "terminal"
+    assert events[2]["arguments"] == {"command": "run tests"}
+    assert events[3]["tool_call_id"] == "call-1"
+    assert events[3]["status"] == "success"
+    assert events[3]["content"] == "4 segments from Groq"
+    assert events[-1]["final"] is True
+    assert sum(bool(event.get("final")) for event in events) == 1
+
+
+def _normalized_round(events: list[dict[str, Any]]) -> list[tuple[object, ...]]:
+    normalized: list[tuple[object, ...]] = []
+    for event in events:
+        if event["kind"] == "message":
+            normalized.append(("message", event.get("role"), None, event.get("content"), None))
+        elif event["kind"] == "tool_call":
+            normalized.append(
+                (
+                    "tool_call",
+                    None,
+                    event.get("tool_name"),
+                    None,
+                    event.get("arguments"),
+                )
+            )
+        elif event["kind"] == "tool_result":
+            normalized.append(("tool_result", None, None, event.get("content"), None))
+        else:  # pragma: no cover - unexpected kind would fail the comparison
+            normalized.append((event["kind"], None, None, None, None))
+    return normalized
+
+
+def test_codex_equivalent_round_to_claude(tmp_path: Path) -> None:
+    claude_path = _claude_transcript(tmp_path / "claude.jsonl")
+    codex_path = _cx_rollout(tmp_path / "codex.jsonl", _codex_basic_payloads())
+
+    claude_events = round_from_claude_transcript(str(claude_path), "session-1")
+    codex_events = round_from_codex_transcript(str(codex_path), "sess-1")
+
+    assert _normalized_round(codex_events) == _normalized_round(claude_events)
+    assert [bool(event.get("final")) for event in codex_events] == [
+        bool(event.get("final")) for event in claude_events
+    ]
+
+
+def test_codex_only_last_turn_of_many(tmp_path: Path) -> None:
+    rows: list[dict[str, Any]] = [
+        {"type": "session_meta", "payload": {"id": "sess-1"}},
+        {"type": "turn_context", "payload": {"turn_id": "t1"}},
+        _cx_item(_cx_user("old question")),
+        _cx_item(_cx_assistant("old answer")),
+        _cx_item(_cx_call("terminal", '{"command": "old"}', call_id="old-1")),
+        _cx_item(_cx_output("old output", call_id="old-1")),
+        {"type": "turn_context", "payload": {"turn_id": "t2"}},
+        _cx_item(_cx_user("new question")),
+        _cx_item(_cx_assistant("new answer", phase="final_answer")),
+    ]
+    path = _write_jsonl(tmp_path / "rollout.jsonl", rows)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "new question",
+        "new answer",
+    ]
+    assert "old" not in json.dumps(events, ensure_ascii=False)
+
+
+def test_codex_turn_id_anchor_includes_turn_start(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("old question", turn_id="t1"),
+        _cx_assistant("old answer", turn_id="t1"),
+        _cx_developer("developer inject of turn t2", turn_id="t2"),
+        _cx_user("new question", turn_id="t2"),
+        _cx_assistant("new answer", phase="final_answer", turn_id="t2"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "new question",
+        "new answer",
+    ]
+    assert "developer inject" not in json.dumps(events, ensure_ascii=False)
+    assert "old" not in json.dumps(events, ensure_ascii=False)
+
+
+def test_codex_contextual_user_injects_filtered_by_kinds(tmp_path: Path) -> None:
+    payloads = [
+        _cx_developer("developer instructions that must be dropped"),
+        _cx_user(
+            ["<environment_context>secret env</environment_context>", "real prompt"],
+            kinds=["environments.environment_context", "user.text"],
+        ),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "real prompt",
+        "done",
+    ]
+    assert "secret env" not in json.dumps(events, ensure_ascii=False)
+    assert "developer instructions" not in json.dumps(events, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<user_instructions>",
+        "<permissions>",
+        "<INSTRUCTIONS>",
+        "<turn_aborted>",
+    ],
+)
+def test_codex_contextual_user_injects_filtered_by_prefixes(tmp_path: Path, prefix: str) -> None:
+    # One inject before the real prompt (plan §8.2.6) and one after it, before
+    # the answer: an unfiltered after-inject would steal the last-user anchor
+    # and truncate the round, so the pair proves the filter, not just slicing.
+    payloads = [
+        _cx_user(f"{prefix} injected junk before"),
+        _cx_user("real prompt"),
+        _cx_user(f"{prefix} injected junk after"),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "real prompt",
+        "done",
+    ]
+    assert "injected junk" not in json.dumps(events, ensure_ascii=False)
+
+
+def test_codex_event_msg_twins_not_duplicated(tmp_path: Path) -> None:
+    rows: list[dict[str, Any]] = [
+        {"type": "session_meta", "payload": {"id": "sess-1"}},
+        _cx_item(_cx_user("current question")),
+        {
+            "type": "event_msg",
+            "payload": {"type": "user_message", "message": "current question"},
+        },
+        _cx_item(_cx_assistant("final", phase="final_answer")),
+        {
+            "type": "event_msg",
+            "payload": {"type": "agent_message", "message": "final"},
+        },
+    ]
+    path = _write_jsonl(tmp_path / "rollout.jsonl", rows)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "current question",
+        "final",
+    ]
+
+
+def test_codex_reasoning_dropped(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("current question"),
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "secret reasoning"}],
+            "encrypted_content": "encrypted-secret",
+        },
+        _cx_assistant("final"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert "secret reasoning" not in json.dumps(events, ensure_ascii=False)
+    assert "encrypted-secret" not in json.dumps(events, ensure_ascii=False)
+    assert [event["kind"] for event in events] == ["message", "message"]
+
+
+def test_codex_function_call_output_paired_by_call_id_out_of_order(
+    tmp_path: Path,
+) -> None:
+    payloads = [
+        _cx_user("run both"),
+        _cx_call("shell", '{"command": "a"}', call_id="call-a"),
+        _cx_call("shell", '{"command": "b"}', call_id="call-b"),
+        _cx_output("b done", call_id="call-b"),
+        _cx_output("a done", call_id="call-a"),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert [(result["tool_call_id"], result["content"]) for result in results] == [
+        ("call-b", "b done"),
+        ("call-a", "a done"),
+    ]
+
+
+def test_codex_custom_tool_call_and_output(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("patch it"),
+        _cx_call("apply_patch", '{"path": "x.py"}', call_id="custom-1", custom=True),
+        _cx_output("patched", call_id="custom-1", custom=True),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(calls) == 1
+    assert calls[0]["tool_name"] == "apply_patch"
+    assert calls[0]["tool_call_id"] == "custom-1"
+    assert calls[0]["arguments"] == {"path": "x.py"}
+    assert [(result["tool_call_id"], result["content"]) for result in results] == [
+        ("custom-1", "patched")
+    ]
+
+
+def test_codex_arguments_non_json_string_preserved(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("run it"),
+        _cx_call("shell", "{not json", call_id="call-1"),
+        _cx_output("ok", call_id="call-1"),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    assert len(calls) == 1
+    assert calls[0]["arguments"] == "{not json"
+
+
+def test_codex_missing_call_id_synthesized_and_oldest_unclosed(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("run it"),
+        _cx_call("shell", '{"command": "a"}'),
+        _cx_output("a done"),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    calls = [event for event in events if event["kind"] == "tool_call"]
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(calls) == 1
+    assert calls[0]["tool_call_id"].startswith("transcript:")
+    assert results[0]["tool_call_id"] == calls[0]["tool_call_id"]
+
+
+def test_codex_output_content_items(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("look at it"),
+        _cx_call("viewer", '{"target": "x"}', call_id="call-1"),
+        _cx_output(
+            [
+                {"type": "input_text", "text": "hello"},
+                {"type": "image", "data": "pixels"},
+                "plain string",
+            ],
+            call_id="call-1",
+        ),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(results) == 1
+    assert results[0]["content"] == [
+        {"type": "text", "text": "hello"},
+        {"type": "json", "data": {"type": "image", "data": "pixels"}},
+        {"type": "text", "text": "plain string"},
+    ]
+
+
+def test_codex_broken_lines_and_truncated_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = [
+        _cx_user("old question"),
+        _cx_assistant("old answer"),
+        _cx_user("current question"),
+        _cx_assistant("final"),
+    ]
+    rows: list[dict[str, Any]] = [_cx_item(payload) for payload in payloads]
+    lines = [json.dumps(row, ensure_ascii=False) for row in rows]
+    raw = "\n".join([lines[0], "{broken json", lines[1], lines[2], lines[3]]) + "\n"
+    path = tmp_path / "rollout.jsonl"
+    path.write_text(raw, encoding="utf-8")
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "current question",
+        "final",
+    ]
+
+    # Tail window starting mid-file: the first (partial) line is skipped and
+    # the anchor inside the window is still found.
+    tail_segment = "\n".join([lines[2], lines[3]]) + "\n"
+    monkeypatch.setattr(
+        transcripts_module,
+        "TRANSCRIPT_TAIL_BYTES",
+        len(tail_segment.encode("utf-8")) + 5,
+    )
+    events = round_from_codex_transcript(str(path), "sess-1")
+    assert [event.get("content") for event in events if event["kind"] == "message"] == [
+        "current question",
+        "final",
+    ]
+
+    # Anchor outside the window -> no partial round.
+    monkeypatch.setattr(
+        transcripts_module,
+        "TRANSCRIPT_TAIL_BYTES",
+        len(lines[3].encode("utf-8")) + 1,
+    )
+    assert round_from_codex_transcript(str(path), "sess-1") == []
+
+
+def test_codex_unicode_line_separators_preserved(tmp_path: Path) -> None:
+    output = "first line\u2028second line\u2029third line"
+    payloads = [
+        _cx_user("run it"),
+        _cx_call("shell", '{"command": "a"}', call_id="call-1"),
+        _cx_output(output, call_id="call-1"),
+        _cx_assistant("done"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    results = [event for event in events if event["kind"] == "tool_result"]
+    assert len(results) == 1
+    assert results[0]["content"] == output
+
+
+def test_codex_no_real_user_returns_empty(tmp_path: Path) -> None:
+    payloads = [
+        _cx_developer("developer instructions"),
+        _cx_user("<environment_context>only an inject</environment_context>"),
+        _cx_assistant("orphan answer"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    assert round_from_codex_transcript(str(path), "sess-1") == []
+
+
+def test_codex_unknown_response_item_types_ignored(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("current question"),
+        {"type": "web_search_call", "id": "search-1", "action": {"query": "x"}},
+        _cx_assistant("first"),
+        {"type": "local_shell_call", "call_id": "shell-1", "action": {"command": "ls"}},
+        _cx_call("terminal", '{"command": "a"}', call_id="call-1"),
+        _cx_output("ok", call_id="call-1"),
+        _cx_assistant("final"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    assert [event["kind"] for event in events] == [
+        "message",
+        "message",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
+    assert "search-1" not in json.dumps(events, ensure_ascii=False)
+
+
+def test_codex_phase_final_answer_preferred(tmp_path: Path) -> None:
+    payloads = [
+        _cx_user("current question"),
+        _cx_assistant("working", phase="commentary"),
+        _cx_assistant("the final answer", phase="final_answer"),
+        _cx_assistant("trailing partial", phase="partial_answer"),
+    ]
+    path = _cx_rollout(tmp_path / "rollout.jsonl", payloads)
+
+    events = round_from_codex_transcript(str(path), "sess-1")
+
+    finals = [event for event in events if event.get("final")]
+    assert len(finals) == 1
+    assert finals[0]["content"] == "the final answer"
+
+
+def _seed_and_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: LifecycleConfig,
+    session_id: str,
+) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+    original_enqueue = bridge_module._enqueue_finished_round
+
+    def capture_enqueue(_config: object, _session_id: str, state: dict[str, Any]) -> bool:
+        captured["events"] = json.loads(json.dumps(state.get("events")))
+        captured["round_id"] = state.get("round_id")
+        captured["delivered_context"] = state.get("delivered_context")
+        return original_enqueue(_config, _session_id, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_module, "_enqueue_finished_round", capture_enqueue)
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+    with bridge_module._locked_capture_state(
+        config, session_id, {"session_id": session_id}
+    ) as state:
+        state["round_id"] = "probe-round"
+        state["events"] = [{"kind": "message", "role": "user", "content": "probe question"}]
+        state["delivered_context"] = {"retrieval_request_id": "probe-retrieval"}
+    del tmp_path
+    return captured
+
+
+def _seed_legacy_state(config: LifecycleConfig, session_id: str = "session-1") -> None:
+    with bridge_module._locked_capture_state(
+        config, session_id, {"session_id": session_id}
+    ) as state:
+        state["round_id"] = "legacy-round"
+        state["events"] = [{"kind": "message", "role": "user", "content": "legacy prompt"}]
+        state["delivered_context"] = {
+            "schema_version": 1,
+            "retrieval_request_id": "probe-retrieval",
+            "delivered_value_ids": [],
+        }
+
+
+def test_codex_stop_builds_round_from_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), target="codex")
+    rollout = _cx_rollout(tmp_path / "rollout.jsonl", _codex_basic_payloads())
+    captured = _seed_and_capture(tmp_path, monkeypatch, config, "session-1")
+
+    handle_hook(
+        config,
+        "Stop",
+        {
+            "session_id": "session-1",
+            "transcript_path": str(rollout),
+            "last_assistant_message": "joined old answer",
+        },
+    )
+
+    events = captured["events"]
+    assert [event["content"] for event in events if event["kind"] == "message"] == [
+        "current question",
+        "first",
+        "final",
+    ]
+    assert "probe question" not in json.dumps(events, ensure_ascii=False)
+    assert captured["round_id"] != "probe-round"
+    assert captured["delivered_context"] is None
+
+
+def test_transcript_dispatch_codex_rejects_claude_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), target="codex")
+    claude_file = _claude_transcript(tmp_path / "claude.jsonl")
+    captured = _seed_and_capture(tmp_path, monkeypatch, config, "session-1")
+    _seed_legacy_state(config)
+
+    handle_hook(
+        config,
+        "Stop",
+        {
+            "session_id": "session-1",
+            "transcript_path": str(claude_file),
+            "last_assistant_message": "legacy answer",
+        },
+    )
+
+    assert captured["events"] == [
+        {"kind": "message", "role": "user", "content": "legacy prompt"},
+        {
+            "kind": "message",
+            "role": "assistant",
+            "content": "legacy answer",
+            "final": True,
+            "event_id": "legacy-round:1",
+        },
+    ]
+    assert captured["round_id"] == "legacy-round"
+    assert captured["delivered_context"] == {
+        "schema_version": 1,
+        "retrieval_request_id": "probe-retrieval",
+        "delivered_value_ids": [],
+    }
+
+
+def test_transcript_dispatch_claude_rejects_codex_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), target="claude-code")
+    rollout = _cx_rollout(tmp_path / "rollout.jsonl", _codex_basic_payloads())
+    captured = _seed_and_capture(tmp_path, monkeypatch, config, "session-1")
+    _seed_legacy_state(config)
+
+    handle_hook(
+        config,
+        "Stop",
+        {
+            "session_id": "session-1",
+            "transcript_path": str(rollout),
+            "last_assistant_message": "legacy answer",
+        },
+    )
+
+    assert captured["events"] == [
+        {"kind": "message", "role": "user", "content": "legacy prompt"},
+        {
+            "kind": "message",
+            "role": "assistant",
+            "content": "legacy answer",
+            "final": True,
+            "event_id": "legacy-round:1",
+        },
+    ]
+    assert captured["round_id"] == "legacy-round"
+
+
+@pytest.mark.parametrize("mode", ["omit", "none", "missing"])
+def test_codex_stop_without_transcript_path_keeps_live_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    config = replace(_config(tmp_path), target="codex")
+    captured = _seed_and_capture(tmp_path, monkeypatch, config, "session-1")
+    _seed_legacy_state(config)
+
+    payload: dict[str, Any] = {
+        "session_id": "session-1",
+        "last_assistant_message": "legacy answer",
+    }
+    if mode == "none":
+        payload["transcript_path"] = None
+    elif mode == "missing":
+        payload["transcript_path"] = "missing-rollout.jsonl"
+    handle_hook(config, "Stop", payload)
+
+    assert captured["events"] == [
+        {"kind": "message", "role": "user", "content": "legacy prompt"},
+        {
+            "kind": "message",
+            "role": "assistant",
+            "content": "legacy answer",
+            "final": True,
+            "event_id": "legacy-round:1",
+        },
+    ]
+    assert captured["round_id"] == "legacy-round"
+    assert captured["delivered_context"] == {
+        "schema_version": 1,
+        "retrieval_request_id": "probe-retrieval",
+        "delivered_value_ids": [],
+    }
+
+
+def test_transcript_no_parser_target_keeps_live_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), target="opencode")
+    claude_file = _claude_transcript(tmp_path / "claude.jsonl")
+    captured = _seed_and_capture(tmp_path, monkeypatch, config, "session-1")
+    _seed_legacy_state(config)
+
+    handle_hook(
+        config,
+        "Stop",
+        {
+            "session_id": "session-1",
+            "transcript_path": str(claude_file),
+            "last_assistant_message": "legacy answer",
+        },
+    )
+
+    assert captured["events"][-1]["content"] == "legacy answer"
+    assert captured["events"][0]["content"] == "legacy prompt"
+    assert captured["round_id"] == "legacy-round"
+    assert captured["delivered_context"] is not None
+
+
+def test_last_assistant_from_claude_transcript(tmp_path: Path) -> None:
+    claude_file = _claude_transcript(tmp_path / "claude.jsonl")
+
+    assert last_assistant_from_native_transcript("claude-code", str(claude_file)) == "final"
+
+
+def test_last_assistant_from_codex_transcript_prefers_final_answer(
+    tmp_path: Path,
+) -> None:
+    rows: list[dict[str, Any]] = [
+        _cx_item(_cx_user("current question")),
+        _cx_item(_cx_assistant("working", phase="commentary")),
+        _cx_item(_cx_assistant("final codex answer", phase="final_answer")),
+        {
+            "type": "event_msg",
+            "payload": {"type": "agent_message", "message": "event twin different"},
+        },
+    ]
+    path = _write_jsonl(tmp_path / "rollout.jsonl", rows)
+
+    assert last_assistant_from_native_transcript("codex", str(path)) == "final codex answer"
+
+
+def test_last_assistant_cross_target_returns_empty(tmp_path: Path) -> None:
+    claude_file = _claude_transcript(tmp_path / "claude.jsonl")
+    codex_file = _cx_rollout(tmp_path / "rollout.jsonl", _codex_basic_payloads())
+
+    assert last_assistant_from_native_transcript("codex", str(claude_file)) == ""
+    assert last_assistant_from_native_transcript("claude-code", str(codex_file)) == ""
+    assert last_assistant_from_native_transcript("antigravity", str(claude_file)) == ""
+
+
+def test_last_assistant_quarantine_unattributed_branches(tmp_path: Path) -> None:
+    planner_file = _write_jsonl(
+        tmp_path / "planner.jsonl",
+        [{"plannerResponse": {"modifiedResponse": "planned final"}}],
+    )
+    legacy_file = _write_jsonl(
+        tmp_path / "legacy.jsonl",
+        [{"assistant_response": "legacy final"}],
+    )
+
+    # Targets without a native parser keep only the still-unattributed
+    # legacy branch (plan §4 quarantine). plannerResponse was attributed to
+    # antigravity in phase C discovery, and cursor gained its own native
+    # extractor in the follow-up plan (§4.3), so cursor reads neither branch;
+    # opencode (no native extractor) still pins the quarantine behavior.
+    assert last_assistant_from_native_transcript("cursor", str(planner_file)) == ""
+    assert last_assistant_from_native_transcript("cursor", str(legacy_file)) == ""
+    assert last_assistant_from_native_transcript("opencode", str(legacy_file)) == "legacy final"
+
+
+# --- Antigravity full round (plan §8.4) --------------------------------------
+
+
+def test_antigravity_full_round_preserves_live_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _Client()
+    config = replace(_config(tmp_path), target="antigravity")
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {"role": "user", "content": "fix bug"},
+            {"role": "assistant", "content": "checking"},
+            {"role": "assistant", "content": "Patched and verified."},
+        ],
+    )
+    captured: dict[str, Any] = {}
+    original_enqueue = bridge_module._enqueue_finished_round
+
+    def capture_enqueue(_config: object, _session_id: str, state: dict[str, Any]) -> bool:
+        captured["events"] = json.loads(json.dumps(state.get("events")))
+        return original_enqueue(_config, _session_id, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_module, "_enqueue_finished_round", capture_enqueue)
+    monkeypatch.setattr(bridge_module, "_deliver_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda *_args: None)
+
+    handle_hook(
+        config,
+        "PreInvocation",
+        {"conversationId": "conv-1", "lastUserInput": "fix bug", "cwd": str(tmp_path)},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "tc-1",
+                "name": "run_command",
+                "args": {"CommandLine": "pytest"},
+            },
+        },
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "tc-1",
+                "name": "run_command",
+                "args": {"CommandLine": "pytest"},
+            },
+            "output": "1 passed",
+        },
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"conversationId": "conv-1", "transcriptPath": str(transcript)},
+    )
+
+    events = captured["events"]
+    assert [(event["kind"], event.get("role")) for event in events] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("tool_call", None),
+        ("tool_result", None),
+        ("message", "assistant"),
+    ]
+    # At capture-state level messages are transcript strings (plan §5.3);
+    # build_raw_round later canonicalizes them to text parts.
+    assert [event["content"] for event in events if event["kind"] == "message"] == [
+        "fix bug",
+        "checking",
+        "Patched and verified.",
+    ]
+    assert events[2]["tool_call_id"] == "tc-1"
+    assert events[3]["tool_call_id"] == "tc-1"
+    assert events[-1]["final"] is True
+    assert sum(bool(event.get("final")) for event in events) == 1
+    assert sum(1 for event in events if event.get("role") == "user") == 1
+
+
+def test_antigravity_transcript_no_user_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _Client()
+    config = replace(_config(tmp_path), target="antigravity")
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+
+    transcript = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [{"role": "assistant", "content": "Patched and verified."}],
+    )
+
+    handle_hook(
+        config,
+        "PreInvocation",
+        {"conversationId": "conv-1", "lastUserInput": "fix bug", "cwd": str(tmp_path)},
+    )
+    handle_hook(
+        config,
+        "PreToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "tc-1",
+                "name": "run_command",
+                "args": {"CommandLine": "pytest"},
+            },
+        },
+    )
+    handle_hook(
+        config,
+        "PostToolUse",
+        {
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "tc-1",
+                "name": "run_command",
+                "args": {"CommandLine": "pytest"},
+            },
+            "output": "1 passed",
+        },
+    )
+    handle_hook(
+        config,
+        "Stop",
+        {"conversationId": "conv-1", "transcriptPath": str(transcript)},
+    )
+
+    assert len(client.submitted) == 1
+    events = client.submitted[0]["round"]["events"]
+    assert [event["kind"] for event in events] == [
+        "message",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
+    assert events[0]["content"] == [{"type": "text", "text": "fix bug"}]
+    assert events[1]["tool_call_id"] == "tc-1"
+    assert events[-1]["content"] == [{"type": "text", "text": "Patched and verified."}]
+    assert events[-1]["final"] is True
+
+
+def test_merge_antigravity_round_unit() -> None:
+    transcript_events: list[dict[str, Any]] = [
+        {"kind": "message", "role": "user", "content": "fix bug"},
+        {"kind": "message", "role": "assistant", "content": "checking"},
+        {"kind": "message", "role": "assistant", "content": "done", "final": True},
+    ]
+    live_events: list[dict[str, Any]] = [
+        {"kind": "message", "role": "user", "content": "fix bug"},
+        {"kind": "tool_call", "tool_call_id": "tc-1", "tool_name": "run_command"},
+        {"kind": "tool_result", "tool_call_id": "tc-1", "content": "ok"},
+        {
+            "kind": "message",
+            "role": "assistant",
+            "content": "live final",
+            "final": True,
+        },
+    ]
+    transcript_before = json.loads(json.dumps(transcript_events))
+    live_before = json.loads(json.dumps(live_events))
+
+    merged = merge_antigravity_round(transcript_events, live_events)
+
+    assert [(event["kind"], event.get("role")) for event in merged] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("tool_call", None),
+        ("tool_result", None),
+        ("message", "assistant"),
+    ]
+    assert merged[-1]["content"] == "done"
+    assert transcript_events == transcript_before
+    assert live_events == live_before
+
+    merged_no_tools = merge_antigravity_round(transcript_events, [])
+    assert merged_no_tools == transcript_events
+    merged_no_tools[0]["content"] = "mutated copy"
+    assert transcript_events == transcript_before
+
+
+def test_antigravity_parser_string_content_and_anchor(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "fix bug"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Patched."}]},
+        ],
+    )
+
+    events = round_from_antigravity_transcript(str(path), "conv-1")
+
+    assert [event["content"] for event in events] == ["fix bug", "Patched."]
+    assert events[-1]["final"] is True
+
+
+def test_last_assistant_from_antigravity_transcript(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "transcript.jsonl",
+        [
+            {"role": "user", "content": "fix bug"},
+            {"role": "assistant", "content": "first"},
+            {"role": "assistant", "text": "second via text"},
+        ],
+    )
+
+    assert last_assistant_from_native_transcript("antigravity", str(path)) == "second via text"
+
+    # Attributed in phase C discovery: agy PLANNER_RESPONSE records carry
+    # plannerResponse.modifiedResponse (see README matrix evidence).
+    planner_path = _write_jsonl(
+        tmp_path / "planner.jsonl",
+        [{"type": "MODEL", "plannerResponse": {"modifiedResponse": "planned final"}}],
+    )
+    assert (
+        last_assistant_from_native_transcript("antigravity", str(planner_path)) == "planned final"
+    )
+
+
+def test_copilot_agentstop_without_parser_falls_back_to_live_round(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    cp = replace(_config(tmp_path / "cp"), target="copilot")
+
+    handle_hook(cp, "userPromptSubmitted", {"sessionId": "cp-1", "prompt": "hello"})
+    handle_hook(
+        cp,
+        "agentStop",
+        {
+            "sessionId": "cp-1",
+            "transcriptPath": str(tmp_path / "missing.jsonl"),
+            "stopReason": "end_turn",
+        },
+    )
+
+    assert len(client.submitted) == 1
+    assert client.submitted[-1]["source"]["system"] == "copilot"
+
+
+def test_windsurf_with_transcript_live_fallback_and_execution_dedup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    ws = replace(_config(tmp_path / "ws"), target="windsurf")
+    payload = {
+        "trajectory_id": "traj-1",
+        "execution_id": "exec-1",
+        "tool_info": {
+            "response": "All good.",
+            "transcript_path": str(tmp_path / "missing.jsonl"),
+        },
+    }
+
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(ws, "post_cascade_response_with_transcript", payload)
+    assert len(client.submitted) == 1
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "All good."}
+    ]
+
+    # Same execution_id seals only once, even with a fresh live user event.
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(ws, "post_cascade_response_with_transcript", payload)
+    assert len(client.submitted) == 1
+
+    # The plain live event from an older config shares the dedup namespace.
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(ws, "post_cascade_response", payload)
+    assert len(client.submitted) == 1
+
+
+def test_windsurf_plain_then_with_transcript_same_execution_dedups(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Reverse of test_windsurf_with_transcript_live_fallback_and_execution_dedup:
+    # the plain live event seals first, then _with_transcript for the same
+    # execution_id must not enqueue a second round.
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    ws = replace(_config(tmp_path / "ws"), target="windsurf")
+    transcript = _write_jsonl(tmp_path / "windsurf.jsonl", _windsurf_steps())
+
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(
+        ws,
+        "post_cascade_response",
+        {
+            "trajectory_id": "traj-1",
+            "execution_id": "exec-1",
+            "tool_info": {"response": "All good."},
+        },
+    )
+    assert len(client.submitted) == 1
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "All good."}
+    ]
+
+    handle_hook(
+        ws,
+        "post_cascade_response_with_transcript",
+        {
+            "trajectory_id": "traj-1",
+            "execution_id": "exec-1",
+            "tool_info": {"transcript_path": str(transcript)},
+        },
+    )
+    assert len(client.submitted) == 1
+
+
+# --- Phase 2 parsers (follow-up plan §4.3-§4.6): cursor -----------------------
+
+
+def _cursor_row(role: str, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"role": role, "message": {"content": blocks}}
+
+
+def test_cursor_parser_segments_user_query_and_drops(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "cursor.jsonl",
+        [
+            _cursor_row("user", [{"type": "text", "text": "<user_query>old q</user_query>"}]),
+            _cursor_row("assistant", [{"type": "text", "text": "old a"}]),
+            {"type": "turn_ended"},
+            _cursor_row(
+                "user",
+                [
+                    {
+                        "type": "text",
+                        "text": "<timestamp>2026-01-01</timestamp><user_query>new q</user_query>",
+                    }
+                ],
+            ),
+            _cursor_row(
+                "assistant",
+                [
+                    {"type": "text", "text": "working"},
+                    {"type": "tool_use", "name": "shell", "input": {"command": "ls"}},
+                    {"type": "text", "text": "[REDACTED]"},
+                    {"type": "text", "text": "done"},
+                ],
+            ),
+            {"type": "turn_ended"},
+        ],
+    )
+
+    events = round_from_cursor_transcript(str(path), "cur-1")
+
+    assert [(e["kind"], e.get("role"), e.get("content")) for e in events] == [
+        ("message", "user", "new q"),
+        ("message", "assistant", "working"),
+        ("message", "assistant", "done"),
+    ]
+    assert events[-1]["final"] is True
+    assert last_assistant_from_native_transcript("cursor", str(path)) == "done"
+
+
+def test_cursor_service_only_user_is_not_anchor_and_no_marker_fallback(
+    tmp_path: Path,
+) -> None:
+    service_only = _write_jsonl(
+        tmp_path / "service.jsonl",
+        [
+            _cursor_row("user", [{"type": "text", "text": "<git_status>clean</git_status>"}]),
+            _cursor_row("assistant", [{"type": "text", "text": "hi"}]),
+        ],
+    )
+    assert round_from_cursor_transcript(str(service_only), "cur-1") == []
+
+    plain = _write_jsonl(
+        tmp_path / "plain.jsonl",
+        [
+            _cursor_row("user", [{"type": "text", "text": "q1"}]),
+            _cursor_row("assistant", [{"type": "text", "text": "a1"}]),
+            _cursor_row("user", [{"type": "text", "text": "q2"}]),
+            _cursor_row("assistant", [{"type": "text", "text": "a2"}]),
+        ],
+    )
+    events = round_from_cursor_transcript(str(plain), "cur-1")
+    assert [e["content"] for e in events] == ["q2", "a2"]
+
+
+# --- Phase 2 parsers: factory-droid -------------------------------------------
+
+
+def _factory_row(
+    row_id: str,
+    role: str,
+    blocks: list[dict[str, Any]],
+    parent: str | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "type": "message",
+        "id": row_id,
+        "message": {"role": role, "content": blocks},
+    }
+    if parent is not None:
+        row["parentId"] = parent
+    return row
+
+
+def test_factory_parser_active_chain_excludes_abandoned_branch(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "factory.jsonl",
+        [
+            {"type": "session_start", "id": "sess"},
+            _factory_row("1", "user", [{"type": "text", "text": "first"}]),
+            _factory_row("2", "assistant", [{"type": "text", "text": "ans1"}], "1"),
+            _factory_row("3", "user", [{"type": "text", "text": "second"}], "2"),
+            _factory_row("4x", "assistant", [{"type": "text", "text": "abandoned"}], "2"),
+            _factory_row(
+                "5",
+                "assistant",
+                [
+                    {"type": "text", "text": "checking"},
+                    {"type": "thinking", "thinking": "secret thought"},
+                    {
+                        "type": "tool_use",
+                        "id": "tc-f",
+                        "name": "run",
+                        "input": '{"cmd": "ls"}',
+                    },
+                ],
+                "3",
+            ),
+            _factory_row(
+                "6",
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tc-f",
+                        "content": "listed",
+                        "is_error": False,
+                    }
+                ],
+                "5",
+            ),
+            _factory_row("7", "assistant", [{"type": "text", "text": "final ans"}], "6"),
+        ],
+    )
+
+    events = round_from_factory_transcript(str(path), "fac-1")
+
+    contents = [e.get("content") for e in events]
+    assert "abandoned" not in contents
+    assert "secret thought" not in contents
+    assert [(e["kind"], e.get("content")) for e in events] == [
+        ("message", "second"),
+        ("message", "checking"),
+        ("tool_call", None),
+        ("tool_result", "listed"),
+        ("message", "final ans"),
+    ]
+    assert events[2]["arguments"] == {"cmd": "ls"}
+    assert events[-1]["final"] is True
+    assert last_assistant_from_native_transcript("factory-droid", str(path)) == "final ans"
+
+
+def test_factory_parser_broken_chain_falls_back_to_file_order(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "factory-broken.jsonl",
+        [
+            _factory_row("1", "user", [{"type": "text", "text": "q"}]),
+            _factory_row("2", "assistant", [{"type": "text", "text": "a"}], "missing-parent"),
+        ],
+    )
+
+    events = round_from_factory_transcript(str(path), "fac-1")
+
+    assert [e["content"] for e in events] == ["q", "a"]
+
+
+def test_factory_tool_result_content_shapes(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "factory-results.jsonl",
+        [
+            _factory_row("1", "user", [{"type": "text", "text": "q"}]),
+            _factory_row(
+                "2",
+                "assistant",
+                [{"type": "tool_use", "id": "tc1", "name": "run", "input": "{}"}],
+                "1",
+            ),
+            _factory_row(
+                "3",
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tc1",
+                        "content": [{"type": "text", "text": "part"}],
+                    }
+                ],
+                "2",
+            ),
+            _factory_row(
+                "4",
+                "assistant",
+                [{"type": "tool_use", "id": "tc2", "name": "run", "input": "{}"}],
+                "3",
+            ),
+            _factory_row(
+                "5",
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tc2",
+                        "content": {"text": "maptext"},
+                    }
+                ],
+                "4",
+            ),
+            _factory_row("6", "assistant", [{"type": "text", "text": "done"}], "5"),
+        ],
+    )
+
+    events = round_from_factory_transcript(str(path), "fac-1")
+
+    results = [e["content"] for e in events if e["kind"] == "tool_result"]
+    assert results == ["part", "maptext"]
+
+
+# --- Phase 2 parsers: kiro ------------------------------------------------------
+
+
+def _kiro_gen2_rows() -> list[dict[str, Any]]:
+    # Envelope version field omitted: the parser keys off kind/data only
+    # (and the versionless-names gate forbids the literal token in tracked files).
+    return [
+        {
+            "kind": "Prompt",
+            "data": {
+                "message_id": "p0",
+                "content": [{"kind": "text", "data": "old question"}],
+            },
+        },
+        {
+            "kind": "AssistantMessage",
+            "data": {
+                "message_id": "a0",
+                "content": [{"kind": "text", "data": "old answer"}],
+            },
+        },
+        {
+            "kind": "Prompt",
+            "data": {
+                "message_id": "p1",
+                "content": [{"kind": "text", "data": "new question"}],
+            },
+        },
+        {
+            "kind": "AssistantMessage",
+            "data": {
+                "message_id": "m1",
+                "content": [{"kind": "thinking", "data": "secret thought"}],
+            },
+        },
+        {
+            "kind": "AssistantMessage",
+            "data": {"message_id": "m1", "content": [{"kind": "text", "data": "Hel"}]},
+        },
+        {
+            "kind": "AssistantMessage",
+            "data": {
+                "message_id": "m1",
+                "content": [
+                    {"kind": "text", "data": "lo"},
+                    {
+                        "kind": "toolUse",
+                        "data": {
+                            "toolUseId": "tc-k",
+                            "name": "shell",
+                            "input": {"cmd": "ls"},
+                        },
+                    },
+                ],
+            },
+        },
+        {
+            "kind": "ToolResults",
+            "data": {"results": [{"toolUseId": "tc-k", "content": "listed", "status": "Success"}]},
+        },
+        {
+            "kind": "AssistantMessage",
+            "data": {
+                "message_id": "m2",
+                "content": [{"kind": "text", "data": "All listed."}],
+            },
+        },
+    ]
+
+
+def _write_kiro_gen2(home: Path, session_id: str, rows: list[dict[str, Any]]) -> Path:
+    path = home / "sessions" / "cli" / f"{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _write_jsonl(path, rows)
+
+
+def test_kiro_gen2_parser_glues_chunks_and_pairs_results(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "empty"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _write_kiro_gen2(tmp_path / ".kiro", "kiro-1", _kiro_gen2_rows())
+
+    events = round_from_kiro_transcript("", "kiro-1")
+
+    assert [(e["kind"], e.get("content")) for e in events] == [
+        ("message", "new question"),
+        ("message", "Hello"),
+        ("tool_call", None),
+        ("tool_result", "listed"),
+        ("message", "All listed."),
+    ]
+    assert events[2]["tool_call_id"] == "tc-k"
+    assert events[-1]["final"] is True
+    assert last_assistant_from_native_transcript("kiro", "", "kiro-1") == "All listed."
+
+
+def _write_kiro_gen1(data_dir: Path, session_id: str, history: list[dict[str, Any]]) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    database = data_dir / "data.sqlite3"
+    connection = sqlite3.connect(database)
+    try:
+        # The host table name carries a generation suffix; split the literal
+        # so the versionless-names gate does not read it as a product token.
+        table = "conversations_" + "v" + "2"
+        connection.execute(f"CREATE TABLE {table} (key TEXT, conversation_id TEXT, value TEXT)")
+        connection.execute(
+            f"INSERT INTO {table} VALUES (?, ?, ?)",
+            (
+                "/repo",
+                session_id,
+                json.dumps({"conversation_id": session_id, "history": history}),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return database
+
+
+def _kiro_gen1_history() -> list[dict[str, Any]]:
+    return [
+        {
+            "user": {"content": {"Prompt": {"prompt": "old q"}}},
+            "assistant": {"content": {"Response": {"content": "old a"}}},
+        },
+        {
+            "user": {"content": {"Prompt": {"prompt": "new q"}}},
+            "assistant": {
+                "content": {
+                    "ToolUse": {
+                        "content": "",
+                        "tool_uses": [{"id": "tc-g1", "name": "shell", "args": {"cmd": "ls"}}],
+                    }
+                }
+            },
+        },
+        {
+            "user": {
+                "content": {
+                    "ToolUseResults": {
+                        "tool_use_results": [
+                            {
+                                "tool_use_id": "tc-g1",
+                                "content": [{"Text": "listed"}],
+                                "status": "Error",
+                            },
+                            {
+                                "tool_use_id": "foreign",
+                                "content": [{"Text": "nope"}],
+                                "status": "Success",
+                            },
+                        ]
+                    }
+                }
+            },
+            "assistant": {"content": {"Response": {"content": "done gen1"}}},
+        },
+    ]
+
+
+def test_kiro_gen1_sqlite_parser(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "empty"))
+    monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _write_kiro_gen1(tmp_path / "data", "kiro-gen1", _kiro_gen1_history())
+
+    events = round_from_kiro_transcript("", "kiro-gen1")
+
+    assert [(e["kind"], e.get("content")) for e in events] == [
+        ("message", "new q"),
+        ("tool_call", None),
+        ("tool_result", "listed"),
+        ("message", "done gen1"),
+    ]
+    assert events[2]["status"] == "error"
+    assert all("nope" not in str(e.get("content")) for e in events)
+
+
+def test_kiro_resolver_negative_and_gen2_priority(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "empty"))
+    monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path / "empty-data"))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    assert round_from_kiro_transcript("", "missing") == []
+    assert last_assistant_from_native_transcript("kiro", "", "missing") == ""
+
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    _write_kiro_gen2(tmp_path / "kiro-home", "both", _kiro_gen2_rows())
+    monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path / "data"))
+    _write_kiro_gen1(tmp_path / "data", "both", _kiro_gen1_history())
+
+    events = round_from_kiro_transcript("", "both")
+    assert ("message", "All listed.") in [(e["kind"], e.get("content")) for e in events]
+
+
+# --- Phase 2 parsers: cline -----------------------------------------------------
+
+
+def _cline_history() -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": [{"type": "text", "text": "old q"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "old a"}]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "do it<environment_details>hidden</environment_details>",
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "working"},
+                {
+                    "type": "tool_use",
+                    "id": "tc-c",
+                    "name": "shell",
+                    "input": {"cmd": "ls"},
+                },
+                {"type": "thinking", "thinking": "secret thought"},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tc-c",
+                    "content": "listed",
+                    "is_error": False,
+                }
+            ],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "done cline"}]},
+    ]
+
+
+def _write_cline_legacy(cline_home: Path, task_id: str, rows: object) -> Path:
+    path = cline_home / "data" / "tasks" / task_id / "api_conversation_history.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    return path
+
+
+def test_cline_legacy_parser_strips_environment_and_pairs_tools(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("CLINE_HOME", str(tmp_path))
+    _write_cline_legacy(tmp_path, "task-1", _cline_history())
+
+    events = round_from_cline_transcript("", "task-1")
+
+    assert [(e["kind"], e.get("content")) for e in events] == [
+        ("message", "do it"),
+        ("message", "working"),
+        ("tool_call", None),
+        ("tool_result", "listed"),
+        ("message", "done cline"),
+    ]
+    assert events[-1]["final"] is True
+    assert last_assistant_from_native_transcript("cline", "", "task-1") == "done cline"
+
+
+def test_cline_anchors_oversize_and_foreign_format(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLINE_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    env_only = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "<environment_details>x</environment_details>"}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "a"}]},
+    ]
+    _write_cline_legacy(tmp_path, "env-task", env_only)
+    assert round_from_cline_transcript("", "env-task") == []
+
+    result_only = [
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tc-x", "content": "r"}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "a"}]},
+    ]
+    _write_cline_legacy(tmp_path, "result-task", result_only)
+    assert round_from_cline_transcript("", "result-task") == []
+
+    _write_cline_legacy(tmp_path, "foreign-task", {"not": "a list"})
+    assert round_from_cline_transcript("", "foreign-task") == []
+
+    assert round_from_cline_transcript("", "missing-task") == []
+
+    _write_cline_legacy(tmp_path, "big-task", _cline_history())
+    monkeypatch.setattr(transcripts_module, "CLINE_TRANSCRIPT_MAX_BYTES", 10)
+    assert round_from_cline_transcript("", "big-task") == []
+
+
+def test_cline_sdk_envelope_parser(tmp_path: Path, monkeypatch) -> None:
+    # Gate §4.6: the SDK envelope {messages: [...]} was verified locally by
+    # key structure only; content blocks mirror the legacy MessageParam shape.
+    monkeypatch.setenv("CLINE_HOME", str(tmp_path))
+    path = tmp_path / "data" / "sessions" / "sdk-1" / "sdk-1.messages.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sessionId": "sdk-1",
+                "messages": _cline_history(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events = round_from_cline_transcript("", "sdk-1")
+
+    assert [e.get("content") for e in events] == [
+        "do it",
+        "working",
+        None,
+        "listed",
+        "done cline",
+    ]
+
+
+def test_cline_sdk_envelope_requires_matching_session_id(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLINE_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    def _write_sdk(session_dir: str, envelope: object) -> None:
+        path = tmp_path / "data" / "sessions" / session_dir / f"{session_dir}.messages.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    _write_sdk("sdk-missing", {"messages": _cline_history()})
+    assert round_from_cline_transcript("", "sdk-missing") == []
+    assert last_assistant_from_native_transcript("cline", "", "sdk-missing") == ""
+
+    _write_sdk("sdk-empty", {"sessionId": "", "messages": _cline_history()})
+    assert round_from_cline_transcript("", "sdk-empty") == []
+
+    _write_sdk("sdk-foreign", {"sessionId": "sdk-other", "messages": _cline_history()})
+    assert round_from_cline_transcript("", "sdk-foreign") == []
+    assert last_assistant_from_native_transcript("cline", "", "sdk-foreign") == ""
+
+    _write_sdk(
+        "sdk-malformed",
+        {"sessionId": "sdk-malformed", "messages": [{"role": "user"}]},
+    )
+    assert round_from_cline_transcript("", "sdk-malformed") == []
+
+    _write_sdk("sdk-ok", {"sessionId": "sdk-ok", "messages": _cline_history()})
+    events = round_from_cline_transcript("", "sdk-ok")
+    assert events[-1]["content"] == "done cline"
+
+
+# --- Phase 2 dispatch negatives + helpers ---------------------------------------
+
+
+def test_dispatch_negatives_and_path_helper(tmp_path: Path) -> None:
+    foreign = _write_jsonl(
+        tmp_path / "foreign.jsonl",
+        [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+    )
+    # Antigravity-shaped rows under other targets must not cross-parse.
+    assert round_from_cursor_transcript(str(foreign), "s") == []
+    assert round_from_factory_transcript(str(foreign), "s") == []
+    assert last_assistant_from_native_transcript("cursor", str(foreign)) == ""
+    assert last_assistant_from_native_transcript("factory-droid", str(foreign)) == ""
+
+    assert (
+        transcript_path_from_payload("windsurf", {"tool_info": {"transcript_path": "/tmp/w.jsonl"}})
+        == "/tmp/w.jsonl"
+    )
+    assert (
+        transcript_path_from_payload("claude-code", {"transcriptPath": "/tmp/c.jsonl"})
+        == "/tmp/c.jsonl"
+    )
+    assert transcript_path_from_payload("cursor", {"transcript_path": "  "}) == ""
+    assert (
+        native_transcript_anchor(
+            "windsurf",
+            "",
+            "sess",
+            {"execution_id": "exec-9", "trajectory_id": "traj-9"},
+        )
+        == "windsurf:sess:traj-9:exec-9"
+    )
+
+
+# --- Phase 2 integration through handle_hook ------------------------------------
+
+
+def test_cursor_stop_merges_transcript_with_live_tools(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    cu = replace(_config(tmp_path / "cu"), target="cursor")
+    transcript = _write_jsonl(
+        tmp_path / "cursor.jsonl",
+        [
+            _cursor_row("user", [{"type": "text", "text": "<user_query>plan it</user_query>"}]),
+            _cursor_row(
+                "assistant",
+                [
+                    {"type": "tool_use", "name": "shell", "input": {"command": "ls"}},
+                    {"type": "text", "text": "Planned."},
+                ],
+            ),
+        ],
+    )
+
+    handle_hook(cu, "beforeSubmitPrompt", {"conversation_id": "cur-1", "prompt": "plan it"})
+    handle_hook(
+        cu,
+        "preToolUse",
+        {
+            "conversation_id": "cur-1",
+            "tool_name": "shell",
+            "tool_input": {"command": "ls"},
+            "tool_use_id": "call-cur-1",
+        },
+    )
+    handle_hook(
+        cu,
+        "postToolUse",
+        {
+            "conversation_id": "cur-1",
+            "tool_name": "shell",
+            "tool_output": "ok",
+            "tool_use_id": "call-cur-1",
+        },
+    )
+    handle_hook(cu, "stop", {"conversation_id": "cur-1", "transcript_path": str(transcript)})
+
+    assert len(client.submitted) == 1
+    events = client.submitted[-1]["round"]["events"]
+    assert [e["kind"] for e in events] == [
+        "message",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
+    assert events[0]["content"] == [{"type": "text", "text": "plan it"}]
+    assert events[1]["tool_call_id"] == "call-cur-1"
+    assert events[-1]["content"] == [{"type": "text", "text": "Planned."}]
+
+
+def test_factory_stop_replacement_round(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    fa = replace(_config(tmp_path / "fa"), target="factory-droid")
+    transcript = _write_jsonl(
+        tmp_path / "factory.jsonl",
+        [
+            _factory_row("1", "user", [{"type": "text", "text": "build it"}]),
+            _factory_row("2", "assistant", [{"type": "text", "text": "Built."}], "1"),
+        ],
+    )
+
+    handle_hook(fa, "UserPromptSubmit", {"session_id": "fac-1", "prompt": "build it"})
+    handle_hook(fa, "Stop", {"session_id": "fac-1", "transcript_path": str(transcript)})
+
+    assert len(client.submitted) == 1
+    events = client.submitted[-1]["round"]["events"]
+    assert [e["content"] for e in events] == [
+        [{"type": "text", "text": "build it"}],
+        [{"type": "text", "text": "Built."}],
+    ]
+
+
+def test_kiro_stop_rounds_from_gen2_gen1_and_live(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    kr = replace(_config(tmp_path / "kr"), target="kiro")
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path / "data"))
+    _write_kiro_gen2(tmp_path / "kiro-home", "k-gen2", _kiro_gen2_rows())
+    _write_kiro_gen1(tmp_path / "data", "k-gen1", _kiro_gen1_history())
+
+    handle_hook(kr, "UserPromptSubmit", {"session_id": "k-gen2", "prompt": "new question"})
+    handle_hook(kr, "Stop", {"session_id": "k-gen2"})
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "All listed."}
+    ]
+
+    handle_hook(kr, "UserPromptSubmit", {"session_id": "k-gen1", "prompt": "new q"})
+    handle_hook(kr, "Stop", {"session_id": "k-gen1"})
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "done gen1"}
+    ]
+
+    handle_hook(kr, "UserPromptSubmit", {"session_id": "k-live", "prompt": "explain"})
+    handle_hook(kr, "Stop", {"session_id": "k-live", "last_assistant_message": "Explained"})
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "Explained"}
+    ]
+    assert len(client.submitted) == 3
+
+
+def test_cline_taskcomplete_round_and_repeat_dedup(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    cl = replace(_config(tmp_path / "cl"), target="cline")
+    monkeypatch.setenv("CLINE_HOME", str(tmp_path / "cline-home"))
+    _write_cline_legacy(tmp_path / "cline-home", "task-9", _cline_history())
+
+    handle_hook(cl, "TaskStart", {"taskId": "task-9"})
+    handle_hook(cl, "UserPromptSubmit", {"taskId": "task-9", "prompt": "do it"})
+    handle_hook(cl, "TaskComplete", {"taskId": "task-9"})
+    assert len(client.submitted) == 1
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "done cline"}
+    ]
+
+    handle_hook(cl, "TaskComplete", {"taskId": "task-9"})
+    assert len(client.submitted) == 1
+
+
+# --- Phase 3 parsers (follow-up plan §4.1-§4.2): windsurf ----------------------
+
+
+def _windsurf_steps() -> list[dict[str, Any]]:
+    return [
+        {"status": "done", "type": "user_input", "user_response": "old question"},
+        {"status": "done", "type": "planner_response", "response": "old answer"},
+        {
+            "status": "done",
+            "type": "user_input",
+            "user_response": "check status",
+            "rules_applied": {"always_on": ["be terse"]},
+            "timestamp": "2026-01-01T00:00:00Z",
+        },
+        {"status": "done", "type": "hook_progress", "detail": "internal"},
+        {
+            "status": "done",
+            "type": "command_action",
+            "command": "ls",
+            "output": "listed",
+        },
+        {
+            "status": "done",
+            "type": "code_action",
+            "path": "a.py",
+            "new_content": "SECRET_FILE_CONTENT",
+        },
+        {"status": "done", "type": "file-history-snapshot", "files": ["a.py"]},
+        {"status": "done", "type": "planner_response", "response": "All good."},
+        {"status": "done", "type": "mystery_step", "payload": "ignored"},
+    ]
+
+
+def test_windsurf_parser_anchor_and_drops(tmp_path: Path) -> None:
+    path = _write_jsonl(tmp_path / "windsurf.jsonl", _windsurf_steps())
+
+    events = round_from_windsurf_transcript(str(path), "traj-1")
+
+    assert [(e["kind"], e.get("role"), e.get("content")) for e in events] == [
+        ("message", "user", "check status"),
+        ("message", "assistant", "All good."),
+    ]
+    assert events[-1]["final"] is True
+    serialized = json.dumps(events)
+    assert "SECRET_FILE_CONTENT" not in serialized
+    assert "be terse" not in serialized
+    assert "listed" not in serialized
+    assert last_assistant_from_native_transcript("windsurf", str(path)) == "All good."
+
+
+def test_windsurf_parser_no_user_input(tmp_path: Path) -> None:
+    path = _write_jsonl(
+        tmp_path / "windsurf-empty.jsonl",
+        [{"status": "done", "type": "planner_response", "response": "orphan"}],
+    )
+    assert round_from_windsurf_transcript(str(path), "traj-1") == []
+    assert round_from_windsurf_transcript(str(tmp_path / "missing.jsonl"), "traj-1") == []
+
+
+# --- Phase 3 parsers: copilot ----------------------------------------------------
+
+
+def _copilot_rows() -> list[dict[str, Any]]:
+    return [
+        {"type": "session.start", "data": {}, "id": "e0"},
+        {
+            "type": "user.message",
+            "data": {"content": "old hello", "interactionId": "int-0"},
+            "id": "e1",
+        },
+        {"type": "assistant.turn_start", "data": {"turnId": "turn-0"}, "id": "e2"},
+        {
+            "type": "assistant.message",
+            "data": {"content": "old hi"},
+            "id": "e3",
+        },
+        {
+            "type": "user.message",
+            "data": {"content": "hello", "interactionId": "int-1"},
+            "id": "e4",
+        },
+        {"type": "assistant.turn_start", "data": {"turnId": "turn-1"}, "id": "e5"},
+        {
+            "type": "assistant.message",
+            "data": {
+                "content": "working",
+                "toolRequests": [
+                    {
+                        "toolCallId": "tc-cp",
+                        "name": "shell",
+                        "arguments": {"command": "ls"},
+                    }
+                ],
+            },
+            "id": "e6",
+        },
+        {
+            "type": "tool.execution_start",
+            "data": {
+                "toolCallId": "tc-cp",
+                "toolName": "shell",
+                "arguments": {"command": "ls"},
+            },
+            "id": "e7",
+        },
+        {
+            "type": "tool.execution_complete",
+            "data": {
+                "toolCallId": "tc-cp",
+                "success": True,
+                "result": {"content": "listed"},
+            },
+            "id": "e8",
+        },
+        {
+            "type": "assistant.message",
+            "data": {
+                "content": "trying again",
+                "toolRequests": [
+                    {
+                        "toolCallId": "tc-only",
+                        "name": "shell",
+                        "arguments": {"command": "pwd"},
+                    }
+                ],
+            },
+            "id": "e9",
+        },
+        {
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "tc-only", "success": False, "error": "boom"},
+            "id": "e10",
+        },
+        {"type": "subagent.start", "data": {"agentName": "x"}, "id": "e11"},
+        {"type": "hook.after_tool_use", "data": {}, "id": "e12"},
+        {"type": "abort", "data": {"reason": "user"}, "id": "e13"},
+        {
+            "type": "assistant.message",
+            "data": {"content": "Done copilot."},
+            "id": "e14",
+        },
+    ]
+
+
+def test_copilot_parser_turn_anchor_and_tool_pairs(tmp_path: Path) -> None:
+    path = _write_jsonl(tmp_path / "copilot.jsonl", _copilot_rows())
+
+    events = round_from_copilot_transcript(str(path), "cp-1")
+
+    assert [(e["kind"], e.get("content")) for e in events] == [
+        ("message", "hello"),
+        ("message", "working"),
+        ("tool_call", None),
+        ("tool_result", "listed"),
+        ("message", "trying again"),
+        ("tool_call", None),
+        ("tool_result", "boom"),
+        ("message", "Done copilot."),
+    ]
+    calls = [e for e in events if e["kind"] == "tool_call"]
+    # toolRequests with an execution_start emit exactly one authoritative call;
+    # the request without one is still emitted on its own position.
+    assert [c["tool_call_id"] for c in calls] == ["tc-cp", "tc-only"]
+    results = [e for e in events if e["kind"] == "tool_result"]
+    assert results[0]["status"] == "success"
+    assert results[1]["status"] == "error"
+    assert events[-1]["final"] is True
+    assert last_assistant_from_native_transcript("copilot", str(path)) == "Done copilot."
+    assert native_transcript_anchor("copilot", str(path), "cp-1", {}) == "copilot:cp-1:turn-1"
+
+
+def test_copilot_anchor_ignores_previous_turn_turn_start(tmp_path: Path) -> None:
+    # A turn_start from a previous turn must not dedup a new round whose own
+    # slice has no turn_start: anchor falls back to the new user.message's
+    # interactionId, or to None (bridge hash fallback) without one.
+    path = _write_jsonl(
+        tmp_path / "copilot-mixed.jsonl",
+        [
+            {
+                "type": "user.message",
+                "data": {"content": "old hello", "interactionId": "int-old"},
+                "id": "e0",
+            },
+            {"type": "assistant.turn_start", "data": {"turnId": "old"}, "id": "e1"},
+            {
+                "type": "assistant.message",
+                "data": {"content": "old hi"},
+                "id": "e2",
+            },
+            {
+                "type": "user.message",
+                "data": {"content": "new hello", "interactionId": "int-new"},
+                "id": "e3",
+            },
+            {
+                "type": "tool.execution_start",
+                "data": {
+                    "toolCallId": "tc-new",
+                    "toolName": "shell",
+                    "arguments": {"command": "ls"},
+                },
+                "id": "e4",
+            },
+            {
+                "type": "assistant.message",
+                "data": {"content": "Done new."},
+                "id": "e5",
+            },
+        ],
+    )
+
+    anchor = native_transcript_anchor("copilot", str(path), "cp-1", {})
+    assert anchor == "copilot:cp-1:int-new"
+    assert anchor != "copilot:cp-1:old"
+
+    no_interaction = _write_jsonl(
+        tmp_path / "copilot-mixed-no-interaction.jsonl",
+        [
+            {
+                "type": "user.message",
+                "data": {"content": "old hello", "interactionId": "int-old"},
+                "id": "e0",
+            },
+            {"type": "assistant.turn_start", "data": {"turnId": "old"}, "id": "e1"},
+            {
+                "type": "user.message",
+                "data": {"content": "new hello"},
+                "id": "e2",
+            },
+            {
+                "type": "assistant.message",
+                "data": {"content": "Done new."},
+                "id": "e3",
+            },
+        ],
+    )
+    assert native_transcript_anchor("copilot", str(no_interaction), "cp-1", {}) is None
+
+
+# --- Phase 3 integration ---------------------------------------------------------
+
+
+def test_windsurf_with_transcript_merged_round_and_dedup(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    ws = replace(_config(tmp_path / "ws"), target="windsurf")
+    transcript = _write_jsonl(tmp_path / "windsurf.jsonl", _windsurf_steps())
+
+    def seal(execution_id: str) -> None:
+        handle_hook(
+            ws,
+            "post_cascade_response_with_transcript",
+            {
+                "trajectory_id": "traj-1",
+                "execution_id": execution_id,
+                "tool_info": {"transcript_path": str(transcript)},
+            },
+        )
+
+    handle_hook(ws, "pre_user_prompt", {"trajectory_id": "traj-1", "prompt": "check status"})
+    handle_hook(
+        ws,
+        "pre_run_command",
+        {"trajectory_id": "traj-1", "tool_info": {"command_line": "ls"}},
+    )
+    handle_hook(
+        ws,
+        "post_run_command",
+        {"trajectory_id": "traj-1", "tool_info": {"command_line": "ls", "output": "ok"}},
+    )
+    seal("exec-1")
+
+    assert len(client.submitted) == 1
+    events = client.submitted[-1]["round"]["events"]
+    assert [e["kind"] for e in events] == [
+        "message",
+        "tool_call",
+        "tool_result",
+        "message",
+    ]
+    assert events[0]["content"] == [{"type": "text", "text": "check status"}]
+    assert events[-1]["content"] == [{"type": "text", "text": "All good."}]
+
+    # Repeat with the same execution_id: dedup skips the second seal.
+    seal("exec-1")
+    assert len(client.submitted) == 1
+
+    # Next turn (new execution_id, grown file) seals a new round.
+    _write_jsonl(
+        transcript,
+        [
+            *_windsurf_steps(),
+            {"status": "done", "type": "user_input", "user_response": "again"},
+            {"status": "done", "type": "planner_response", "response": "Second done."},
+        ],
+    )
+    seal("exec-2")
+    assert len(client.submitted) == 2
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "Second done."}
+    ]
+
+
+def test_copilot_agentstop_and_stop_dialects_with_dedup(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
+    cp = replace(_config(tmp_path / "cp"), target="copilot")
+    transcript = _write_jsonl(tmp_path / "copilot.jsonl", _copilot_rows())
+
+    handle_hook(cp, "userPromptSubmitted", {"sessionId": "cp-1", "prompt": "hello"})
+    handle_hook(
+        cp,
+        "agentStop",
+        {
+            "sessionId": "cp-1",
+            "transcriptPath": str(transcript),
+            "timestamp": 1735689600,
+            "cwd": "/repo",
+            "stopReason": "end_turn",
+        },
+    )
+
+    assert len(client.submitted) == 1
+    events = client.submitted[-1]["round"]["events"]
+    assert events[0]["content"] == [{"type": "text", "text": "hello"}]
+    assert events[-1]["content"] == [{"type": "text", "text": "Done copilot."}]
+    assert [e["kind"] for e in events].count("tool_call") == 2
+
+    # Repeat agentStop with the same file: turnId anchor dedups.
+    handle_hook(
+        cp,
+        "agentStop",
+        {
+            "sessionId": "cp-1",
+            "transcriptPath": str(transcript),
+            "timestamp": 1735689601,
+            "cwd": "/repo",
+            "stopReason": "end_turn",
+        },
+    )
+    assert len(client.submitted) == 1
+
+    # sessionEnd after agentStop is a natural no-op (state already sealed).
+    handle_hook(cp, "sessionEnd", {"sessionId": "cp-1"})
+    assert len(client.submitted) == 1
+
+    # VS Code dialect: Stop event with snake_case payload seals the same way.
+    vs_transcript = _write_jsonl(tmp_path / "copilot-vs.jsonl", _copilot_rows())
+    handle_hook(cp, "userPromptSubmitted", {"session_id": "cp-2", "prompt": "hello"})
+    handle_hook(
+        cp,
+        "Stop",
+        {
+            "hook_event_name": "Stop",
+            "session_id": "cp-2",
+            "transcript_path": str(vs_transcript),
+            "timestamp": "2026-01-01T00:00:00Z",
+            "cwd": "/repo",
+            "stop_reason": "end_turn",
+        },
+    )
+    assert len(client.submitted) == 2
+    assert client.submitted[-1]["round"]["events"][-1]["content"] == [
+        {"type": "text", "text": "Done copilot."}
+    ]

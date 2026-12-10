@@ -152,6 +152,54 @@ def test_command_adapter_preserves_user_hooks(
         assert "integration-hook" not in restored
 
 
+@pytest.mark.parametrize("owned_only", [True, False])
+def test_windsurf_install_removes_stale_owned_plain_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned_only: bool
+) -> None:
+    spec = next(item for item in SPECS if item.target_id == "windsurf")
+    home = tmp_path / spec.target_id
+    home.mkdir()
+    monkeypatch.setenv(spec.env_home, str(home))
+    config_path = home / spec.config_name
+    plain_entries: list[dict[str, object]] = [
+        {
+            "command": (
+                "ledgermind integration-hook --event post_cascade_response"
+            ),
+            "show_output": False,
+        }
+    ]
+    if not owned_only:
+        plain_entries.append({"command": "user-hook"})
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps({"hooks": {"post_cascade_response": plain_entries}}),
+        encoding="utf-8",
+    )
+    adapter = LifecycleTargetAdapter(spec)
+    context = AdapterContext(
+        config=_config(),
+        paths=InstallerPaths(home_override=tmp_path / "install"),
+        discovery=adapter.discover(),
+    )
+
+    adapter.install(context)
+
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    hooks = payload["hooks"]
+    if owned_only:
+        assert "post_cascade_response" not in hooks
+    else:
+        assert hooks["post_cascade_response"] == [{"command": "user-hook"}]
+    with_transcript = hooks["post_cascade_response_with_transcript"]
+    assert len(with_transcript) == 1
+    assert "integration-hook" in with_transcript[0]["command"]
+    assert "post_cascade_response_with_transcript" in with_transcript[0]["command"]
+    result = adapter.verify(context)
+    assert result["status"] == "passed"
+    assert result["hooks"] == len(spec.events)
+
+
 @pytest.mark.parametrize("spec", PLUGIN_SPECS, ids=lambda spec: spec.target_id)
 def test_plugin_adapter_installs_signed_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec
