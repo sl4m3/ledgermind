@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.5.2 - 2026-12-11
+
+### Fixed
+
+- Local OpenAI-compatible generation services now receive the prompt cache key, so repeated conversation processing can reuse cached prompt prefixes on local setups as intended. The previous release shipped an outdated build that predated this fix; this release rebuilds that component from the current sources, so the fix is now actually included.
+
 ## 5.5.1 - 2026-12-11
 
 ### Fixed
