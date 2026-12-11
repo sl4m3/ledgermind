@@ -1,13 +1,5 @@
 # Changelog
 
-## 5.5.1 - 2026-12-11
-
-### Fixed
-
-- Large texts are now embedded in smaller pieces sized to the texts themselves, so an oversize text no longer fails the whole request. If graphics memory runs out partway through, the piece is retried in halves, and only a single text that still does not fit reports an error.
-- When the embedding service is busy, queued requests now wait for their turn and are completed instead of being dropped when the queue fills up. Priority is preserved, so interactive work still runs ahead of background work, and background work is not starved indefinitely.
-- Graphics memory used by finished embedding pieces is now handed back and reused for the next pieces, and memory cleanup runs only when enough has accumulated. Long embedding jobs are therefore less likely to run out of memory partway through.
-
 ## 5.5.0 - 2026-12-10
 
 ### Added
