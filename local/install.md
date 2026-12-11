@@ -45,7 +45,7 @@ sync by the release checklist.
 ## Verify a release manually
 
 ```bash
-version=5.5.1
+version=5.5.2
 base=https://github.com/sl4m3/ledgermind/releases/download/v${version}
 curl -fsSLO "$base/install.sh"
 curl -fsSLO "$base/ledgermind-installer-linux-x86_64"
@@ -55,8 +55,8 @@ curl -fsSLO "$base/ledgermind-installer-linux-x86_64.json"
 Signed sizes, hashes and signatures are published in the release assets
 (`install-manifest.json`, `install-manifest.sig`, `ledgermind-release.pub`).
 Checksums recorded by this repository live under `checksums/`: for example
-`checksums/5.5.1.sha256` lists every asset of that release in `sha256sum` format;
-with all assets downloaded into one directory, `sha256sum -c 5.5.1.sha256` checks
+`checksums/5.5.2.sha256` lists every asset of that release in `sha256sum` format;
+with all assets downloaded into one directory, `sha256sum -c 5.5.2.sha256` checks
 them.
 
 ## Dependency delivery (binary, reproducible per release)
