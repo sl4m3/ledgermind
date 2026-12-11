@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Stable release: 5.5.0" src="https://img.shields.io/badge/stable-5.5.0-2563eb">
+  <img alt="Stable release: 5.5.1" src="https://img.shields.io/badge/stable-5.5.1-2563eb">
   <img alt="Cloud & Local" src="https://img.shields.io/badge/edition-Cloud_%26_Local-16a34a">
   <img alt="13 agent integrations" src="https://img.shields.io/badge/adapters-13_supported-2563eb">
   <img alt="Core network access: none" src="https://img.shields.io/badge/Core_network_access-none-111827">
@@ -87,9 +87,9 @@ See [`BENCHMARK.md`](BENCHMARK.md) and [`benchmarks/memory-lifecycle-2026-11-22/
 
 LedgerMind ships as two separated products sharing the same protocol and agent integrations:
 
-| | **LedgerMind Cloud** | **LedgerMind Local (`5.5.0`)** |
+| | **LedgerMind Cloud** | **LedgerMind Local (`5.5.1`)** |
 |---|---|---|
-| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector (Linux, macOS, Windows) | Self-hosted next to your agents (Linux `x86_64` prebuilt `5.5.0` release only; macOS, Windows and Linux on ARM are not available yet) |
+| **Where it runs** | Managed workspaces on [ledgermind.org](https://ledgermind.org) via the lightweight Cloud Connector (Linux, macOS, Windows) | Self-hosted next to your agents (Linux `x86_64` prebuilt `5.5.1` release only; macOS, Windows and Linux on ARM are not available yet) |
 | **Models & endpoints** | Managed by LedgerMind Cloud | Configured by you (OpenAI-compatible API or local embeddings / GPU reranker) |
 | **Root / Docker** | Not required | Not required (user XDG directories on Linux/macOS, `%APPDATA%`/`%LOCALAPPDATA%` on Windows; Docker is unsupported) |
 | **Best for** | Zero-setup hosted memory across workspaces | Full local control over models, keys, storage, and retention |
@@ -112,10 +112,10 @@ curl -fsSL https://ledgermind.org/install-cloud.sh | sh
 irm https://ledgermind.org/install-cloud.ps1 | iex
 ```
 
-### LedgerMind Local (`5.5.0`, Linux `x86_64` release)
+### LedgerMind Local (`5.5.1`, Linux `x86_64` release)
 
 **Requirements:**
-- Prebuilt `5.5.0` installer: Linux `x86_64` with `glibc >= 2.34` (`bubblewrap` / `bwrap`)
+- Prebuilt `5.5.1` installer: Linux `x86_64` with `glibc >= 2.34` (`bubblewrap` / `bwrap`)
 - Builds are published for Linux `x86_64` only (glibc 2.34+). macOS, Windows and Linux on ARM are not available yet; Core startup fails closed if platform sandboxing is unavailable
 - At least one supported agent installed
 - An OpenAI-compatible generation model supporting **strict JSON Schema structured outputs** (120B+ parameters recommended; benchmark used `meta/muse-ember`, integration checks used `deepseek/deepseek-v4-flash-0731`)
