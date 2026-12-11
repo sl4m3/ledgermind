@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.5.1 - 2026-12-11
+
+### Fixed
+
+- Large texts are now processed in smaller parts sized to the texts themselves, so one very large text no longer causes the whole request to fail. Only a text that still cannot be processed reports an error.
+- When the embedding service is busy, queued requests now wait for their turn and complete instead of being dropped. Interactive work still runs ahead of background work, and background work is not starved indefinitely.
+- Memory freed by finished parts of a long embedding job is now reused for the next parts, and cleanup runs only when enough memory has accumulated. Long jobs are therefore less likely to run out of memory partway through, and the service recovers more cleanly when memory is tight.
+
 ## 5.5.0 - 2026-12-10
 
 ### Added
