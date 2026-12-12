@@ -150,6 +150,41 @@ def test_adaptive_k_is_default_with_explicit_legacy_opt_out():
         RerankerConfig(selection_policy="unknown")
 
 
+def test_reranker_config_adaptive_k_z_round_trip_and_validation():
+    import json
+
+    from ledgermind_local.config import CURRENT_CONFIG_VERSION, LocalConfig
+    from ledgermind_local.inference.retrieval_reranker import adaptive_k_z_cutoff
+
+    assert adaptive_k_z_cutoff([0.9, 0.8, 0.7, 0.2], 0.5)[0] == 2
+    assert RerankerConfig().adaptive_k_z == 0.25
+    assert RerankerConfig().adaptive_k_high_guarantee is True
+    assert RerankerConfig(adaptive_k_z=None).adaptive_k_z is None
+
+    reranker = RerankerConfig(
+        mode="api",
+        endpoint="http://127.0.0.1:8768/rerank",
+        model="Qwen/Qwen3-Reranker-0.6B",
+        secret_ref="reranker-api",
+        adaptive_k_z=0.5,
+        adaptive_k_high_guarantee=True,
+    )
+    payload = json.loads(
+        LocalConfig(
+            config_version=CURRENT_CONFIG_VERSION,
+            semantic_language="en",
+            reranker=reranker,
+        ).to_json()
+    )
+
+    assert payload["reranker"]["adaptive_k_z"] == 0.5
+    assert payload["reranker"]["adaptive_k_high_guarantee"] is True
+    with pytest.raises(ValueError):
+        RerankerConfig(mode="api", adaptive_k_z=-1)
+    with pytest.raises(ValueError):
+        RerankerConfig(mode="api", adaptive_k_high_guarantee="x")
+
+
 def test_adaptive_k_preserves_whole_records_and_one_hop_dependencies():
     items = _items()
     original_contents = [item["content"] for item in items]

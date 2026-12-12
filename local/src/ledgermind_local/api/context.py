@@ -796,6 +796,16 @@ def create_context_router(
                         reranker_scores={
                             row["value_id"]: row["reranker_score"] for row in ranking
                         },
+                        adaptive_k_z=(
+                            getattr(reranker_config, "adaptive_k_z", 0.25)
+                            if selection_status == "reranked"
+                            else None
+                        ),
+                        adaptive_k_high_guarantee=bool(
+                            getattr(reranker_config, "adaptive_k_high_guarantee", True)
+                        )
+                        if selection_status == "reranked"
+                        else False,
                         query=packing_query,
                     )
                     response_payload["items"] = selected

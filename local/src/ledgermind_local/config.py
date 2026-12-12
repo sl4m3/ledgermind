@@ -60,6 +60,8 @@ class RerankerConfig(BaseModel):
     score_timeout_seconds: float = Field(default=120.0, gt=0, le=3_600)
     soft_budget: int = Field(default=4096, ge=1)
     selection_policy: Literal["adaptive_k", "hybrid"] = "adaptive_k"
+    adaptive_k_z: float | None = Field(default=0.25, ge=0.0)
+    adaptive_k_high_guarantee: bool = True
     # Candidate selection is semantic when a reranker exists; formula is kept
     # as an explicit diagnostic/A-B override and for installs without a
     # reranker.
