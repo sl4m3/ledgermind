@@ -4300,3 +4300,226 @@ def test_capture_over_payload_limit_does_not_block_later_captures(
         for path in bridge_module.pending_captures(config)
     ]
     assert remaining == ["never-fits"]
+
+
+def _encoded_event_total(events: list[object]) -> int:
+    return sum(len(bridge_module._encoded_bytes(event)) for event in events)
+
+
+def test_compact_message_events_fits_cjk_into_byte_budget() -> None:
+    text = "HEAD" + "漢" * 200_000 + "TAIL"
+    events = [{"kind": "message", "role": "user", "content": text}]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=50_000)
+
+    assert _encoded_event_total(compacted) <= 50_000
+    result_text = compacted[0]["content"]
+    assert isinstance(result_text, str)
+    assert result_text.startswith("HEAD")
+    assert result_text.endswith("TAIL")
+    assert f"original_bytes={len(text.encode())}" in result_text
+    assert hashlib.sha256(text.encode()).hexdigest() in result_text
+    marker_start = result_text.index("\n[LedgerMind omitted ")
+    marker_end = result_text.index("]\n", marker_start) + 2
+    kept_chars = marker_start + (len(result_text) - marker_end)
+    assert f"omitted {len(text) - kept_chars} characters" in result_text
+    # Deterministic: compacting the same input again yields the same output.
+    assert bridge_module._compact_message_events(events, max_encoded_bytes=50_000) == compacted
+
+
+def test_compact_message_events_s1_output_unchanged_when_it_fits() -> None:
+    text = "x" * 200_000
+    events = [{"kind": "message", "role": "user", "content": text, "event_id": "e1"}]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=100_000)
+
+    # S1 alone fits this round, so the output must be bit-for-bit the
+    # original 60_000/20_000-character truncation.
+    expected = bridge_module._omitted_message_text(text, keep_head=60_000, keep_tail=20_000)
+    assert compacted[0]["content"] == expected
+    assert compacted[0]["event_id"] == "e1"
+
+
+def test_compact_message_events_fits_many_large_ascii_messages() -> None:
+    texts = [f"msg-{index:03d}-" + "a" * 99_990 for index in range(100)]
+    events = [{"kind": "message", "role": "user", "content": text} for text in texts]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=4_744_000)
+
+    assert _encoded_event_total(compacted) <= 4_744_000
+    for text, event in zip(texts, compacted, strict=True):
+        content = event["content"]
+        assert isinstance(content, str)
+        assert "LedgerMind omitted" in content
+        assert hashlib.sha256(text.encode()).hexdigest() in content
+
+
+def test_compact_message_events_fits_many_messages_below_first_stage_threshold() -> None:
+    # Every message is below the S1 80_000-character threshold, so S1 alone
+    # compacts nothing; S2 must still fit the byte budget.
+    events = [{"kind": "message", "role": "user", "content": "a" * 50_000} for _ in range(100)]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=4_744_000)
+
+    assert _encoded_event_total(compacted) <= 4_744_000
+    for event in compacted:
+        assert "LedgerMind omitted" in event["content"]
+
+
+def test_compact_message_events_preserves_mixed_content_parts() -> None:
+    json_part = {"type": "json", "data": {"key": "value", "n": 1}}
+    text = "a" * 150_000
+    events = [
+        {
+            "kind": "message",
+            "role": "user",
+            "content": [{"type": "text", "text": text}, dict(json_part)],
+        }
+    ]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=50_000)
+
+    assert _encoded_event_total(compacted) <= 50_000
+    parts = compacted[0]["content"]
+    assert parts[1] == json_part
+    assert f"original_bytes={len(text.encode())}" in parts[0]["text"]
+    assert hashlib.sha256(text.encode()).hexdigest() in parts[0]["text"]
+
+
+def test_compact_message_events_marker_only_floor_and_nontext_replacement() -> None:
+    text = "x" * 100_000
+    events = [{"kind": "message", "role": "user", "content": text}]
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=218)
+    assert _encoded_event_total(compacted) <= 218
+    assert compacted[0]["content"] == bridge_module._omitted_message_text(
+        text, keep_head=0, keep_tail=0
+    )
+
+    json_part = {"type": "json", "data": {"big": "y" * 100_000}}
+    events = [
+        {
+            "kind": "message",
+            "role": "user",
+            "content": [{"type": "text", "text": "hello"}, dict(json_part)],
+        }
+    ]
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=2_000)
+    assert _encoded_event_total(compacted) <= 2_000
+    assert compacted[0]["content"][1] == {
+        "type": "json",
+        "data": bridge_module._omitted_tool_payload(json_part),
+    }
+
+
+def test_oversized_cjk_prompt_is_delivered_with_small_payload_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    config = replace(_config(tmp_path), max_round_payload_bytes=306_000)
+    prompt = "HEAD" + "漢" * 200_000 + "TAIL"
+
+    handle_hook(config, "UserPromptSubmit", {"session_id": "s-cjk", "prompt": prompt})
+    handle_hook(config, "Stop", {"session_id": "s-cjk", "last_assistant_message": "done"})
+
+    assert len(client.submitted) == 1
+    assert bridge_module.pending_captures(config) == []
+    assert len(bridge_module._encoded_bytes(client.submitted[0])) <= 306_000
+    # The spool parity this asserts: the submitted envelope is exactly what
+    # FileSpool.enqueue_ready measured against the same limit.
+    text = "".join(part["text"] for part in client.submitted[0]["round"]["events"][0]["content"])
+    assert text.startswith("HEAD") and text.endswith("TAIL")
+
+
+def test_round_with_many_events_and_long_ids_still_fits_envelope(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path), max_round_payload_bytes=2_000_000)
+    events: list[dict[str, Any]] = []
+    for index in range(2_000):
+        events.append(
+            {
+                "kind": "message",
+                "role": "user" if index == 0 else "assistant",
+                "event_id": f"event-{index:05d}-" + "x" * 167,
+                "content": f"{index:04d}" + "a" * 996,
+                **({"final": True} if index == 1_999 else {}),
+            }
+        )
+    # The envelope duplicates every event id into source.event_ids; with
+    # 2_000 ids of 180 characters that overhead alone exceeds the flat
+    # 256_000 reserve the first pass budgets for.
+    assert sum(len(event["event_id"]) for event in events) > 256_000
+    state = {
+        "round_id": "many-events",
+        "started_at": bridge_module._now(),
+        "completed_at": bridge_module._now(),
+        "events": events,
+    }
+
+    digest = bridge_module._enqueue_capture_snapshot(config, "s-many", state)
+
+    assert digest is not None
+    ready = list((tmp_path / "spool" / "ready-delivery").glob("*.json"))
+    assert len(ready) == 1
+    payload = json.loads(ready[0].read_text(encoding="utf-8"))
+    # FileSpool wraps the round as the envelope's "request", which is also
+    # what its payload-size check measures.
+    assert len(bridge_module._encoded_bytes(payload["request"])) <= 2_000_000
+    assert bridge_module.pending_captures(config) == []
+
+
+def test_minimal_envelope_over_limit_stays_pending_and_recovers_after_limit_raise(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda _: None)
+    config = replace(_config(tmp_path), config_file="test-config", max_round_payload_bytes=50_000)
+    events: list[dict[str, Any]] = [
+        {
+            "kind": "message",
+            "role": "user" if index == 0 else "assistant",
+            "event_id": f"event-{index:05d}-" + "x" * 167,
+            "content": "hello",
+            **({"final": True} if index == 1_999 else {}),
+        }
+        for index in range(2_000)
+    ]
+    state = {
+        "round_id": "never-fits-minimal",
+        "started_at": bridge_module._now(),
+        "events": events,
+    }
+    bridge_module.persist_capture(config, "s-minimal", state, bridge_module._now())
+
+    bridge_module._promote_completed_captures(config)
+
+    # Even the marker-only floor cannot fit: the original capture stays
+    # pending (no silent drop) and nothing is delivered.
+    assert len(bridge_module.pending_captures(config)) == 1
+    assert list((tmp_path / "spool" / "ready-delivery").glob("*.json")) == []
+
+    raised = replace(config, max_round_payload_bytes=5_000_000)
+    bridge_module._promote_completed_captures(raised)
+
+    assert bridge_module.pending_captures(raised) == []
+    ready = list((tmp_path / "spool" / "ready-delivery").glob("*.json"))
+    assert len(ready) == 1
+    payload = json.loads(ready[0].read_text(encoding="utf-8"))
+    assert payload["request"]["round"]["events"][0]["content"] == [
+        {"type": "text", "text": "hello"}
+    ]
+
+
+def test_compact_message_events_fits_escaping_heavy_text() -> None:
+    # Characters JSON must escape count double in the encoded budget; the
+    # byte-fit must still preserve real head/tail content, not collapse to
+    # the marker-only floor.
+    text = '"' * 50_000 + "\\" * 50_000 + "\n" * 50_000
+    events = [{"kind": "message", "role": "user", "content": text}]
+
+    compacted = bridge_module._compact_message_events(events, max_encoded_bytes=20_000)
+
+    assert _encoded_event_total(compacted) <= 20_000
+    result_text = compacted[0]["content"]
+    assert isinstance(result_text, str)
+    assert result_text.startswith('"' * 100)
+    assert result_text.endswith("\n" * 100)
+    assert len(result_text) > 1_000
