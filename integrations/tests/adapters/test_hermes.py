@@ -4,6 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from ledgermind_integrations.adapters.hermes import round_capture
 from ledgermind_integrations.adapters.hermes.config import HermesConfig
 from ledgermind_integrations.adapters.hermes.hooks import HermesRoundCapture, PendingCaptureWorker
 from ledgermind_integrations.adapters.hermes.round_capture import build_raw_round
@@ -524,3 +525,130 @@ def test_state_reader_maps_disposition_synonyms_and_keeps_bad_arguments_verbatim
     results = [event for event in events if event["kind"] == "tool_result"]
     assert calls[0]["arguments"] == "{not json"
     assert results[0]["status"] == "cancelled"
+
+
+def test_split_text_part_boundaries() -> None:
+    # Constants must match protocol/schemas/raw-round.schema.json
+    # (text.maxLength=200000, content.maxItems=256); assert literals so a
+    # constant change is caught here as well as by schema validation.
+    assert round_capture.MAX_TEXT_PART_CHARS == 200_000
+    assert round_capture.MAX_CONTENT_PARTS == 256
+
+    text = "a" * 200_000
+    parts = round_capture._split_text(text)
+    assert len(parts) == 1
+    assert len(parts[0]["text"]) == 200_000
+    assert "".join(part["text"] for part in parts) == text
+
+    parts = round_capture._split_text("a" * 200_001)
+    assert [len(part["text"]) for part in parts] == [200_000, 1]
+
+    parts = round_capture._split_text("a" * 400_000)
+    assert [len(part["text"]) for part in parts] == [200_000, 200_000]
+
+    parts = round_capture._split_text("a" * 400_001)
+    assert [len(part["text"]) for part in parts] == [200_000, 200_000, 1]
+
+    # maxLength counts characters, not UTF-8 bytes.
+    multibyte = "漢" * 200_001
+    parts = round_capture._split_text(multibyte)
+    assert [len(part["text"]) for part in parts] == [200_000, 1]
+    assert "".join(part["text"] for part in parts) == multibyte
+
+
+def test_bounded_parts_256_parts_unchanged() -> None:
+    parts_in = [{"type": "text", "text": f"part-{index}"} for index in range(256)]
+    parts = round_capture._bounded_parts([dict(part) for part in parts_in])
+    assert parts == parts_in
+    assert len(parts) == 256
+    assert all("omitted" not in part["text"] for part in parts)
+
+
+def test_bounded_parts_over_limit_keeps_255_and_marks_dropped_tail() -> None:
+    for total, omitted in ((257, 2), (300, 45)):
+        parts_in = [{"type": "text", "text": f"part-{index}"} for index in range(total)]
+        parts = round_capture._bounded_parts([dict(part) for part in parts_in])
+        assert len(parts) == 256
+        assert parts[:255] == parts_in[:255]
+        assert parts[255] == {
+            "type": "text",
+            "text": f"[LedgerMind omitted {omitted} content parts over the event limit]",
+        }
+        assert all(
+            "omitted" not in part["text"] or "content parts" not in part["text"]
+            for part in parts[:255]
+        )
+
+
+def test_build_raw_round_over_part_limit_via_list_content() -> None:
+    content = [{"type": "text", "text": f"part-{index}"} for index in range(257)]
+    payload = build_raw_round(
+        memory_space_id="workspace_01",
+        source_system="hermes",
+        source_instance_id="src_hermes_local",
+        profile_id="default",
+        session_id="session_01",
+        round_id="round-1",
+        started_at="2026-08-02T20:00:00Z",
+        completed_at="2026-08-02T20:01:05Z",
+        events=[
+            {"event_id": "e1", "kind": "message", "role": "user", "content": content},
+            {
+                "event_id": "e2",
+                "kind": "message",
+                "role": "assistant",
+                "final": True,
+                "content": "done",
+            },
+        ],
+    )
+    parts = payload["round"]["events"][0]["content"]
+    assert len(parts) == 256
+    assert parts[:255] == content[:255]
+    assert parts[255] == {
+        "type": "text",
+        "text": "[LedgerMind omitted 2 content parts over the event limit]",
+    }
+    assert all(len(part["text"]) <= 200_000 for part in parts)
+
+
+def test_build_raw_round_huge_single_text_tail_is_marked() -> None:
+    # Exactly 256 full parts (51_200_000 chars): no marker is needed.
+    exact = round_capture._bounded_parts([{"type": "text", "text": "x" * 51_200_000}])
+    assert len(exact) == 256
+    assert all(len(part["text"]) == 200_000 for part in exact)
+    assert all("omitted" not in part["text"] for part in exact)
+
+    # One character more makes 257 parts: keep 255 and mark the dropped tail.
+    payload = build_raw_round(
+        memory_space_id="workspace_01",
+        source_system="hermes",
+        source_instance_id="src_hermes_local",
+        profile_id="default",
+        session_id="session_01",
+        round_id="round-1",
+        started_at="2026-08-02T20:00:00Z",
+        completed_at="2026-08-02T20:01:05Z",
+        events=[
+            {
+                "event_id": "e1",
+                "kind": "message",
+                "role": "user",
+                "content": "x" * 51_200_001,
+            },
+            {
+                "event_id": "e2",
+                "kind": "message",
+                "role": "assistant",
+                "final": True,
+                "content": "done",
+            },
+        ],
+    )
+    parts = payload["round"]["events"][0]["content"]
+    assert len(parts) == 256
+    assert all(len(part["text"]) == 200_000 for part in parts[:255])
+    assert parts[255] == {
+        "type": "text",
+        "text": "[LedgerMind omitted 2 content parts over the event limit]",
+    }
