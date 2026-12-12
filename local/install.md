@@ -34,6 +34,14 @@ match, keeps 2 recent releases by default (`--keep-releases`), and falls back
 to full bundles automatically whenever needed. Use `--manifest` and `--bundle`
 for offline air-gapped updates.
 
+A release can only open a memory database whose schema it knows. When an
+update changes that schema, it keeps a copy of the memory database from before
+the update for as long as the previous release is kept. `ledgermind rollback`
+to such a release stops with an explanation and changes nothing;
+`ledgermind rollback --restore-database-snapshot` restores that copy, and the
+current database is kept beside it under the state directory, so rounds
+captured after the update are not deleted.
+
 Requirements are listed in the repository README. In short: Linux x86_64 with
 glibc 2.34+, `bubblewrap` for fail-closed Core isolation, a supported agent, and
 a generation/embedding provider or the signed local runtime.

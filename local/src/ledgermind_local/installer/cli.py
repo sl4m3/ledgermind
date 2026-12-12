@@ -353,6 +353,14 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="target_version",
         help="specific retained release version to restore (default: most recent previous release)",
     )
+    rollback_parser.add_argument(
+        "--restore-database-snapshot",
+        action="store_true",
+        help=(
+            "when the target release cannot open the current memory database, restore "
+            "the database saved before the update (the current one is kept as a copy)"
+        ),
+    )
 
     uninstall_parser = subparsers.add_parser(
         "uninstall",
@@ -1809,7 +1817,13 @@ def _emit_update_details(result: InstallResult) -> None:
         pruned = data.get("pruned_releases")
         if isinstance(pruned, list) and pruned:
             print(f"  Pruned:       {', '.join(str(item) for item in pruned)}")
-        if data.get("rollback_available"):
+        if data.get("rollback_restores_database_snapshot"):
+            print(
+                "  Rollback:     available ('ledgermind rollback "
+                "--restore-database-snapshot'; the previous release needs the "
+                "memory database saved before this update)"
+            )
+        elif data.get("rollback_available"):
             print("  Rollback:     available ('ledgermind rollback')")
         return
 
@@ -1820,6 +1834,13 @@ def _emit_update_details(result: InstallResult) -> None:
     )
     if data.get("release_dir"):
         print(f"  Release dir:  {data['release_dir']}")
+    if data.get("database_snapshot_restored"):
+        print(
+            "  Memory:       database restored from "
+            f"{data['database_snapshot_restored']} snapshot"
+        )
+    if data.get("replaced_database_copy"):
+        print(f"  Kept copy:    {data['replaced_database_copy']}")
     doc = data.get("doctor")
     if isinstance(doc, dict) and doc.get("status"):
         print(f"  Doctor:       {doc['status']}")
@@ -2255,6 +2276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 paths=paths,
                 target_version=args.target_version,
                 dry_run=bool(args.dry_run),
+                restore_database_snapshot=bool(args.restore_database_snapshot),
             )
             return _emit(
                 _result("rollback", payload=payload, paths=paths),

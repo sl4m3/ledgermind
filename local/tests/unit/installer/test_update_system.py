@@ -957,3 +957,192 @@ def test_rollback_restores_the_active_release_when_a_step_after_the_switch_fails
     assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
     assert local_config.read_bytes() == original
     assert events == ["stop"]
+
+
+def _ship_rounds_migrations(release: Path, latest: int) -> None:
+    directory = (
+        release / "python" / "local" / "ledgermind_local" / "persistence" / "rounds_migrations"
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    for version in range(1, latest + 1):
+        (directory / f"{version:04d}_step.sql").write_text("SELECT 1;", encoding="utf-8")
+
+
+def _write_rounds_db(path: Path, schema: int, marker: str) -> None:
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE schema_migrations (version INTEGER, checksum TEXT)")
+        connection.executemany(
+            "INSERT INTO schema_migrations VALUES (?, 'x')",
+            [(version,) for version in range(1, schema + 1)],
+        )
+        connection.execute("CREATE TABLE marker (value TEXT)")
+        connection.execute("INSERT INTO marker VALUES (?)", (marker,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _rounds_marker(path: Path) -> str:
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    try:
+        return str(connection.execute("SELECT value FROM marker").fetchone()[0])
+    finally:
+        connection.close()
+
+
+def _schema_change_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[InstallerPaths, Path]:
+    """5.0.5 ships rounds migrations up to 14, the active 5.0.6 up to 15."""
+
+    paths = _installed_home(
+        tmp_path, monkeypatch, _config(), releases=("5.0.5", "5.0.6")
+    )
+    _ship_rounds_migrations(paths.release_dir("5.0.5"), 14)
+    _ship_rounds_migrations(paths.release_dir("5.0.6"), 15)
+    database = paths.memory_data_dir / "rounds.db"
+    _write_rounds_db(database, 15, "after-update")
+    monkeypatch.setattr(
+        update_module, "verify_bundle_tree", lambda *_a, **_k: {"status": "passed"}
+    )
+    monkeypatch.setattr(update_module, "doctor", lambda **_k: {"status": "passed"})
+    monkeypatch.setattr(update_module, "write_local_config", lambda *_a, **_k: None)
+    return paths, database
+
+
+def _keep_snapshot(paths: InstallerPaths, schema: int, marker: str) -> None:
+    directory = paths.state_dir / "rollback-snapshots" / "5.0.5"
+    _write_rounds_db(directory / "rounds.db", schema, marker)
+    (directory / "snapshot.json").write_text(
+        json.dumps(
+            {"release_version": "5.0.5", "schema_version": schema, "created_at": 0}
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_rollback_refuses_a_release_that_cannot_open_the_memory_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="no database snapshot"):
+        rollback(paths=paths)
+
+    assert events == []
+    assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
+    assert _rounds_marker(database) == "after-update"
+
+
+def test_rollback_across_schema_change_needs_explicit_snapshot_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    _keep_snapshot(paths, 14, "before-update")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="--restore-database-snapshot"):
+        rollback(paths=paths)
+    assert events == []
+    assert _rounds_marker(database) == "after-update"
+    assert rollback(paths=paths, dry_run=True)["database_snapshot_required"] is True
+
+    result = rollback(paths=paths, restore_database_snapshot=True)
+
+    assert events == ["stop"]
+    assert paths.current_link.resolve() == paths.release_dir("5.0.5").resolve()
+    assert _rounds_marker(database) == "before-update"
+    kept = Path(result["replaced_database_copy"]) / "rounds.db"
+    assert _rounds_marker(kept) == "after-update"
+
+
+def test_failed_snapshot_rollback_puts_the_newer_database_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    _keep_snapshot(paths, 14, "before-update")
+    _record_stops(monkeypatch, [])
+    monkeypatch.setattr(update_module, "doctor", lambda **_k: {"status": "failed"})
+
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        rollback(paths=paths, restore_database_snapshot=True)
+
+    assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
+    assert _rounds_marker(database) == "after-update"
+    assert not list((paths.state_dir / "rollback-snapshots").glob("replaced-*"))
+
+
+def test_snapshot_newer_than_the_release_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, _database = _schema_change_home(tmp_path, monkeypatch)
+    _keep_snapshot(paths, 15, "also-too-new")
+    _record_stops(monkeypatch, [])
+
+    with pytest.raises(ConfigurationError, match="no database snapshot"):
+        rollback(paths=paths, restore_database_snapshot=True)
+
+
+def test_rollback_with_compatible_schema_leaves_the_database_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    _write_rounds_db(database, 14, "compatible")
+    _record_stops(monkeypatch, [])
+
+    result = rollback(paths=paths)
+
+    assert paths.current_link.resolve() == paths.release_dir("5.0.5").resolve()
+    assert _rounds_marker(database) == "compatible"
+    assert "replaced_database_copy" not in result
+
+
+def test_update_that_changes_the_schema_keeps_a_snapshot_for_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    paths = _installed_home(tmp_path, monkeypatch, config, releases=("5.0.6",))
+    _ship_rounds_migrations(paths.release_dir("5.0.6"), 14)
+    database = paths.memory_data_dir / "rounds.db"
+    _write_rounds_db(database, 14, "before-update")
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "offline", target_release(gpu_reranker=False), key
+    )
+    _record_stops(monkeypatch, [])
+
+    def install(**_kwargs: Any) -> dict[str, Any]:
+        release = paths.release_dir("5.0.7")
+        release.mkdir(parents=True)
+        _ship_rounds_migrations(release, 15)
+        paths.current_link.unlink()
+        paths.current_link.symlink_to(release)
+        _write_rounds_db(database, 15, "after-update")
+        return {"status": "passed", "release_version": "5.0.7"}
+
+    monkeypatch.setattr(update_module, "install", install)
+    monkeypatch.setattr(update_module, "doctor", lambda **_k: {"status": "passed"})
+
+    result = update(
+        config=config,
+        paths=paths,
+        manifest_path=manifest,
+        bundle=tmp_path / "offline" / "bundle",
+        public_key=raw_public_key(key),
+    )
+
+    assert result["rollback_available"] is True
+    assert result["rollback_restores_database_snapshot"] is True
+    snapshot = paths.state_dir / "rollback-snapshots" / "5.0.6"
+    assert _rounds_marker(snapshot / "rounds.db") == "before-update"
+    assert json.loads((snapshot / "snapshot.json").read_text())["schema_version"] == 14

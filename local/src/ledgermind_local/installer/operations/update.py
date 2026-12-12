@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from collections.abc import Callable
@@ -44,6 +46,147 @@ from .common import (
 )
 from .doctor import doctor
 from .install import install
+
+_ROUNDS_MIGRATION_RE = re.compile(r"^(?P<version>\d{4})_.*\.sql$")
+_ROLLBACK_SNAPSHOTS = "rollback-snapshots"
+_SNAPSHOT_DATABASE = "rounds.db"
+_SNAPSHOT_METADATA = "snapshot.json"
+
+
+def _rounds_database_path(config: InstallerConfig, paths: InstallerPaths) -> Path:
+    """Local's rounds.db, honoring a custom memory data path like install does."""
+
+    root = (
+        Path(config.memory_data_path).expanduser()
+        if config.memory_data_path
+        else paths.memory_data_dir
+    )
+    return root / "rounds.db"
+
+
+def _rounds_schema_version(database: Path) -> int | None:
+    """Highest applied rounds.db migration, or None when it cannot be read."""
+
+    if not database.is_file():
+        return None
+    try:
+        connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    if row is None or row[0] is None:
+        return None
+    return int(row[0])
+
+
+def _release_rounds_schema_version(release: Path) -> int | None:
+    """Highest rounds.db migration a release ships, or None when unknown."""
+
+    for base in (release / "python" / "local", release / "python" / "site-packages"):
+        directory = base / "ledgermind_local" / "persistence" / "rounds_migrations"
+        if not directory.is_dir():
+            continue
+        versions = [
+            int(match.group("version"))
+            for entry in directory.iterdir()
+            if (match := _ROUNDS_MIGRATION_RE.match(entry.name)) is not None
+        ]
+        return max(versions) if versions else None
+    return None
+
+
+def _database_files(database: Path) -> tuple[Path, Path, Path]:
+    return (
+        database,
+        database.with_name(database.name + "-wal"),
+        database.with_name(database.name + "-shm"),
+    )
+
+
+def _snapshot_dir(paths: InstallerPaths, release_version: str) -> Path:
+    return paths.state_dir / _ROLLBACK_SNAPSHOTS / release_version
+
+
+def _write_sqlite_copy(source: Path, destination: Path) -> None:
+    """Write one consistent SQLite file (WAL folded in) with owner-only access."""
+
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination.unlink(missing_ok=True)
+    reader = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+    try:
+        writer = sqlite3.connect(destination)
+        try:
+            reader.backup(writer)
+        finally:
+            writer.close()
+    finally:
+        reader.close()
+    os.chmod(destination, 0o600)
+
+
+def _keep_rollback_snapshot(
+    paths: InstallerPaths, *, release_version: str, staged: Path, schema_version: int
+) -> None:
+    """Keep the pre-update rounds.db so a rollback to ``release_version`` can open it."""
+
+    target = _snapshot_dir(paths, release_version)
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shutil.move(str(staged), target / _SNAPSHOT_DATABASE)
+    metadata = target / _SNAPSHOT_METADATA
+    metadata.write_text(
+        json.dumps(
+            {
+                "release_version": release_version,
+                "schema_version": schema_version,
+                "created_at": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(metadata, 0o600)
+
+
+def _prune_rollback_snapshots(paths: InstallerPaths) -> None:
+    """Drop snapshots whose release is no longer kept under ``releases/``."""
+
+    root = paths.state_dir / _ROLLBACK_SNAPSHOTS
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if entry.is_dir() and not paths.release_dir(entry.name).is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _load_rollback_snapshot(
+    paths: InstallerPaths, release_version: str, *, max_schema: int
+) -> tuple[Path, dict[str, Any]] | None:
+    directory = _snapshot_dir(paths, release_version)
+    database = directory / _SNAPSHOT_DATABASE
+    try:
+        metadata = json.loads(
+            (directory / _SNAPSHOT_METADATA).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(metadata, dict) or not database.is_file():
+        return None
+    schema = _rounds_schema_version(database)
+    if schema is None or schema > max_schema:
+        return None
+    return database, metadata
+
+
+def _format_snapshot_time(value: object) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return "an earlier update"
 
 
 def _assert_generation_capabilities_ready(database: Path) -> None:
@@ -324,7 +467,7 @@ def _update_transaction(
         # Installation materializes profiles in Local's SQLite database. Preserve
         # that file separately so a failed post-install diagnostic cannot leave a
         # partially upgraded database behind after the release link rolls back.
-        database = paths.memory_data_dir / "rounds.db"
+        database = _rounds_database_path(config, paths)
         database_files = (
             database,
             database.with_name("rounds.db-wal"),
@@ -343,6 +486,17 @@ def _update_transaction(
                     database_backups[path] = (True, destination)
                 else:
                     database_backups[path] = (False, None)
+            # A one-file copy of the pre-update database, kept after a successful
+            # update so that `ledgermind rollback --restore-database-snapshot` can
+            # return to a release that cannot open a newer rounds.db schema.
+            previous_schema = _rounds_schema_version(database)
+            staged_snapshot: Path | None = None
+            if previous_schema is not None and previous_version:
+                staged_snapshot = rollback_dir / "snapshot.db"
+                try:
+                    _write_sqlite_copy(database, staged_snapshot)
+                except (OSError, sqlite3.Error):
+                    staged_snapshot = None
             result: dict[str, Any] = {}
             try:
                 install_kwargs: dict[str, Any] = {
@@ -404,10 +558,46 @@ def _update_transaction(
                 result["previous_version"] = previous_version
                 result["delivery_mode"] = delivery_mode
                 result["pruned_releases"] = pruned
-                result["rollback_available"] = bool(
+                rollback_possible = bool(
                     previous_release_path is not None
                     and previous_release_path.is_dir()
                     and previous_version != new_version
+                )
+                new_schema = _rounds_schema_version(database)
+                previous_release_schema = (
+                    _release_rounds_schema_version(previous_release_path)
+                    if previous_release_path is not None
+                    else None
+                )
+                needs_snapshot = (
+                    new_schema is not None
+                    and previous_release_schema is not None
+                    and new_schema > previous_release_schema
+                )
+                snapshot_kept = False
+                if (
+                    rollback_possible
+                    and needs_snapshot
+                    and staged_snapshot is not None
+                    and previous_schema is not None
+                    and previous_release_schema is not None
+                    and previous_schema <= previous_release_schema
+                ):
+                    with suppress(OSError):
+                        _keep_rollback_snapshot(
+                            paths,
+                            release_version=str(previous_version),
+                            staged=staged_snapshot,
+                            schema_version=previous_schema,
+                        )
+                        snapshot_kept = True
+                with suppress(OSError):
+                    _prune_rollback_snapshots(paths)
+                result["rollback_available"] = rollback_possible and (
+                    not needs_snapshot or snapshot_kept
+                )
+                result["rollback_restores_database_snapshot"] = bool(
+                    result["rollback_available"] and needs_snapshot
                 )
                 return result
             except Exception as exc:
@@ -564,8 +754,16 @@ def rollback(
     paths: InstallerPaths,
     target_version: str | None = None,
     dry_run: bool = False,
+    restore_database_snapshot: bool = False,
 ) -> dict[str, Any]:
-    """Switch back cleanly to a verified previous release under ``releases/``."""
+    """Switch back cleanly to a verified previous release under ``releases/``.
+
+    A release can only open a rounds.db whose applied migrations it ships.  When
+    the current database is newer than the candidate understands, the rollback
+    is refused unless the database snapshot taken before the update exists and
+    ``restore_database_snapshot`` is set; the current database is then kept as a
+    copy next to the snapshots, never deleted.
+    """
 
     if not paths.config_file.is_file() or not paths.current_link.exists():
         raise ConfigurationError("LedgerMind must be installed before rollback")
@@ -588,6 +786,37 @@ def rollback(
     # dry runs included, as in update().
     validate_static(config)
 
+    database = _rounds_database_path(config, paths)
+    database_schema = _rounds_schema_version(database)
+    candidate_schema = _release_rounds_schema_version(candidate)
+    snapshot: tuple[Path, dict[str, Any]] | None = None
+    if (
+        database_schema is not None
+        and candidate_schema is not None
+        and database_schema > candidate_schema
+    ):
+        snapshot = _load_rollback_snapshot(
+            paths, candidate_version, max_schema=candidate_schema
+        )
+        if snapshot is None:
+            raise ConfigurationError(
+                f"release {candidate_version} cannot open the current memory "
+                f"database (schema {database_schema}, release supports up to "
+                f"{candidate_schema}) and no database snapshot from before the "
+                "update is kept; the active release was not changed"
+            )
+        if not restore_database_snapshot and not dry_run:
+            raise ConfigurationError(
+                f"release {candidate_version} cannot open the current memory "
+                f"database (schema {database_schema}, release supports up to "
+                f"{candidate_schema}). Run 'ledgermind rollback "
+                "--restore-database-snapshot' to restore the memory database "
+                f"saved on {_format_snapshot_time(snapshot[1].get('created_at'))} "
+                "before the update. Rounds captured since then are not lost: the "
+                f"current database is kept under {paths.state_dir / _ROLLBACK_SNAPSHOTS}. "
+                "The active release was not changed"
+            )
+
     if dry_run:
         return {
             "status": "dry_run",
@@ -595,6 +824,7 @@ def rollback(
             "previous_version": previous_version,
             "release_version": candidate_version,
             "release_dir": str(candidate),
+            "database_snapshot_required": snapshot is not None,
         }
 
     with _update_barrier(paths), InstallerLock(paths.install_lock):
@@ -609,7 +839,23 @@ def rollback(
             else str(current_dir)
         )
         RuntimeSupervisor(paths).stop(force=True)
+        replaced_copy: Path | None = None
+        if snapshot is not None:
+            replaced_copy = (
+                paths.state_dir
+                / _ROLLBACK_SNAPSHOTS
+                / f"replaced-{previous_version}-{int(time.time())}"
+            )
+            replaced_copy.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for path in _database_files(database):
+                if path.is_file():
+                    shutil.copy2(path, replaced_copy / path.name)
         try:
+            if snapshot is not None:
+                for path in _database_files(database):
+                    path.unlink(missing_ok=True)
+                shutil.copy2(snapshot[0], database)
+                os.chmod(database, 0o600)
             _atomic_symlink(candidate, paths.current_link)
             install_bin_link(paths)
             write_local_config(config, paths, release_dir=candidate)
@@ -624,6 +870,13 @@ def rollback(
         except Exception as exc:
             _atomic_symlink(Path(previous_target), paths.current_link)
             _restore_files(backups)
+            if replaced_copy is not None:
+                for path in _database_files(database):
+                    path.unlink(missing_ok=True)
+                    kept = replaced_copy / path.name
+                    if kept.is_file():
+                        shutil.copy2(kept, path)
+                shutil.rmtree(replaced_copy, ignore_errors=True)
             with suppress(Exception):
                 install_bin_link(paths)
             if isinstance(exc, InstallerError):
@@ -652,7 +905,7 @@ def rollback(
                 "current": str(paths.current_link),
             },
         )
-        return {
+        payload: dict[str, Any] = {
             "status": "passed",
             "previous_version": previous_version,
             "release_version": candidate_version,
@@ -660,6 +913,12 @@ def rollback(
             "release_dir": str(candidate),
             "doctor": doctor_report,
         }
+        if snapshot is not None and replaced_copy is not None:
+            payload["database_snapshot_restored"] = _format_snapshot_time(
+                snapshot[1].get("created_at")
+            )
+            payload["replaced_database_copy"] = str(replaced_copy)
+        return payload
 
 
 __all__ = ["check_update", "rollback", "update"]
