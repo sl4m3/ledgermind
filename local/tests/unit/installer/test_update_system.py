@@ -1192,3 +1192,16 @@ def test_replaced_database_copy_survives_snapshot_prune_on_next_update(
 
     assert _rounds_marker(replaced / "rounds.db") == "replaced-copy"
     assert not orphan.exists()
+
+
+def test_rounds_schema_version_accepts_a_relative_database_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_rounds_db(tmp_path / "relative" / "rounds.db", 7, "relative-path")
+    monkeypatch.chdir(tmp_path)
+    relative = Path("relative") / "rounds.db"
+    assert not relative.is_absolute()
+    assert update_module._rounds_schema_version(relative) == 7
+    assert (
+        update_module._rounds_schema_version(Path("relative") / "missing.db") is None
+    )

@@ -70,8 +70,10 @@ def _rounds_schema_version(database: Path) -> int | None:
     if not database.is_file():
         return None
     try:
-        connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:
+        connection = sqlite3.connect(
+            f"{database.resolve().as_uri()}?mode=ro", uri=True
+        )
+    except (sqlite3.Error, ValueError):
         return None
     try:
         row = connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
