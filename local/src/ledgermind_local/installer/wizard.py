@@ -660,51 +660,19 @@ def build_interactive_config(
                         ),
                     ),
                 )
-            route_count = ui.choose(
-                "Routing policy",
-                (
-                    _Choice("one", "Primary only", "no hidden fallback"),
-                    _Choice("two", "Primary + one fallback", "ordered and restricted"),
-                ),
-            )
+            # memory_write accepts exactly one no-fallback OpenRouter route,
+            # so the wizard no longer offers a fallback provider.
             if route_source == "discovered":
                 endpoint_choices = tuple(
                     _Choice(item.route, item.label, item.detail)
                     for item in discovered_endpoints
                 )
-                route = ui.choose("Primary provider", endpoint_choices)
-                if route_count == "two":
-                    fallbacks = tuple(
-                        item for item in endpoint_choices if item.value != route
-                    )
-                    if not fallbacks:
-                        ui.line(
-                            ui._style(
-                                "  Only one compatible provider was found; using no fallback.",
-                                "33",
-                            )
-                        )
-                    else:
-                        fallback_routes = (ui.choose("Fallback provider", fallbacks),)
+                route = ui.choose("Provider", endpoint_choices)
             else:
                 route = ui.required(
-                    "Primary OpenRouter provider (for example provider/variant)",
+                    "OpenRouter provider (for example provider/variant)",
                     default=route,
                 )
-                if route_count == "two":
-                    while True:
-                        fallback = ui.required(
-                            "Fallback OpenRouter provider (for example provider/variant)"
-                        )
-                        if fallback != route:
-                            fallback_routes = (fallback,)
-                            break
-                        ui.line(
-                            ui._style(
-                                "  Fallback provider must differ from the primary provider.",
-                                "31",
-                            )
-                        )
 
         ui.section(5, "EMBEDDINGS", "API service or signed local Nemotron")
         approved_local = next(
@@ -1028,8 +996,7 @@ def build_interactive_config(
         ui.line(f"  Generation: {model}")
         ui.line(f"  Token:      {ui.token_preview(token)}")
         if route:
-            route_chain = " → ".join((route, *fallback_routes))
-            ui.line(f"  Routes:     {route_chain} (restricted)")
+            ui.line(f"  Route:      {route} (restricted, no fallback)")
         ui.line(f"  Embeddings:  {embedding.mode}")
         if embedding.api is not None:
             ui.line(

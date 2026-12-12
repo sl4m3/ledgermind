@@ -132,6 +132,16 @@ value of the Core configuration.
 
 The same `50000` ceiling applies to `max_output_tokens` in model requests.
 
+The generation profiles must accept the budget the Core requests. Every
+generation slot (`operational`, `object_resolution`, `background`) is
+materialized with `max_output_tokens = 16384`. When this variable is set
+while `ledgermind install`, `configure`, `repair` or `update` writes the
+profiles, the generation slots are raised to the budget. If you set or raise
+the variable later, run `ledgermind configure` again (or set
+`advanced.generation_max_output` to at least the budget); otherwise every Round
+Semantic request fails as `output_budget_exceeded`. `ledgermind doctor` reports
+this mismatch as `round_semantic_budget: failed`.
+
 ## Backup archive sensitivity
 
 A backup archive must be treated as sensitive secret material. It may contain

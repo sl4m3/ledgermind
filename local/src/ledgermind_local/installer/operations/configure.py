@@ -156,7 +156,7 @@ def configure(
     )
     generation_route = " -> ".join(
         item
-        for item in (config.generation.route, *config.generation.fallback_routes)
+        for item in (config.generation.route,)
         if item
     )
     generation_readiness = f"{generation_status}; model={config.generation.model}" + (

@@ -226,11 +226,12 @@ def _generation_probe_payload(
     )
     if provider.profile_id == "openrouter":
         if config.route:
-            routes = [config.route, *config.fallback_routes]
+            # Probe exactly the single no-fallback route that the generation
+            # profiles will use for memory_write.
             request_payload["provider"] = {
-                "order": routes,
-                "only": routes,
-                "allow_fallbacks": bool(config.fallback_routes),
+                "order": [config.route],
+                "only": [config.route],
+                "allow_fallbacks": False,
                 "require_parameters": True,
             }
     elif provider.profile_id == "nvidia_nim":

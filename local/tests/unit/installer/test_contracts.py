@@ -308,13 +308,59 @@ def test_installer_materializes_profiles_for_local_resolver(tmp_path: Path) -> N
         if profile.profile_id.startswith("generation-")
     )
     assert by_id["generation-operational"].max_output_tokens == 16_384
-    assert by_id["generation-object-resolution"].max_output_tokens == 2_048
-    assert by_id["generation-background"].max_output_tokens == 2_048
+    assert by_id["generation-object-resolution"].max_output_tokens == 16_384
+    assert by_id["generation-background"].max_output_tokens == 16_384
     assert all(
         profile.structured_output_preference == "strict_json_schema"
         for profile in materialized
         if profile.profile_id.startswith("generation-")
     )
+
+
+def test_generation_ceilings_cover_round_semantic_budget_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.inference.profile_store import InferenceProfileStore
+    from ledgermind_local.persistence import open_sqlite_connection
+
+    monkeypatch.setenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", "32000")
+    paths = InstallerPaths(home_override=tmp_path)
+    result = write_local_profiles(_config(), paths)
+    connection = open_sqlite_connection(result["database"])
+    try:
+        store = InferenceProfileStore(connection)
+        by_id = {
+            profile_id: store.get(profile_id)
+            for profile_id in (
+                "generation-operational",
+                "generation-object-resolution",
+                "generation-background",
+            )
+        }
+    finally:
+        connection.close()
+
+    # Core sends Round Semantic requests with the override; every generation
+    # slot must accept it instead of failing as output_budget_exceeded.
+    assert {profile.max_output_tokens for profile in by_id.values()} == {32_000}
+
+
+def test_invalid_round_semantic_budget_override_keeps_slot_ceilings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.inference.profile_store import InferenceProfileStore
+    from ledgermind_local.persistence import open_sqlite_connection
+
+    monkeypatch.setenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", "99999999")
+    paths = InstallerPaths(home_override=tmp_path)
+    result = write_local_profiles(_config(), paths)
+    connection = open_sqlite_connection(result["database"])
+    try:
+        operational = InferenceProfileStore(connection).get("generation-operational")
+    finally:
+        connection.close()
+
+    assert operational.max_output_tokens == 16_384
 
 
 def test_connecting_agent_binds_only_missing_slots_without_rewriting_profiles(

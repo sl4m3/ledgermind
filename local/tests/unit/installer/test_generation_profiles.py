@@ -34,18 +34,20 @@ def test_openrouter_runtime_matches_probe_reasoning_and_route_controls() -> None
     for profile in profiles:
         assert profile["extra_body"] == {
             "reasoning": {"effort": "none", "exclude": True},
+            # memory_write accepts exactly one no-fallback route, so a
+            # legacy fallback route is not applied to any generation slot.
             "provider": {
-                "order": ["provider-a/fp8", "provider-b/fp8"],
-                "only": ["provider-a/fp8", "provider-b/fp8"],
-                "allow_fallbacks": True,
+                "order": ["provider-a/fp8"],
+                "only": ["provider-a/fp8"],
+                "allow_fallbacks": False,
                 "require_parameters": True,
             },
         }
 
     by_slot = {profile["slot"]: profile for profile in profiles}
     assert by_slot["operational"]["max_output_tokens"] == 16_384
-    assert "max_output_tokens" not in by_slot["object_resolution"]
-    assert "max_output_tokens" not in by_slot["background"]
+    assert by_slot["object_resolution"]["max_output_tokens"] == 16_384
+    assert by_slot["background"]["max_output_tokens"] == 16_384
 
 
 def test_openrouter_single_route_remains_strictly_pinned() -> None:

@@ -866,10 +866,7 @@ def install(
         )
     generation_route = " -> ".join(
         item
-        for item in (
-            effective_config.generation.route,
-            *effective_config.generation.fallback_routes,
-        )
+        for item in (effective_config.generation.route,)
         if item
     )
     generation_readiness = (
