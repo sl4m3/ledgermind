@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 5.5.3 - 2026-12-12
+
+### Changed
+
+- Saving knowledge from conversations is faster: work that is already done is reused instead of being repeated, and independent processing steps now run together instead of waiting for each other.
+- When a reranker is configured, the amount of recalled knowledge now adapts to how strongly the best matches stand out, and the strongest matches are always kept.
 
 ### Fixed
 
@@ -8,7 +13,13 @@
 - OpenRouter generation profiles always pin one provider without fallback routes, which memory writes require. The wizard no longer offers fallback routes.
 - A prompt or answer longer than 200,000 characters is split into several parts instead of being rejected, and a round that is still too large for the delivery queue keeps the beginning and end of its longest messages. One such round no longer holds back every later round.
 - `ledgermind-local backup create` and `backup restore` use the Core data directory of the installed configuration.
-- `ledgermind rollback` refuses a release that cannot open the current memory database instead of leaving Local unable to start, and `--restore-database-snapshot` restores the memory database kept from before the update.
+- `ledgermind rollback` refuses a release that cannot open the current memory database instead of leaving Local unable to start, and `--restore-database-snapshot` restores the memory database kept from before the update. It also refuses to roll back when the memory database is in a format it does not recognize, rather than risking unreadable data.
+- Database copies kept for rollback are no longer deleted automatically, so the copy saved before an update remains available for recovery.
+- If saving a conversation fails because the result is too long, newer conversations are no longer held back behind it, and retrying it unchanged no longer repeats a generation request that cannot succeed.
+- Temporary provider failures while saving knowledge, such as rate limits and timeouts, are now recovered automatically within the usual retry limit instead of failing the conversation right away.
+- Knowledge from an older conversation that is processed late is now listed by the time the conversation happened, so it no longer appears above newer knowledge.
+- One oversized or malformed background processing task no longer stops the background service or blocks the other queued conversations.
+- Invalid configuration values are now reported clearly at startup instead of being silently ignored, so misconfiguration is visible instead of causing unexplained behavior.
 
 ## 5.5.2 - 2026-12-11
 
