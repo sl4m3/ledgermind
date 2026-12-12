@@ -1205,3 +1205,63 @@ def test_rounds_schema_version_accepts_a_relative_database_path(
     assert (
         update_module._rounds_schema_version(Path("relative") / "missing.db") is None
     )
+
+
+def test_write_sqlite_copy_accepts_a_relative_source_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_rounds_db(tmp_path / "relative" / "rounds.db", 7, "relative-path")
+    monkeypatch.chdir(tmp_path)
+    relative = Path("relative") / "rounds.db"
+    assert not relative.is_absolute()
+
+    destination = tmp_path / "copy" / "rounds.db"
+    update_module._write_sqlite_copy(relative, destination)
+
+    assert _rounds_marker(destination) == "relative-path"
+    assert update_module._rounds_schema_version(destination) == 7
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_update_with_a_relative_memory_data_path_keeps_a_rollback_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config().model_copy(update={"memory_data_path": "relative-memory"})
+    paths = _installed_home(tmp_path, monkeypatch, config, releases=("5.0.6",))
+    _ship_rounds_migrations(paths.release_dir("5.0.6"), 14)
+    monkeypatch.chdir(tmp_path)
+    database = Path("relative-memory") / "rounds.db"
+    assert not database.is_absolute()
+    _write_rounds_db(database, 14, "before-update")
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "offline", target_release(gpu_reranker=False), key
+    )
+    _record_stops(monkeypatch, [])
+
+    def install(**_kwargs: Any) -> dict[str, Any]:
+        release = paths.release_dir("5.0.7")
+        release.mkdir(parents=True)
+        _ship_rounds_migrations(release, 15)
+        paths.current_link.unlink()
+        paths.current_link.symlink_to(release)
+        _write_rounds_db(database, 15, "after-update")
+        return {"status": "passed", "release_version": "5.0.7"}
+
+    monkeypatch.setattr(update_module, "install", install)
+    monkeypatch.setattr(update_module, "doctor", lambda **_k: {"status": "passed"})
+
+    result = update(
+        config=config,
+        paths=paths,
+        manifest_path=manifest,
+        bundle=tmp_path / "offline" / "bundle",
+        public_key=raw_public_key(key),
+    )
+
+    assert result["rollback_available"] is True
+    assert result["rollback_restores_database_snapshot"] is True
+    assert _rounds_marker(database) == "after-update"
+    snapshot = paths.state_dir / "rollback-snapshots" / "5.0.6"
+    assert _rounds_marker(snapshot / "rounds.db") == "before-update"
+    assert json.loads((snapshot / "snapshot.json").read_text())["schema_version"] == 14
