@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.5.4 - 2026-12-12
+
+### Fixed
+
+- The local semantic service no longer fails to start from the shipped build: it now finds and loads its configuration reliably, so semantic recall is available after installation and updates instead of the service failing during startup.
+
 ## 5.5.3 - 2026-12-12
 
 ### Changed
