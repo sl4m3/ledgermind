@@ -87,9 +87,20 @@ def _rounds_schema_version(database: Path) -> int | None:
 
 
 def _release_rounds_schema_version(release: Path) -> int | None:
-    """Highest rounds.db migration a release ships, or None when unknown."""
+    """Highest rounds.db migration a release ships, or None when unknown.
 
-    for base in (release / "python" / "local", release / "python" / "site-packages"):
+    Layouts are tried in bundle PYTHONPATH order — ``python/local/src``,
+    ``python/local``, ``python/site-packages`` — and the first *non-empty*
+    migrations directory wins: an empty first layout must not mask a later
+    one, and the runtime imports the package from the first layout that has
+    it, so taking the max over all layouts could overstate the candidate.
+    """
+
+    for base in (
+        release / "python" / "local" / "src",
+        release / "python" / "local",
+        release / "python" / "site-packages",
+    ):
         directory = base / "ledgermind_local" / "persistence" / "rounds_migrations"
         if not directory.is_dir():
             continue
@@ -98,7 +109,8 @@ def _release_rounds_schema_version(release: Path) -> int | None:
             for entry in directory.iterdir()
             if (match := _ROUNDS_MIGRATION_RE.match(entry.name)) is not None
         ]
-        return max(versions) if versions else None
+        if versions:
+            return max(versions)
     return None
 
 
@@ -797,6 +809,41 @@ def rollback(
     database_schema = _rounds_schema_version(database)
     candidate_schema = _release_rounds_schema_version(candidate)
     snapshot: tuple[Path, dict[str, Any]] | None = None
+    # Fail-closed guard: an unknown candidate schema can never be checked
+    # against the database or a snapshot, so rollback is refused outright.
+    # An unreadable existing database is refused too, except for an explicit
+    # restore of a verified snapshot (the unreadable bytes are kept as a
+    # replaced-copy). A *missing* database is fine: there is nothing to open.
+    if candidate_schema is None:
+        raise ConfigurationError(
+            f"candidate release {candidate_version} schema unknown: no rounds "
+            "migrations detected in any bundle layout (python/local/src, "
+            "python/local, python/site-packages), so it cannot be verified "
+            "against the current memory database; the active release and the "
+            "memory database were not changed"
+        )
+    if database_schema is None and database.is_file():
+        snapshot = _load_rollback_snapshot(
+            paths, candidate_version, max_schema=candidate_schema
+        )
+        if snapshot is None:
+            raise ConfigurationError(
+                f"release {candidate_version} supports rounds schema up to "
+                f"{candidate_schema}, but the current memory database schema "
+                "cannot be read and no database snapshot usable for this "
+                "release is kept; the active release was not changed"
+            )
+        if not restore_database_snapshot and not dry_run:
+            raise ConfigurationError(
+                f"release {candidate_version} supports rounds schema up to "
+                f"{candidate_schema}, but the current memory database schema "
+                "cannot be read. Run 'ledgermind rollback "
+                "--restore-database-snapshot' to restore the memory database "
+                f"saved on {_format_snapshot_time(snapshot[1].get('created_at'))} "
+                "before the update. The current database is kept under "
+                f"{paths.state_dir / _ROLLBACK_SNAPSHOTS}. "
+                "The active release was not changed"
+            )
     if (
         database_schema is not None
         and candidate_schema is not None

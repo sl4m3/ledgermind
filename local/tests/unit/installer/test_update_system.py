@@ -433,6 +433,9 @@ def test_update_up_to_date_short_circuit_prune_and_rollback(
         )
         dest = paths.release_dir(ver)
         built.rename(dest)
+        # Rollback is fail-closed on an unknown candidate schema: ship the
+        # rounds migrations a real bundle carries (verify is mocked below).
+        _ship_rounds_migrations(dest, 1)
         os.utime(dest, (1_700_000_000 + idx * 10, 1_700_000_000 + idx * 10))
 
     paths.current_link.symlink_to(paths.release_dir("1.0.2"))
@@ -927,6 +930,9 @@ def test_rollback_restores_the_active_release_when_a_step_after_the_switch_fails
     paths = _installed_home(
         tmp_path, monkeypatch, _config(), releases=("5.0.5", "5.0.6")
     )
+    # Fail-closed rollback needs a known candidate schema even with no database.
+    _ship_rounds_migrations(paths.release_dir("5.0.5"), 14)
+    _ship_rounds_migrations(paths.release_dir("5.0.6"), 15)
     local_config = paths.config_dir / "local-config.json"
     local_config.write_text('{"local": "verified"}', encoding="utf-8")
     original = local_config.read_bytes()
@@ -1104,6 +1110,165 @@ def test_rollback_with_compatible_schema_leaves_the_database_alone(
 
     assert paths.current_link.resolve() == paths.release_dir("5.0.5").resolve()
     assert _rounds_marker(database) == "compatible"
+    assert "replaced_database_copy" not in result
+
+
+def _ship_migrations_at(base: Path, latest: int) -> None:
+    directory = base / "ledgermind_local" / "persistence" / "rounds_migrations"
+    directory.mkdir(parents=True, exist_ok=True)
+    for version in range(1, latest + 1):
+        (directory / f"{version:04d}_step.sql").write_text(
+            "SELECT 1;", encoding="utf-8"
+        )
+
+
+def test_release_rounds_schema_version_skips_empty_first_layout(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    empty = (
+        release
+        / "python"
+        / "local"
+        / "ledgermind_local"
+        / "persistence"
+        / "rounds_migrations"
+    )
+    empty.mkdir(parents=True)
+    _ship_migrations_at(release / "python" / "site-packages", 15)
+
+    assert update_module._release_rounds_schema_version(release) == 15
+
+
+def test_release_rounds_schema_version_supports_src_layout(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    _ship_migrations_at(release / "python" / "local" / "src", 9)
+
+    assert update_module._release_rounds_schema_version(release) == 9
+
+
+def test_release_rounds_schema_version_first_non_empty_layout_wins(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    _ship_migrations_at(release / "python" / "local", 14)
+    _ship_migrations_at(release / "python" / "site-packages", 99)
+
+    assert update_module._release_rounds_schema_version(release) == 14
+
+
+def _remove_candidate_migrations(paths: InstallerPaths) -> None:
+    import shutil
+
+    candidate = paths.release_dir("5.0.5")
+    for base in (
+        candidate / "python" / "local" / "src",
+        candidate / "python" / "local",
+        candidate / "python" / "site-packages",
+    ):
+        shutil.rmtree(
+            base / "ledgermind_local" / "persistence" / "rounds_migrations",
+            ignore_errors=True,
+        )
+
+
+def test_rollback_refuses_when_candidate_schema_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    _remove_candidate_migrations(paths)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="schema unknown"):
+        rollback(paths=paths)
+    with pytest.raises(ConfigurationError, match="schema unknown"):
+        rollback(paths=paths, dry_run=True)
+
+    assert events == []
+    assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
+    assert _rounds_marker(database) == "after-update"
+
+
+def test_rollback_refuses_unknown_candidate_even_with_snapshot_and_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    _remove_candidate_migrations(paths)
+    _keep_snapshot(paths, 14, "before-update")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="schema unknown"):
+        rollback(paths=paths, restore_database_snapshot=True)
+
+    assert events == []
+    assert _rounds_marker(database) == "after-update"
+
+
+def test_rollback_refuses_when_database_unreadable_without_snapshot_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    database.write_bytes(b"not sqlite")
+    _keep_snapshot(paths, 14, "before-update")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="--restore-database-snapshot"):
+        rollback(paths=paths)
+
+    assert events == []
+    assert database.read_bytes() == b"not sqlite"
+    assert paths.current_link.resolve() == paths.release_dir("5.0.6").resolve()
+
+
+def test_rollback_restores_snapshot_when_database_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    database.write_bytes(b"not sqlite")
+    _keep_snapshot(paths, 14, "before-update")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    assert rollback(paths=paths, dry_run=True)["database_snapshot_required"] is True
+    result = rollback(paths=paths, restore_database_snapshot=True)
+
+    assert events == ["stop"]
+    assert paths.current_link.resolve() == paths.release_dir("5.0.5").resolve()
+    assert _rounds_marker(database) == "before-update"
+    kept = Path(result["replaced_database_copy"]) / "rounds.db"
+    assert kept.read_bytes() == b"not sqlite"
+
+
+def test_rollback_refuses_when_database_unreadable_and_no_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    database.write_bytes(b"not sqlite")
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    with pytest.raises(ConfigurationError, match="schema cannot be read"):
+        rollback(paths=paths, restore_database_snapshot=True)
+
+    assert events == []
+    assert database.read_bytes() == b"not sqlite"
+
+
+def test_rollback_allowed_when_database_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, database = _schema_change_home(tmp_path, monkeypatch)
+    database.unlink(missing_ok=True)
+    events: list[str] = []
+    _record_stops(monkeypatch, events)
+
+    assert rollback(paths=paths, dry_run=True)["database_snapshot_required"] is False
+    result = rollback(paths=paths)
+
+    assert events == ["stop"]
+    assert paths.current_link.resolve() == paths.release_dir("5.0.5").resolve()
+    assert not database.exists()
     assert "replaced_database_copy" not in result
 
 

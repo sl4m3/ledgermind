@@ -140,6 +140,17 @@ def test_dry_run_update_and_rollback_do_not_acquire_lock(
             json.dumps({"release_version": version}),
             encoding="utf-8",
         )
+        # Fail-closed rollback needs a known candidate schema (no database here).
+        migrations = (
+            rel
+            / "python"
+            / "local"
+            / "ledgermind_local"
+            / "persistence"
+            / "rounds_migrations"
+        )
+        migrations.mkdir(parents=True, exist_ok=True)
+        (migrations / "0001_initial.sql").write_text("SELECT 1;", encoding="utf-8")
     paths.current_link.symlink_to(paths.release_dir("1.0.2"))
     monkeypatch.setattr(
         update_module,
