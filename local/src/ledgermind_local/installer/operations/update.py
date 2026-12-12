@@ -119,7 +119,7 @@ def _write_sqlite_copy(source: Path, destination: Path) -> None:
 
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.unlink(missing_ok=True)
-    reader = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+    reader = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
     try:
         writer = sqlite3.connect(destination)
         try:
