@@ -153,12 +153,17 @@ def _keep_rollback_snapshot(
 
 
 def _prune_rollback_snapshots(paths: InstallerPaths) -> None:
-    """Drop snapshots whose release is no longer kept under ``releases/``."""
+    """Drop snapshots whose release is no longer kept under ``releases/``.
+
+    ``replaced-*`` copies kept by a snapshot rollback are never pruned.
+    """
 
     root = paths.state_dir / _ROLLBACK_SNAPSHOTS
     if not root.is_dir():
         return
     for entry in root.iterdir():
+        if entry.name.startswith("replaced-"):
+            continue
         if entry.is_dir() and not paths.release_dir(entry.name).is_dir():
             shutil.rmtree(entry, ignore_errors=True)
 

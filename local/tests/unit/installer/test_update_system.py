@@ -1146,3 +1146,49 @@ def test_update_that_changes_the_schema_keeps_a_snapshot_for_rollback(
     snapshot = paths.state_dir / "rollback-snapshots" / "5.0.6"
     assert _rounds_marker(snapshot / "rounds.db") == "before-update"
     assert json.loads((snapshot / "snapshot.json").read_text())["schema_version"] == 14
+
+
+def test_replaced_database_copy_survives_snapshot_prune_on_next_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    paths = _installed_home(tmp_path, monkeypatch, config, releases=("5.0.6",))
+    _ship_rounds_migrations(paths.release_dir("5.0.6"), 14)
+    database = paths.memory_data_dir / "rounds.db"
+    _write_rounds_db(database, 14, "before-update")
+    # A rollback with --restore-database-snapshot keeps the newer database
+    # beside the snapshots as replaced-<version>-<time>; pruning must never
+    # delete it, while a snapshot whose release is gone is still dropped.
+    snapshots = paths.state_dir / "rollback-snapshots"
+    replaced = snapshots / "replaced-5.0.6-1700000000"
+    _write_rounds_db(replaced / "rounds.db", 15, "replaced-copy")
+    orphan = snapshots / "9.9.9"
+    _write_rounds_db(orphan / "rounds.db", 14, "orphaned-snapshot")
+    key = Ed25519PrivateKey.generate()
+    manifest = write_signed_manifest(
+        tmp_path / "offline", target_release(gpu_reranker=False), key
+    )
+    _record_stops(monkeypatch, [])
+
+    def install(**_kwargs: Any) -> dict[str, Any]:
+        release = paths.release_dir("5.0.7")
+        release.mkdir(parents=True)
+        _ship_rounds_migrations(release, 15)
+        paths.current_link.unlink()
+        paths.current_link.symlink_to(release)
+        _write_rounds_db(database, 15, "after-update")
+        return {"status": "passed", "release_version": "5.0.7"}
+
+    monkeypatch.setattr(update_module, "install", install)
+    monkeypatch.setattr(update_module, "doctor", lambda **_k: {"status": "passed"})
+
+    update(
+        config=config,
+        paths=paths,
+        manifest_path=manifest,
+        bundle=tmp_path / "offline" / "bundle",
+        public_key=raw_public_key(key),
+    )
+
+    assert _rounds_marker(replaced / "rounds.db") == "replaced-copy"
+    assert not orphan.exists()
