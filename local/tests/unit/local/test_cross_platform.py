@@ -536,7 +536,7 @@ def test_windows_junction_and_bin_copy_fallback_without_symlink_privilege(
     from ledgermind_local.installer.operations import common as common_ops
 
     paths = paths_mod.InstallerPaths(home_override=tmp_path / "home")
-    release = paths.release_dir("5.5.2")
+    release = paths.release_dir("5.5.3")
     bin_dir = release / "bin"
     bin_dir.mkdir(parents=True)
     exe = bin_dir / "ledgermind.exe"
