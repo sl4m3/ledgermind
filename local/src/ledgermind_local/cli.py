@@ -1000,7 +1000,13 @@ def _build_core_backup_service(
     try:
         service = CoreBackupService(
             gateway=gateway,
-            core_data_dir=paths.core_data_dir,
+            # Core runs with --database <knowledge.db>, so its exchange directory
+            # lives next to the configured knowledge database. The installer
+            # writes an absolute path under the memory data root, which is not
+            # paths.core_data_dir (<home>/../core).
+            core_data_dir=paths.resolve_knowledge_database_path(
+                config.knowledge_database_path
+            ).parent,
             rounds_database_path=paths.resolve_rounds_database_path(
                 config.rounds_database_path
             ),

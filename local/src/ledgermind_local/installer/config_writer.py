@@ -23,6 +23,10 @@ from ledgermind_local.config import (
 )
 from ledgermind_local.config import RerankerConfig as LocalRerankerConfig
 
+from ..core_gateway.contracts import (
+    ROUND_SEMANTIC_OUTPUT_BUDGET_ENV,
+    parse_output_budget,
+)
 from ..model_defaults import load_model_defaults
 from ..platform import IS_WINDOWS, executable_name, set_private_file_mode
 from .models import InstallerConfig
@@ -44,6 +48,8 @@ from .secret_refs import (
 )
 from .secrets.base import SecretBackend
 from .secrets.file_store import FileSecretStore
+
+GENERATION_SLOTS = frozenset({"operational", "object_resolution", "background"})
 
 LOCAL_MODEL_SERVICE_ENDPOINT = "http://127.0.0.1:8767"
 LOCAL_RERANKER_ENDPOINT = f"{LOCAL_MODEL_SERVICE_ENDPOINT}/rerank"
@@ -627,14 +633,23 @@ def write_local_profiles(
         max_input = (
             config.advanced.generation_max_input or DEFAULT_GENERATION_MAX_INPUT_TOKENS
         )
+        # Core sends Round Semantic requests with this budget (and doubles it
+        # up to the same ceiling on length truncation).  A generation profile
+        # below it rejects every such request as output_budget_exceeded, so
+        # the generation ceilings must cover an explicit override.
+        round_semantic_budget = (
+            parse_output_budget(os.environ.get(ROUND_SEMANTIC_OUTPUT_BUDGET_ENV)) or 0
+        )
         profile_ids: list[str] = []
         for profile in build_runtime_profiles(config):
             # Each built-in slot declares the largest request Core may send to
             # it.  Keep an explicit user ceiling when it is larger, but never
             # materialize a profile that rejects a built-in contract locally.
-            required_output = int(profile.get("max_output_tokens", 2_048))
+            required_output = int(profile["max_output_tokens"])
             configured_output = config.advanced.generation_max_output or 0
             max_output = max(required_output, configured_output)
+            if profile.get("slot") in GENERATION_SLOTS:
+                max_output = max(max_output, round_semantic_budget)
             materialized = InferenceProfile(
                 profile_id=str(profile["profile_id"]),
                 decision_backend=profile.get("decision_backend"),

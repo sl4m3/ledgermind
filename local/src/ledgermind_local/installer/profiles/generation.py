@@ -8,6 +8,11 @@ from ..models import GenerationConfig
 from ..provider_profiles import generation_provider_profile, reasoning_extra_body_for
 from ..secret_refs import GENERATION_SECRET_REF
 
+# Every generation slot gets the same explicit ceiling.  A slot without one
+# would otherwise be materialized with a silent, much smaller limit and fail
+# any larger Core request with a non-retryable output-budget error.
+GENERATION_MAX_OUTPUT_TOKENS = 16_384
+
 
 def build_generation_profiles(
     config: GenerationConfig,
@@ -20,11 +25,14 @@ def build_generation_profiles(
         reasoning_effort=config.reasoning_effort,
     )
     if config.route:
-        routes = [config.route, *config.fallback_routes]
+        # Every generation task runs the memory_write pipeline, whose
+        # transport accepts exactly one route with fallbacks disabled.  A
+        # fallback route here makes every task fail with a configuration
+        # error, so legacy ``fallback_routes`` are deliberately not applied.
         extra_body["provider"] = {
-            "order": routes,
-            "only": routes,
-            "allow_fallbacks": bool(config.fallback_routes),
+            "order": [config.route],
+            "only": [config.route],
+            "allow_fallbacks": False,
             "require_parameters": True,
         }
     common = {
@@ -42,22 +50,24 @@ def build_generation_profiles(
             "profile_id": "generation-operational",
             "slot": "operational",
             "model": config.model,
-            "max_output_tokens": 16_384,
+            "max_output_tokens": GENERATION_MAX_OUTPUT_TOKENS,
             **common,
         },
         {
             "profile_id": "generation-object-resolution",
             "slot": "object_resolution",
             "model": config.model,
+            "max_output_tokens": GENERATION_MAX_OUTPUT_TOKENS,
             **common,
         },
         {
             "profile_id": "generation-background",
             "slot": "background",
             "model": config.model,
+            "max_output_tokens": GENERATION_MAX_OUTPUT_TOKENS,
             **common,
         },
     )
 
 
-__all__ = ["build_generation_profiles"]
+__all__ = ["GENERATION_MAX_OUTPUT_TOKENS", "build_generation_profiles"]

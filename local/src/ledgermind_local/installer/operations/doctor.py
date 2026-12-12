@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from ledgermind_local.config import LocalConfig
+from ledgermind_local.core_gateway.contracts import (
+    ROUND_SEMANTIC_OUTPUT_BUDGET_ENV,
+    parse_output_budget,
+)
 from ledgermind_local.platform import IS_WINDOWS, executable_name, is_dir_link
 from ledgermind_local.runtime.supervisor import RuntimeSupervisor
 
@@ -226,9 +230,10 @@ def doctor(
                         sqlite3.connect(f"file:{rounds_db}?mode=ro", uri=True)
                     ) as conn:
                         profiles = {
-                            str(row[0])
+                            str(row[0]): int(row[1])
                             for row in conn.execute(
-                                "SELECT profile_id FROM inference_profiles"
+                                "SELECT profile_id, max_output_tokens "
+                                "FROM inference_profiles"
                             ).fetchall()
                         }
                         bindings = {
@@ -261,6 +266,35 @@ def doctor(
                             + ", ".join(missing_slots)
                         )
                     report["configuration"]["profile_slots"] = "passed"
+                    budget = parse_output_budget(
+                        os.environ.get(ROUND_SEMANTIC_OUTPUT_BUDGET_ENV)
+                    )
+                    if budget is not None:
+                        # Core requests Round Semantic output with this budget;
+                        # a generation profile below it fails every round.
+                        too_small = sorted(
+                            f"{space}:{slot}:{bindings[(space, slot)]}"
+                            f"({profiles[bindings[(space, slot)]]}<{budget})"
+                            for space in spaces
+                            for slot in ("operational", "object_resolution", "background")
+                            if (space, slot) in bindings
+                            and bindings[(space, slot)] in profiles
+                            and profiles[bindings[(space, slot)]] < budget
+                        )
+                        if too_small:
+                            report["status"] = "failed"
+                            report["configuration"]["round_semantic_budget"] = {
+                                "status": "failed",
+                                "error": (
+                                    f"{ROUND_SEMANTIC_OUTPUT_BUDGET_ENV}={budget} exceeds "
+                                    "generation profile max_output_tokens: "
+                                    + ", ".join(too_small)
+                                    + "; run `ledgermind configure` with this variable "
+                                    "set, or set advanced.generation_max_output"
+                                ),
+                            }
+                        else:
+                            report["configuration"]["round_semantic_budget"] = "passed"
                 except Exception as exc:  # noqa: BLE001
                     report["status"] = "failed"
                     report["configuration"]["profile_slots"] = {

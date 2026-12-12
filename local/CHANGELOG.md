@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The installer no longer gives the object resolution and background generation slots a 2048-token output limit. All three generation slots now get 16384, and a larger `LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET` raises them to match. `ledgermind doctor` reports a budget that the configured generation profiles cannot fit.
+- OpenRouter generation profiles always pin one provider without fallback routes, which memory writes require. The wizard no longer offers fallback routes.
+- A prompt or answer longer than 200,000 characters is split into several parts instead of being rejected, and a round that is still too large for the delivery queue keeps the beginning and end of its longest messages. One such round no longer holds back every later round.
+- `ledgermind-local backup create` and `backup restore` use the Core data directory of the installed configuration.
+- `ledgermind rollback` refuses a release that cannot open the current memory database instead of leaving Local unable to start, and `--restore-database-snapshot` restores the memory database kept from before the update.
+
 ## 5.5.2 - 2026-12-11
 
 ### Fixed

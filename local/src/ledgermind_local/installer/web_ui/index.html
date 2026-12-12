@@ -388,7 +388,8 @@
               <select id="or-route-select" class="hidden"></select>
               <input type="text" id="or-route-manual" placeholder="e.g. provider-a/fp8">
             </div>
-            <div class="field">
+            <div class="field hidden" aria-hidden="true">
+              <!-- memory_write accepts exactly one no-fallback route; kept hidden for markup compatibility. -->
               <label class="lbl" for="or-fallback-manual">Optional fallback route (max 1)</label>
               <select id="or-fallback-select" class="hidden"></select>
               <input type="text" id="or-fallback-manual" placeholder="Leave empty for primary only">
@@ -904,7 +905,8 @@
         const fb = (!fsel.classList.contains("hidden") && fsel.value && fsel.value !== "__manual__")
           ? fsel.value.trim()
           : fman.value.trim();
-        if (fb) fallbackRoutes = [fb];
+        // memory_write accepts exactly one no-fallback route.
+        void fb;
       }
 
       const embMode = radioValue("emb_mode");

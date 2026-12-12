@@ -289,9 +289,7 @@ def test_terminal_wizard_uses_reference_openrouter_configuration(
             "",  # OpenRouter
             "",  # reference generation model
             "",  # choose discovered routes
-            "2",  # primary + fallback
-            "",  # Baidu primary
-            "",  # DeepInfra fallback
+            "",  # Baidu (single no-fallback route)
             "",  # API embeddings
             "",  # same API base
             "",  # reuse token
@@ -333,7 +331,8 @@ def test_terminal_wizard_uses_reference_openrouter_configuration(
     assert config.semantic_language == "en"
     assert config.generation.endpoint == "https://openrouter.ai/api/v1"
     assert config.generation.route == "provider-a/fp8"
-    assert config.generation.fallback_routes == ("provider-b/fp8",)
+    # memory_write accepts exactly one no-fallback route.
+    assert config.generation.fallback_routes == ()
     assert config.runtime.residency_mode == "session"
     assert config.runtime.session_safety_ttl_seconds == 3_600.0
     assert config.generation.model == wizard.REFERENCE_GENERATION_MODEL
@@ -349,7 +348,7 @@ def test_terminal_wizard_uses_reference_openrouter_configuration(
     assert "REVIEW" in output.getvalue()
     assert "Token accepted:" in output.getvalue()
     assert "secret" not in output.getvalue()
-    assert "provider-a/fp8 → provider-b/fp8 (restricted)" in output.getvalue()
+    assert "provider-a/fp8 (restricted, no fallback)" in output.getvalue()
 
 
 def test_terminal_wizard_prefills_openrouter_reranker_defaults(
@@ -374,8 +373,7 @@ def test_terminal_wizard_prefills_openrouter_reranker_defaults(
             "",  # OpenRouter
             "",  # reference generation model
             "",  # choose discovered routes
-            "1",  # primary route only
-            "",  # Baidu primary
+            "",  # Baidu (single no-fallback route)
             "",  # API embeddings
             "",  # same API base
             "",  # reuse token
@@ -1254,6 +1252,24 @@ def test_doctor_validates_local_config_and_profile_slots(
         ok_report["configuration"]["core_config"]["resolution_decision_slot"]
         == "resolution-decision"
     )
+    assert "round_semantic_budget" not in ok_report["configuration"]
+
+    # A budget override above the materialized generation ceiling would fail
+    # every Round Semantic request; doctor reports it instead of passing.
+    monkeypatch.setenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", "32000")
+    budget_report = doctor_module.doctor(
+        paths=paths, full_smoke=False, probe_providers=False, verify_integrations=False
+    )
+    assert budget_report["status"] == "failed"
+    budget_check = budget_report["configuration"]["round_semantic_budget"]
+    assert budget_check["status"] == "failed"
+    assert "generation-operational(16384<32000)" in budget_check["error"]
+    monkeypatch.setenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", "16384")
+    within_report = doctor_module.doctor(
+        paths=paths, full_smoke=False, probe_providers=False, verify_integrations=False
+    )
+    assert within_report["configuration"]["round_semantic_budget"] == "passed"
+    monkeypatch.delenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET")
 
     (paths.data_dir / "local" / "config.json").unlink()
     missing_report = doctor_module.doctor(

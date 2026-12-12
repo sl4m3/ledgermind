@@ -96,10 +96,11 @@ def test_openrouter_generation_probe_disables_reasoning() -> None:
     assert seen["reasoning"] == {"effort": "none", "exclude": True}
     assert seen_headers["http-referer"] == "https://ledgermind.org"
     assert seen_headers["x-title"] == "LedgerMind"
+    # The probe checks the single no-fallback route that memory_write uses.
     assert seen["provider"] == {
-        "order": ["provider-a/fp8", "provider-b/fp8"],
-        "only": ["provider-a/fp8", "provider-b/fp8"],
-        "allow_fallbacks": True,
+        "order": ["provider-a/fp8"],
+        "only": ["provider-a/fp8"],
+        "allow_fallbacks": False,
         "require_parameters": True,
     }
 

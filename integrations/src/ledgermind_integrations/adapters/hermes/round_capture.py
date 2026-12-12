@@ -85,13 +85,50 @@ def _is_canonical_content_part(value: object) -> bool:
     return False
 
 
+# Protocol limits for one RawRound event: each text part holds at most
+# MAX_TEXT_PART_CHARS characters and an event holds at most MAX_CONTENT_PARTS
+# parts.  A longer message is split instead of failing validation, which would
+# otherwise leave the whole turn undeliverable forever.
+MAX_TEXT_PART_CHARS = 200_000
+MAX_CONTENT_PARTS = 256
+
+
+def _split_text(text: str) -> list[dict[str, Any]]:
+    if len(text) <= MAX_TEXT_PART_CHARS:
+        return [{"type": "text", "text": text}]
+    return [
+        {"type": "text", "text": text[start : start + MAX_TEXT_PART_CHARS]}
+        for start in range(0, len(text), MAX_TEXT_PART_CHARS)
+    ]
+
+
+def _bounded_parts(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    split: list[dict[str, Any]] = []
+    for part in parts:
+        text = part.get("text")
+        if part.get("type") == "text" and isinstance(text, str):
+            split.extend(_split_text(text))
+        else:
+            split.append(part)
+    if len(split) <= MAX_CONTENT_PARTS:
+        return split
+    omitted = len(split) - (MAX_CONTENT_PARTS - 1)
+    return [
+        *split[: MAX_CONTENT_PARTS - 1],
+        {
+            "type": "text",
+            "text": f"[LedgerMind omitted {omitted} content parts over the event limit]",
+        },
+    ]
+
+
 def _content(value: object) -> list[dict[str, Any]]:
     if value is None:
         return []
     if isinstance(value, str):
-        return [{"type": "text", "text": value}]
+        return _bounded_parts([{"type": "text", "text": value}])
     if isinstance(value, list) and all(_is_canonical_content_part(item) for item in value):
-        return [dict(item) for item in value]
+        return _bounded_parts([dict(item) for item in value])
     return [{"type": "json", "data": value}]
 
 
