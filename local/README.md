@@ -136,7 +136,10 @@ The generation profiles must accept the budget the Core requests. Every
 generation slot (`operational`, `object_resolution`, `background`) is
 materialized with `max_output_tokens = 16384`. When this variable is set
 while `ledgermind install`, `configure`, `repair` or `update` writes the
-profiles, the generation slots are raised to the budget. If you set or raise
+profiles, the generation slots are raised to the budget. An
+`advanced.generation_max_output` below the required ceiling is likewise not
+applied as configured: the materialized value is raised to the required
+ceiling (16384, or the round-semantic budget when it is higher). If you set or raise
 the variable later, run `ledgermind configure` again (or set
 `advanced.generation_max_output` to at least the budget); otherwise every Round
 Semantic request fails as `output_budget_exceeded`. `ledgermind doctor` reports

@@ -30,8 +30,12 @@ from ledgermind_local.installer.config_writer import (
     write_local_profiles,
 )
 from ledgermind_local.installer.embeddings.service import EmbeddingService
-from ledgermind_local.installer.errors import SignatureVerificationError
+from ledgermind_local.installer.errors import (
+    ConfigurationError,
+    SignatureVerificationError,
+)
 from ledgermind_local.installer.models import (
+    AdvancedConfig,
     EmbeddingApiConfig,
     EmbeddingConfig,
     GenerationConfig,
@@ -361,6 +365,87 @@ def test_invalid_round_semantic_budget_override_keeps_slot_ceilings(
         connection.close()
 
     assert operational.max_output_tokens == 16_384
+
+
+def test_missing_profile_ceiling_raises_named_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.installer import config_writer
+
+    original = config_writer.build_runtime_profiles
+
+    def without_ceiling(cfg):
+        profiles = [dict(profile) for profile in original(cfg)]
+        profiles[0].pop("max_output_tokens")
+        return profiles
+
+    monkeypatch.setattr(config_writer, "build_runtime_profiles", without_ceiling)
+
+    with pytest.raises(ConfigurationError, match="max_output_tokens") as exc_info:
+        write_local_profiles(_config(), InstallerPaths(home_override=tmp_path))
+
+    assert "generation-operational" in str(exc_info.value)
+    assert exc_info.value.error_code == "configuration_invalid"
+
+
+def test_generation_max_output_above_ceiling_is_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.inference.profile_store import InferenceProfileStore
+    from ledgermind_local.persistence import open_sqlite_connection
+
+    monkeypatch.delenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", raising=False)
+    paths = InstallerPaths(home_override=tmp_path)
+    config = _config().model_copy(
+        update={"advanced": AdvancedConfig(generation_max_output=32_768)}
+    )
+    result = write_local_profiles(config, paths)
+    connection = open_sqlite_connection(result["database"])
+    try:
+        store = InferenceProfileStore(connection)
+        by_id = {
+            profile_id: store.get(profile_id)
+            for profile_id in (
+                "generation-operational",
+                "generation-object-resolution",
+                "generation-background",
+            )
+        }
+    finally:
+        connection.close()
+
+    assert {profile.max_output_tokens for profile in by_id.values()} == {32_768}
+
+
+def test_generation_max_output_below_ceiling_is_raised_to_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ledgermind_local.inference.profile_store import InferenceProfileStore
+    from ledgermind_local.persistence import open_sqlite_connection
+
+    monkeypatch.delenv("LEDGERMIND_ROUND_SEMANTIC_OUTPUT_BUDGET", raising=False)
+    paths = InstallerPaths(home_override=tmp_path)
+    config = _config().model_copy(
+        update={"advanced": AdvancedConfig(generation_max_output=4_096)}
+    )
+    result = write_local_profiles(config, paths)
+    connection = open_sqlite_connection(result["database"])
+    try:
+        store = InferenceProfileStore(connection)
+        by_id = {
+            profile_id: store.get(profile_id)
+            for profile_id in (
+                "generation-operational",
+                "generation-object-resolution",
+                "generation-background",
+            )
+        }
+    finally:
+        connection.close()
+
+    # A user ceiling below the required generation ceiling is raised to it
+    # instead of materializing profiles that reject built-in requests.
+    assert {profile.max_output_tokens for profile in by_id.values()} == {16_384}
 
 
 def test_connecting_agent_binds_only_missing_slots_without_rewriting_profiles(
