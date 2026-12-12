@@ -4210,3 +4210,93 @@ def test_copilot_agentstop_and_stop_dialects_with_dedup(tmp_path: Path, monkeypa
     assert client.submitted[-1]["round"]["events"][-1]["content"] == [
         {"type": "text", "text": "Done copilot."}
     ]
+
+
+def test_prompt_over_text_part_limit_is_split_not_lost(tmp_path: Path, monkeypatch) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    config = _config(tmp_path)
+    prompt = "".join(chr(ord("a") + index % 26) for index in range(450_000))
+
+    handle_hook(config, "UserPromptSubmit", {"session_id": "s-long", "prompt": prompt})
+    handle_hook(config, "Stop", {"session_id": "s-long", "last_assistant_message": "done"})
+
+    # A message longer than one protocol text part (200,000 characters) is
+    # split into several parts instead of making the whole round invalid.
+    assert len(client.submitted) == 1
+    user = client.submitted[0]["round"]["events"][0]
+    assert [len(part["text"]) for part in user["content"]] == [200_000, 200_000, 50_000]
+    assert "".join(part["text"] for part in user["content"]) == prompt
+    assert bridge_module.pending_captures(config) == []
+
+
+def test_message_over_payload_limit_keeps_turn_with_head_and_tail(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _Client()
+    monkeypatch.setattr(bridge_module, "_client", lambda _config: client)
+    config = replace(_config(tmp_path), max_round_payload_bytes=600_000)
+    prompt = "HEAD" + "x" * 1_000_000 + "TAIL"
+
+    handle_hook(config, "UserPromptSubmit", {"session_id": "s-paste", "prompt": prompt})
+    handle_hook(config, "Stop", {"session_id": "s-paste", "last_assistant_message": "done"})
+
+    # Tool compaction cannot shrink a pasted log; the message keeps its head,
+    # tail and a digest of the original instead of blocking the capture.
+    assert len(client.submitted) == 1
+    user = client.submitted[0]["round"]["events"][0]
+    text = "".join(part["text"] for part in user["content"])
+    assert text.startswith("HEAD") and text.endswith("TAIL")
+    assert "LedgerMind omitted" in text
+    assert hashlib.sha256(prompt.encode()).hexdigest() in text
+    assert len(text) < 100_000
+    assert bridge_module.pending_captures(config) == []
+
+
+def test_capture_over_payload_limit_does_not_block_later_captures(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = replace(
+        _config(tmp_path), config_file="test-config", max_round_payload_bytes=600_000
+    )
+    monkeypatch.setattr(bridge_module, "_launch_delivery_drain", lambda _: None)
+    real_enqueue = bridge_module._enqueue_capture_snapshot
+
+    def enqueue(config_arg, session_id, state):
+        if state.get("round_id") == "never-fits":
+            raise bridge_module.SpoolFullError("payload byte limit exceeded")
+        return real_enqueue(config_arg, session_id, state)
+
+    def state(round_id: str) -> dict[str, Any]:
+        return {
+            "round_id": round_id,
+            "started_at": bridge_module._now(),
+            "events": [
+                {"kind": "message", "role": "user", "content": round_id},
+                {"kind": "message", "role": "assistant", "content": "ok", "final": True},
+            ],
+        }
+
+    # Durable completed captures waiting for promotion.
+    for round_id in ("never-fits", "fits-a", "fits-b"):
+        bridge_module.persist_capture(
+            config, f"s-{round_id}", state(round_id), bridge_module._now()
+        )
+    assert len(bridge_module.pending_captures(config)) == 3
+    monkeypatch.setattr(bridge_module, "_enqueue_capture_snapshot", enqueue)
+    real_pending = bridge_module.pending_captures
+
+    def pending_oversized_first(config_arg):
+        paths = real_pending(config_arg)
+        return sorted(paths, key=lambda path: "never-fits" not in path.read_text())
+
+    # Put the oversized capture first, as a file name that sorts first would.
+    monkeypatch.setattr(bridge_module, "pending_captures", pending_oversized_first)
+    bridge_module._promote_completed_captures(config)
+    monkeypatch.setattr(bridge_module, "pending_captures", real_pending)
+
+    remaining = [
+        json.loads(path.read_text(encoding="utf-8"))["state"]["round_id"]
+        for path in bridge_module.pending_captures(config)
+    ]
+    assert remaining == ["never-fits"]

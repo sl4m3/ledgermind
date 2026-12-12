@@ -803,6 +803,68 @@ def _compact_tool_events(
     return compacted
 
 
+def _message_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and content and all(
+        isinstance(part, Mapping)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        return "".join(str(part["text"]) for part in content)
+    return None
+
+
+def _omitted_message_text(text: str, *, keep_head: int, keep_tail: int) -> str:
+    encoded = text.encode("utf-8")
+    omitted = len(text) - keep_head - keep_tail
+    marker = (
+        f"\n[LedgerMind omitted {omitted} characters to fit the raw round payload "
+        f"budget; original_bytes={len(encoded)} "
+        f"sha256={hashlib.sha256(encoded).hexdigest()}]\n"
+    )
+    return text[:keep_head] + marker + (text[-keep_tail:] if keep_tail else "")
+
+
+def _compact_message_events(
+    events: list[object],
+    *,
+    max_encoded_bytes: int,
+    keep_head: int = 60_000,
+    keep_tail: int = 20_000,
+) -> list[object]:
+    """Shorten the largest message texts when tool compaction is not enough.
+
+    A pasted log or file can make a single user or assistant message larger
+    than the spool payload limit.  Keeping the head and tail (with a digest of
+    the original) preserves the turn instead of retrying it forever.
+    """
+
+    compacted = json.loads(json.dumps(events, ensure_ascii=False))
+    if not isinstance(compacted, list):
+        return list(events)
+    current_size = sum(len(_encoded_bytes(event)) for event in compacted)
+    candidates: list[tuple[int, int]] = []
+    for index, event in enumerate(compacted):
+        if not isinstance(event, dict) or event.get("kind") != "message":
+            continue
+        text = _message_text(event.get("content"))
+        if text is not None and len(text) > keep_head + keep_tail:
+            candidates.append((len(_encoded_bytes(event["content"])), index))
+    for old_size, index in sorted(candidates, reverse=True):
+        if current_size <= max_encoded_bytes:
+            break
+        event = compacted[index]
+        text = _message_text(event["content"])
+        assert text is not None
+        event["content"] = _omitted_message_text(
+            text, keep_head=keep_head, keep_tail=keep_tail
+        )
+        current_size += len(_encoded_bytes(event["content"])) - old_size
+    return compacted
+
+
 def _enqueue_capture_snapshot(
     config: LifecycleConfig, session_id: str, state: dict[str, Any]
 ) -> str | None:
@@ -848,10 +910,8 @@ def _enqueue_capture_snapshot(
             else None,
         )
 
-    candidate_events = _compact_tool_events(
-        events,
-        max_encoded_bytes=max(spool.max_payload_bytes - 256_000, 1),
-    )
+    event_budget = max(spool.max_payload_bytes - 256_000, 1)
+    candidate_events = _compact_tool_events(events, max_encoded_bytes=event_budget)
     raw_round = build(candidate_events)
     try:
         spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
@@ -860,7 +920,18 @@ def _enqueue_capture_snapshot(
             raise
         compacted = _compact_tool_events(events, max_encoded_bytes=1)
         raw_round = build(compacted)
-        spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
+        try:
+            spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
+        except SpoolFullError as retry_exc:
+            if str(retry_exc) != "payload byte limit exceeded":
+                raise
+            # Tool payloads are already omitted: the messages themselves are
+            # larger than the payload limit (for example a pasted log).
+            compacted = _compact_message_events(
+                compacted, max_encoded_bytes=event_budget
+            )
+            raw_round = build(compacted)
+            spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
     state.clear()
     return str(raw_round["idempotency_key"])
 
@@ -916,7 +987,12 @@ def _promote_completed_captures(config: LifecycleConfig) -> None:
             if digest is None:
                 raise ValueError("completed capture contains no usable round")
             record_capture_receipt(config, capture["session_id"], capture["state"], digest)
-        except SpoolFullError:
+        except SpoolFullError as exc:
+            if str(exc) == "payload byte limit exceeded":
+                # This capture can never fit; queue capacity is not the issue,
+                # so it must not block every capture that sorts after it.
+                _spool(config).note_delivery_failure(type(exc).__name__)
+                continue
             break  # Free transport capacity before promoting another capture.
         except (RawRoundValidationError, ValueError, KeyError, TypeError) as exc:
             _spool(config).note_delivery_failure(type(exc).__name__)
