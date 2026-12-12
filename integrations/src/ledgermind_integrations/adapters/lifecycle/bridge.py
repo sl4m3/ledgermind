@@ -839,11 +839,64 @@ def _compact_message_events(
     A pasted log or file can make a single user or assistant message larger
     than the spool payload limit.  Keeping the head and tail (with a digest of
     the original) preserves the turn instead of retrying it forever.
+
+    Stage S1 (below) is the original character-based pass and is preserved
+    bit-for-bit for rounds that fit after it.  When S1 is not enough (byte
+    budgets with multibyte text, many messages at or below the S1 threshold,
+    or mixed-content parts that ``_message_text`` cannot glue), S2 cuts every
+    text segment proportionally in bytes, always re-deriving the marker from
+    the segment's original text so markers never nest, and S3 is the
+    marker-only floor.
     """
 
     compacted = json.loads(json.dumps(events, ensure_ascii=False))
     if not isinstance(compacted, list):
         return list(events)
+
+    # Collect segments from the originals before S1 mutates anything.  A text
+    # segment is (event_index, part_index, original_text); part_index is None
+    # for string content.  Everything else in a message event is a non-text
+    # segment, only used by the S3 floor.
+    text_segments: list[dict[str, Any]] = []
+    non_text_segments: list[dict[str, Any]] = []
+    original_list_contents: dict[int, Any] = {}
+    for index, event in enumerate(compacted):
+        if not isinstance(event, dict) or event.get("kind") != "message":
+            continue
+        content = event.get("content")
+        if isinstance(content, str):
+            if content:
+                text_segments.append(
+                    {"event_index": index, "part_index": None, "original": content}
+                )
+        elif isinstance(content, list):
+            original_list_contents[index] = json.loads(json.dumps(content, ensure_ascii=False))
+            for part_index, part in enumerate(content):
+                if (
+                    isinstance(part, Mapping)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                    and part["text"]
+                ):
+                    text_segments.append(
+                        {
+                            "event_index": index,
+                            "part_index": part_index,
+                            "original": part["text"],
+                        }
+                    )
+                elif not (
+                    isinstance(part, Mapping)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    non_text_segments.append(
+                        {"event_index": index, "part_index": part_index, "whole": False}
+                    )
+                # Empty text parts need no segment: they cannot shrink.
+        else:
+            non_text_segments.append({"event_index": index, "part_index": None, "whole": True})
+    # --- S1: unchanged from the original implementation ---------------------
     current_size = sum(len(_encoded_bytes(event)) for event in compacted)
     candidates: list[tuple[int, int]] = []
     for index, event in enumerate(compacted):
@@ -858,10 +911,240 @@ def _compact_message_events(
         event = compacted[index]
         text = _message_text(event["content"])
         assert text is not None
-        event["content"] = _omitted_message_text(
-            text, keep_head=keep_head, keep_tail=keep_tail
-        )
+        event["content"] = _omitted_message_text(text, keep_head=keep_head, keep_tail=keep_tail)
         current_size += len(_encoded_bytes(event["content"])) - old_size
+    if current_size <= max_encoded_bytes:
+        return compacted
+
+    for segment in text_segments:
+        original: str = segment["original"]
+        encoded = original.encode("utf-8")
+        # Segment sizes below are measured in the same JSON encoding as the
+        # byte budget (_encoded_bytes), so characters that JSON must escape
+        # (quotes, backslashes, control characters) count at their encoded
+        # width; for plain and CJK text this matches the UTF-8 lengths.
+        segment["bytes_per_char"] = len(_encoded_bytes(original)) / len(original)
+        segment["sha256"] = hashlib.sha256(encoded).hexdigest()
+        segment["marker_bytes"] = len(
+            _encoded_bytes(_omitted_message_text(original, keep_head=0, keep_tail=0))
+        )
+        segment["current_keep"] = len(original)
+
+    # --- helpers for S2/S3 ---------------------------------------------------
+    def _encoded_total() -> int:
+        return sum(len(_encoded_bytes(event)) for event in compacted)
+
+    glued_cache: dict[int, dict[int, str] | None] = {}
+
+    def _glued_segment_texts(event_index: int) -> dict[int, str] | None:
+        """Per-part after-S1 texts for an all-text list S1 glued into a string.
+
+        The glued string is head+marker+tail of the concatenation; each
+        original part keeps its head/tail slices, re-wrapped in a marker
+        derived from that part's original so provenance survives restoring
+        the list form.
+        """
+
+        if event_index in glued_cache:
+            return glued_cache[event_index]
+        result: dict[int, str] | None = None
+        original_content = original_list_contents.get(event_index)
+        if (
+            isinstance(original_content, list)
+            and original_content
+            and all(
+                isinstance(part, Mapping)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                for part in original_content
+            )
+        ):
+            part_texts = [str(part["text"]) for part in original_content]
+            joined = "".join(part_texts)
+            result = {}
+            offset = 0
+            tail_start = len(joined) - keep_tail if keep_tail else len(joined)
+            for part_index, part_text in enumerate(part_texts):
+                start = offset
+                end = offset + len(part_text)
+                offset = end
+                head_piece = joined[start : min(end, keep_head)] if start < keep_head else ""
+                tail_piece = joined[max(start, tail_start) : end] if end > tail_start else ""
+                if head_piece + tail_piece == part_text:
+                    result[part_index] = part_text
+                else:
+                    result[part_index] = _omitted_message_text(
+                        part_text,
+                        keep_head=len(head_piece),
+                        keep_tail=len(tail_piece),
+                    )
+        glued_cache[event_index] = result
+        return result
+
+    def _live_text(segment: dict[str, Any]) -> str:
+        event = compacted[segment["event_index"]]
+        content = event.get("content") if isinstance(event, dict) else None
+        part_index = segment["part_index"]
+        if part_index is None:
+            return content if isinstance(content, str) else segment["original"]
+        if isinstance(content, list) and part_index < len(content):
+            part = content[part_index]
+            if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                return str(part["text"])
+            return segment["original"]
+        if isinstance(content, str):
+            glued = _glued_segment_texts(segment["event_index"])
+            if glued is not None and part_index in glued:
+                return glued[part_index]
+        return segment["original"]
+
+    def _apply_text(segment: dict[str, Any], new_text: str) -> None:
+        event = compacted[segment["event_index"]]
+        assert isinstance(event, dict)
+        part_index = segment["part_index"]
+        if part_index is None:
+            event["content"] = new_text
+            return
+        content = event.get("content")
+        if not isinstance(content, list):
+            # S1 glued this all-text list into a string; restore the list
+            # form with each part at its after-S1 representation.
+            content = json.loads(
+                json.dumps(original_list_contents[segment["event_index"]], ensure_ascii=False)
+            )
+            glued = _glued_segment_texts(segment["event_index"])
+            if glued is not None and isinstance(content, list):
+                for glued_index, glued_text in glued.items():
+                    if glued_index < len(content) and isinstance(content[glued_index], dict):
+                        content[glued_index]["text"] = glued_text
+            event["content"] = content
+        if isinstance(content, list) and part_index < len(content):
+            part = content[part_index]
+            if isinstance(part, dict):
+                part["text"] = new_text
+
+    # Sync each segment's kept-character count with what S1 left behind: for
+    # a truncated segment the marker (carrying the original's sha256) splits
+    # the live text into the kept head and tail; untouched segments keep all
+    # of their characters.
+    for segment in text_segments:
+        live = _live_text(segment)
+        needle = f"sha256={segment['sha256']}]"
+        marker_at = live.find(needle)
+        if marker_at >= 0:
+            omitted_at = live.rfind("[LedgerMind omitted ", 0, marker_at)
+            if omitted_at >= 0:
+                head_len = (
+                    omitted_at - 1
+                    if omitted_at > 0 and live[omitted_at - 1] == "\n"
+                    else omitted_at
+                )
+                tail_at = marker_at + len(needle) + 1
+                if tail_at < len(live) and live[tail_at - 1] != "\n":
+                    tail_at -= 1
+                if tail_at <= len(live):
+                    segment["current_keep"] = head_len + max(0, len(live) - tail_at)
+
+    # --- S2: proportional byte-fit from the originals (at most 8 passes) -----
+    for _pass in range(8):
+        size = _encoded_total()
+        if size <= max_encoded_bytes:
+            return compacted
+        excess = size - max_encoded_bytes
+        participants: list[tuple[dict[str, Any], str, int, int, float]] = []
+        reducible = 0
+        for segment in text_segments:
+            live = _live_text(segment)
+            current_bytes = len(_encoded_bytes(live))
+            current_keep = int(segment["current_keep"])
+            if current_bytes > segment["marker_bytes"] and current_keep > 0:
+                # Estimate bytes per kept character from the portion that
+                # survives today (the original average for untouched
+                # segments); the exact size is re-verified every pass.
+                kept_bpc = (current_bytes - segment["marker_bytes"]) / current_keep
+                if kept_bpc <= 0:
+                    kept_bpc = segment["bytes_per_char"]
+                participants.append((segment, live, current_bytes, current_keep, kept_bpc))
+                reducible += current_bytes - segment["marker_bytes"]
+        if reducible <= 0:
+            break
+        changed = False
+        for segment, live, current_bytes, current_keep, kept_bpc in participants:
+            marker_bytes = segment["marker_bytes"]
+            share_cut = excess * (current_bytes - marker_bytes) / reducible
+            target_bytes = current_bytes - share_cut
+            if target_bytes <= marker_bytes:
+                keep_chars = 0
+            else:
+                # The applied text is kept characters plus a fresh marker,
+                # so the marker bytes come off the target before converting
+                # the remainder back to characters.
+                keep_chars = int((target_bytes - marker_bytes) / kept_bpc)
+                if keep_chars >= current_keep:
+                    keep_chars = max(0, current_keep - (int(share_cut / kept_bpc) + 1))
+            original: str = segment["original"]
+            if keep_chars >= current_keep or keep_chars >= len(original):
+                continue
+            head = (keep_chars * 3 + 3) // 4  # ceil(keep_chars * 3/4)
+            tail = keep_chars - head
+            new_text = _omitted_message_text(original, keep_head=head, keep_tail=tail)
+            new_bytes = len(_encoded_bytes(new_text))
+            if new_bytes >= current_bytes:
+                # Bytes-per-character variance between the kept ends and the
+                # original average: cut a little more and re-derive once.
+                keep_chars = max(0, keep_chars - (int((new_bytes - current_bytes) / kept_bpc) + 1))
+                if keep_chars >= current_keep:
+                    continue
+                head = (keep_chars * 3 + 3) // 4
+                tail = keep_chars - head
+                new_text = _omitted_message_text(original, keep_head=head, keep_tail=tail)
+                if len(_encoded_bytes(new_text)) >= current_bytes:
+                    continue
+            _apply_text(segment, new_text)
+            segment["current_keep"] = keep_chars
+            changed = True
+        if not changed:
+            break
+    if _encoded_total() <= max_encoded_bytes:
+        return compacted
+
+    # --- S3: marker-only floor ------------------------------------------------
+    for segment in text_segments:
+        live = _live_text(segment)
+        marker_only = _omitted_message_text(segment["original"], keep_head=0, keep_tail=0)
+        if len(_encoded_bytes(marker_only)) < len(_encoded_bytes(live)):
+            _apply_text(segment, marker_only)
+    if _encoded_total() > max_encoded_bytes:
+        replacements: list[tuple[int, dict[str, Any], Any]] = []
+        for segment in non_text_segments:
+            event = compacted[segment["event_index"]]
+            if not isinstance(event, dict):
+                continue
+            if segment["whole"]:
+                current = event.get("content")
+                replacement: Any = _omitted_tool_payload(current)
+            else:
+                content = event.get("content")
+                part_index = segment["part_index"]
+                if not isinstance(content, list) or part_index >= len(content):
+                    continue
+                current = content[part_index]
+                replacement = {"type": "json", "data": _omitted_tool_payload(current)}
+            if len(_encoded_bytes(replacement)) < len(_encoded_bytes(current)):
+                replacements.append((len(_encoded_bytes(current)), segment, replacement))
+        replacements.sort(
+            key=lambda item: (item[0], item[1]["event_index"], item[1]["part_index"] or -1),
+            reverse=True,
+        )
+        for _old_size, segment, replacement in replacements:
+            event = compacted[segment["event_index"]]
+            assert isinstance(event, dict)
+            if segment["whole"]:
+                event["content"] = replacement
+            else:
+                content = event.get("content")
+                if isinstance(content, list) and segment["part_index"] < len(content):
+                    content[segment["part_index"]] = replacement
     return compacted
 
 
@@ -927,11 +1210,32 @@ def _enqueue_capture_snapshot(
                 raise
             # Tool payloads are already omitted: the messages themselves are
             # larger than the payload limit (for example a pasted log).
-            compacted = _compact_message_events(
-                compacted, max_encoded_bytes=event_budget
-            )
-            raw_round = build(compacted)
-            spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
+            # Measure the actual RawRound envelope overhead instead of the
+            # flat 256_000 reserve above, and rebuild with the remaining
+            # budget.  _encoded_bytes uses exactly the spool's dumps
+            # parameters (ensure_ascii=False, sort_keys, compact separators),
+            # so the measured size matches the spool's payload check; the
+            # end-to-end tests through a real FileSpool guard that parity.
+            budget = event_budget
+            for _attempt in range(3):
+                compacted = _compact_tool_events(events, max_encoded_bytes=1)
+                compacted = _compact_message_events(compacted, max_encoded_bytes=budget)
+                raw_round = build(compacted)
+                encoded_size = len(_encoded_bytes(raw_round))
+                if encoded_size <= spool.max_payload_bytes:
+                    spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
+                    break
+                overhead = encoded_size - sum(len(_encoded_bytes(event)) for event in compacted)
+                new_budget = spool.max_payload_bytes - overhead
+                if new_budget >= budget:
+                    # No progress: even the minimal envelope is over the
+                    # limit.  This final enqueue raises the exact spool
+                    # payload-limit error the promotion loop recognises.
+                    spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
+                    break
+                budget = max(1, new_budget)
+            else:
+                spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
     state.clear()
     return str(raw_round["idempotency_key"])
 
