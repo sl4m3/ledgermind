@@ -29,6 +29,7 @@ from ..core_gateway.contracts import (
 )
 from ..model_defaults import load_model_defaults
 from ..platform import IS_WINDOWS, executable_name, set_private_file_mode
+from .errors import ConfigurationError
 from .models import InstallerConfig
 from .paths import InstallerPaths
 from .permissions import ensure_private_dir
@@ -645,6 +646,14 @@ def write_local_profiles(
             # Each built-in slot declares the largest request Core may send to
             # it.  Keep an explicit user ceiling when it is larger, but never
             # materialize a profile that rejects a built-in contract locally.
+            if "max_output_tokens" not in profile:
+                profile_name = profile.get(
+                    "profile_id", profile.get("slot", "<unknown>")
+                )
+                raise ConfigurationError(
+                    f"installer profile {profile_name!r} is missing required "
+                    "'max_output_tokens'"
+                )
             required_output = int(profile["max_output_tokens"])
             configured_output = config.advanced.generation_max_output or 0
             max_output = max(required_output, configured_output)
