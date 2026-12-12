@@ -382,17 +382,12 @@
             <button type="button" id="btn-discover-routes">Discover strict routes</button>
           </div>
           <div id="routes-msg" class="hint hint-spaced"></div>
+          <p id="or-fallback-legacy-note" class="hint hidden"></p>
           <div class="grid-2">
             <div class="field">
               <label class="lbl" for="or-route-select">Discovered primary route</label>
               <select id="or-route-select" class="hidden"></select>
               <input type="text" id="or-route-manual" placeholder="e.g. provider-a/fp8">
-            </div>
-            <div class="field hidden" aria-hidden="true">
-              <!-- memory_write accepts exactly one no-fallback route; kept hidden for markup compatibility. -->
-              <label class="lbl" for="or-fallback-manual">Optional fallback route (max 1)</label>
-              <select id="or-fallback-select" class="hidden"></select>
-              <input type="text" id="or-fallback-manual" placeholder="Leave empty for primary only">
             </div>
           </div>
         </div>
@@ -893,20 +888,13 @@
       const genConc = parseInt(document.getElementById("gen-concurrency").value || "2", 10);
 
       let route = null;
-      let fallbackRoutes = [];
       if (provider === "openrouter") {
+        // memory_write accepts exactly one pinned (no-fallback) route.
         const sel = document.getElementById("or-route-select");
         const man = document.getElementById("or-route-manual");
         route = (!sel.classList.contains("hidden") && sel.value && sel.value !== "__manual__")
           ? sel.value.trim()
           : man.value.trim();
-        const fsel = document.getElementById("or-fallback-select");
-        const fman = document.getElementById("or-fallback-manual");
-        const fb = (!fsel.classList.contains("hidden") && fsel.value && fsel.value !== "__manual__")
-          ? fsel.value.trim()
-          : fman.value.trim();
-        // memory_write accepts exactly one no-fallback route.
-        void fb;
       }
 
       const embMode = radioValue("emb_mode");
@@ -973,7 +961,6 @@
         max_concurrency: genConc,
       };
       if (route) generation.route = route;
-      if (fallbackRoutes.length) generation.fallback_routes = fallbackRoutes;
 
       return {
         schema_version: 2,
@@ -1047,8 +1034,7 @@
         ["Endpoint", p.generation.endpoint],
       ];
       if (p.generation.route) {
-        const chain = [p.generation.route, ...(p.generation.fallback_routes || [])].join(" → ");
-        rows.push(["OpenRouter routes", chain]);
+        rows.push(["OpenRouter routes", p.generation.route]);
       }
       const resolvedDevices = (lastValidation && lastValidation.devices) || {};
       if (p.embedding.mode === "api") {
@@ -1227,7 +1213,13 @@
           if (cfg.generation.model) document.getElementById("gen-model").value = cfg.generation.model;
           if (cfg.generation.route) document.getElementById("or-route-manual").value = cfg.generation.route;
           if (cfg.generation.fallback_routes && cfg.generation.fallback_routes.length) {
-            document.getElementById("or-fallback-manual").value = cfg.generation.fallback_routes[0];
+            const note = document.getElementById("or-fallback-legacy-note");
+            note.textContent =
+              "Legacy fallback route(s) in your existing configuration are ignored — " +
+              "exactly one pinned route is used. Ignored fallback route(s): " +
+              cfg.generation.fallback_routes.join(", ") +
+              ". Set the route you want as the primary route above.";
+            note.classList.remove("hidden");
           }
         }
         if (cfg.embedding && cfg.embedding.mode === "api" && cfg.embedding.api) {
@@ -1421,20 +1413,13 @@
           const list = res.endpoints || [];
           const sel = document.getElementById("or-route-select");
           const man = document.getElementById("or-route-manual");
-          const fsel = document.getElementById("or-fallback-select");
-          const fman = document.getElementById("or-fallback-manual");
           sel.innerHTML = "";
-          fsel.innerHTML = '<option value="">None (primary only)</option>';
           for (const ep of list) {
             const label = ep.detail ? `${ep.label} (${ep.route}) — ${ep.detail}` : `${ep.label} (${ep.route})`;
             const o1 = document.createElement("option");
             o1.value = ep.route;
             o1.textContent = label;
             sel.appendChild(o1);
-            const o2 = document.createElement("option");
-            o2.value = ep.route;
-            o2.textContent = label;
-            fsel.appendChild(o2);
           }
           const om1 = document.createElement("option");
           om1.value = "__manual__";
@@ -1442,8 +1427,6 @@
           sel.appendChild(om1);
           sel.classList.remove("hidden");
           man.classList.add("hidden");
-          fsel.classList.remove("hidden");
-          fman.classList.add("hidden");
           sel.onchange = () => man.classList.toggle("hidden", sel.value !== "__manual__");
           msg.textContent = `Found ${list.length} strict JSON Schema route(s).`;
         }).catch((err) => {
