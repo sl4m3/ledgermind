@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.6.0 - 2026-12-13
+
+### Added
+
+- Recalled knowledge now keeps the most recent current values for the best-matching topics alongside the strongest matches, so a recent change or rollback is no longer crowded out by older entries.
+- The same file or folder mentioned in different forms — as a full home-directory path, in a shortened home form, with a localized home-folder name, or as a project-relative suffix — is now recognised as the same item, so knowledge about it is updated instead of duplicated.
+
+### Changed
+
+- Compatible saved facts about the same item are now consolidated into fewer concise notes instead of being split into many entries.
+- When a reranker is configured, the amount of recalled knowledge now adapts more sharply when the top matches are all very strong: the strongest matches are kept without weaker top matches expanding the recalled set as before.
+
+### Fixed
+
+- When the same check is run again, the earlier error it hit is now preserved in the saved record alongside the new result, instead of disappearing when a later attempt succeeds.
+- Explicitly withdrawing knowledge you stated earlier now also removes related current knowledge about the same item even when it was saved under a different heading, instead of being saved as a new note. Past events are not withdrawn in this way.
+
 ## 5.5.4 - 2026-12-12
 
 ### Fixed
