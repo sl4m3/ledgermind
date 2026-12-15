@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.7.0 - 2026-12-15
+
+### Added
+
+- Files read or changed earlier in the same conversation are now remembered while that conversation is processed, so an edit in a later part is compared with the contents seen earlier in the conversation instead of being treated as a first sighting. Failed writes and deletions do not leave stale contents behind.
+- Interface component files now keep a compact outline of their rendered structure when a conversation is saved, so saved knowledge describes the structure of the page or component instead of raw markup.
+
+### Changed
+
+- The model that decides how new knowledge is merged with what is already saved now defaults to Liquid's d1.3-ultra instead of the previous TypeSafe model. Fresh installs use the new default automatically, and existing installs are migrated during the update while keeping the same OpenRouter decision key.
+- Saved knowledge no longer contains internal processing labels for files whose earlier contents were not observed; it describes the resulting state directly.
+
+### Fixed
+
+- Current knowledge about the same item is now updated consistently across its behaviour, properties and state: a new statement in one form replaces or merges the matching current value instead of leaving a parallel, outdated note. Where each fact came from is preserved more accurately, so withdrawing something you stated earlier still removes only your own statements.
+- Saving knowledge now preserves created files and named results with their exact names and values, and keeps earlier errors that are themselves facts when a current value is updated. Example or documentation snippets are no longer treated as your actual configuration.
+- Freshness during recall now follows the actual order of a conversation: the newest evidence counts as newest whoever contributed it, and knowledge whose source cannot be found in its conversation no longer appears fresh.
+- An item mentioned by exactly the same name, with a single matching saved item and no distinguishing details on either side, is now recognised as the same item right away instead of being left as a possible duplicate.
+- Automatic summaries inserted when a long conversation is compacted are no longer saved as knowledge, so they cannot duplicate or override what was actually said and done. When a repeated check produces a long output, a diagnostic in the middle of the output is no longer lost.
+- Multi-part questions now match each part separately against saved knowledge, keeping the question's lead-in for context, so every part of the question can recall its relevant knowledge.
+
 ## 5.6.0 - 2026-12-13
 
 ### Added
