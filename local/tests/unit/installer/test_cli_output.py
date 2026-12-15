@@ -281,8 +281,8 @@ def test_emit_doctor_human_and_json_output(capsys: pytest.CaptureFixture[str]) -
             },
             "resolution_decision": {
                 "status": "passed",
-                "backend": "jev",
-                "model": "typesafe/jev",
+                "backend": "decisions",
+                "model": "d1.3-ultra",
                 "latency_ms": 42,
             },
         },
@@ -314,7 +314,7 @@ def test_emit_doctor_human_and_json_output(capsys: pytest.CaptureFixture[str]) -
     assert "language=ru" in human
     assert "Generation:    passed (model=meta/muse-ember, route=google-vertex/global, reasoning=minimal" in human
     assert "Embeddings:    passed (model=nvidia/nemotron-3.5-embed-1b:free, dims=2048" in human
-    assert "Decision:      passed (backend=jev, model=typesafe/jev, latency=42ms)" in human
+    assert "Decision:      passed (backend=decisions, model=d1.3-ultra, latency=42ms)" in human
     assert "Smoke test:    passed (isolated, no user memory modified)" in human
     assert "OpenCode (opencode): enabled, detected=yes, verify=passed" in human
 

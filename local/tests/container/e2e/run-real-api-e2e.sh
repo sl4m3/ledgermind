@@ -69,7 +69,7 @@ cfg = {
     \"memory_mode\": \"shared\",
     \"integrations\": [{\"id\": \"codex\", \"enabled\": True}],
     \"generation\": gen,
-    \"resolution_decision\": {\"backend\": \"jev\", \"token_env\": \"LEDGERMIND_DECISION_TOKEN\"},
+    \"resolution_decision\": {\"backend\": \"decisions\", \"token_env\": \"LEDGERMIND_DECISION_TOKEN\"},
     \"embedding\": {
         \"mode\": \"api\",
         \"api\": {
@@ -212,6 +212,6 @@ echo \"REAL API E2E RECALL PASSED:\"
 printf \"%s\n\" \"\$HOOK_RECALL\" | jq -c .
 ~/.local/bin/ledgermind runtime release --lease-id \"\$LEASE_ID\" --json >/dev/null || { echo \"runtime release failed\" >&2; exit 1; }
 ~/.local/bin/ledgermind runtime stop --force --json >/dev/null || { echo \"runtime stop failed\" >&2; exit 1; }
-echo \"=== REAL API DOCKER E2E PASSED (meta/muse-ember + Vertex + Nemotron-3.5 + Jev + HookRecall) ===\"
+echo \"=== REAL API DOCKER E2E PASSED (meta/muse-ember + Vertex + Nemotron-3.5 + Decisions + HookRecall) ===\"
 "
 '

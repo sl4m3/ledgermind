@@ -78,7 +78,7 @@ _GENERATION_PROBE_MAX_TOKENS = 256
 
 def probe_resolution_decision(config, *, token: str = "") -> dict[str, Any]:
     """Technical transport probe only; never an assertion of semantic accuracy."""
-    from ledgermind_inference.decision_provider import jev_decide
+    from ledgermind_inference.decision_provider import decision_decide
     from ledgermind_inference.profiles import InferenceProfile
     from ledgermind_inference.provider_telemetry import operation_context
 
@@ -112,7 +112,7 @@ def probe_resolution_decision(config, *, token: str = "") -> dict[str, Any]:
         },
     }
     with operation_context("capability_probe"):
-        result = jev_decide(profile, token, packet)
+        result = decision_decide(profile, token, packet)
     if result["data"] != {"choices": {"probe": "ready"}}:
         raise ProviderProbeError(
             "decision backend returned an invalid technical probe result"

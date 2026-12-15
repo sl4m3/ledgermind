@@ -337,7 +337,7 @@ def test_terminal_wizard_uses_reference_openrouter_configuration(
     assert config.runtime.session_safety_ttl_seconds == 3_600.0
     assert config.generation.model == wizard.REFERENCE_GENERATION_MODEL
     assert config.resolution_decision is not None
-    assert config.resolution_decision.backend == "jev"
+    assert config.resolution_decision.backend == "decisions"
     assert config.embedding.api is not None
     assert config.embedding.api.endpoint == "https://openrouter.ai/api/v1"
     assert config.embedding.api.model == "nvidia/nemotron-3.5-embed-1b:free"
@@ -1218,7 +1218,7 @@ def test_doctor_validates_local_config_and_profile_slots(
         update={
             "memory_mode": "shared",
             "resolution_decision": ResolutionDecisionConfig(
-                backend="jev", token="jev-secret"
+                backend="decisions", token="decision-secret"
             ),
         }
     )
@@ -1328,7 +1328,7 @@ def test_configure_validates_resolution_decision_when_enabled(
     configured = _config().model_copy(
         update={
             "resolution_decision": ResolutionDecisionConfig(
-                backend="jev", token="jev-secret"
+                backend="decisions", token="decision-secret"
             )
         }
     )
@@ -1359,5 +1359,5 @@ def test_configure_validates_resolution_decision_when_enabled(
     )
 
     assert result["status"] == "success"
-    assert seen == ["jev-secret"]
+    assert seen == ["decision-secret"]
     assert result["probes"]["resolution_decision"]["status"] == "passed"

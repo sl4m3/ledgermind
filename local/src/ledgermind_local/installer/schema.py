@@ -35,7 +35,7 @@ INSTALL_CONFIG_SCHEMA: dict[str, Any] = {
             "type": ["object", "null"],
             "additionalProperties": False,
             "properties": {
-                "backend": {"enum": ["jev"]},
+                "backend": {"enum": ["decisions"]},
                 "token": {"type": ["string", "null"]},
                 "token_env": {"type": ["string", "null"]},
                 "secret_ref": {"type": ["string", "null"]},

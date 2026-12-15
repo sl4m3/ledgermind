@@ -5,7 +5,7 @@ Serves:
   - HTTP on 127.0.0.1:<http_port>:
       OpenAI-compatible chat completions and embeddings endpoints, plus a
       Cohere-compatible POST /rerank for the API reranker variant
-  - Optional HTTPS on 127.0.0.1:<https_port> (for Jev decisions endpoint):
+  - Optional HTTPS on 127.0.0.1:<https_port> (for OpenRouter decisions endpoint):
       POST /api/alpha/decisions
 """
 
@@ -408,7 +408,7 @@ def _handle_rerank(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_jev_decision(payload: dict[str, Any]) -> dict[str, Any]:
+def _handle_decision(payload: dict[str, Any]) -> dict[str, Any]:
     questions = payload.get("questions") or {}
     answers: dict[str, Any] = {}
     if isinstance(questions, dict):
@@ -436,8 +436,8 @@ def _handle_jev_decision(payload: dict[str, Any]) -> dict[str, Any]:
                 "probabilities": probs,
             }
     return {
-        "model": str(payload.get("model") or "typesafe/jev-1.14"),
-        "provider": "TypeSafe",
+        "model": str(payload.get("model") or "d1.3-ultra"),
+        "provider": "Liquid",
         "answers": answers,
         "usage": {"prompt_tokens": 16, "completion_tokens": 4},
     }
@@ -522,7 +522,7 @@ def _make_handler(
                 self._write_json(200, _handle_embeddings(payload, default_dimensions))
                 return
             if self.path.endswith("/decisions"):
-                self._write_json(200, _handle_jev_decision(payload))
+                self._write_json(200, _handle_decision(payload))
                 return
             self._write_json(404, {"error": {"message": f"unknown path {self.path}"}})
 

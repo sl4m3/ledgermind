@@ -24,8 +24,8 @@ def test_upgrade_preserves_legacy_bindings_and_roundtrips_decision_backend(tmp_p
         rounds_migrations.apply_migrations(connection)
         assert store.get("legacy").model == legacy.model
         assert store.get_slot("space", "operational") == "legacy"
-        decision = InferenceProfile(profile_id="decision", decision_backend="jev",
-            base_url="https://openrouter.ai/api/alpha/decisions", model="typesafe/jev-1.13",
+        decision = InferenceProfile(profile_id="decision", decision_backend="decisions",
+            base_url="https://openrouter.ai/api/alpha/decisions", model="d1.3-ultra",
             secret_ref="decision-key")
         store.upsert(decision)
         store.bind_slot("space", slot="resolution_decision", profile_id="decision")

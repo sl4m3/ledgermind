@@ -491,7 +491,7 @@ class ResolutionDecisionConfig(BaseModel):
     """Explicit opt-in; absent in old configs means the legacy resolution pipeline."""
 
     model_config = ConfigDict(extra="forbid")
-    backend: Literal["jev"] = "jev"
+    backend: Literal["decisions"] = "decisions"
     token: str | None = None
     token_env: str | None = None
     secret_ref: str | None = None

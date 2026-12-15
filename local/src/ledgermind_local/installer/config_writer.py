@@ -173,7 +173,7 @@ def _stored_secret_value(
 
 def resolve_decision_token(config: InstallerConfig, paths: InstallerPaths) -> str:
     decision = config.resolution_decision
-    if decision is None or decision.backend != "jev":
+    if decision is None or decision.backend != "decisions":
         return ""
     backend = select_secret_backend(paths)
     try:
@@ -290,7 +290,7 @@ def _safe_config_payload(config: InstallerConfig) -> dict[str, Any]:
     if isinstance(decision, dict):
         decision.pop("token", None)
         decision.pop("token_env", None)
-        if decision.get("backend") == "jev":
+        if decision.get("backend") == "decisions":
             decision["secret_ref"] = DECISION_SECRET_REF
     embedding = dict(payload.get("embedding", {}))
     api = embedding.get("api")
@@ -354,7 +354,7 @@ def write_installer_config(
         )
     decision_profile = build_resolution_profile(config)
     if decision_profile is not None:
-        if config.resolution_decision.backend == "jev":
+        if config.resolution_decision.backend == "decisions":
             if preserve_provider_credentials:
                 if not backend.get(DECISION_SECRET_REF):
                     raise ValueError("installed decision credential is missing")
@@ -848,7 +848,7 @@ def persist_generation_probe(
         now = datetime.now(timezone.utc)
         timestamp = now.isoformat(timespec="seconds")
         for profile_spec in build_runtime_profiles(config):
-            if profile_spec.get("decision_backend") == "jev":
+            if profile_spec.get("decision_backend") == "decisions":
                 continue
             profile_id = str(profile_spec["profile_id"])
             profile = store.get(profile_id)

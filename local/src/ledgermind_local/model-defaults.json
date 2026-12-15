@@ -18,6 +18,6 @@
     "local_catalog_id": "qwen3-reranker-0.6b"
   },
   "resolution_decision": {
-    "model": "typesafe/jev-1.14"
+    "model": "d1.3-ultra"
   }
 }

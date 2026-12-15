@@ -14,7 +14,7 @@ from ledgermind_local.model_defaults import load_model_defaults
 def _config() -> SimpleNamespace:
     return SimpleNamespace(
         resolution_decision=ResolutionDecisionConfig(
-            backend="jev", token="decision-token"
+            backend="decisions", token="decision-token"
         ),
         generation=GenerationConfig(
             endpoint="https://openrouter.ai/api/v1",
@@ -40,7 +40,7 @@ def test_packaged_defaults_are_valid_and_exposed_by_wizard() -> None:
     assert defaults.reranker_api == "nvidia/nemotron-3.5-rerank-8b:free"
     assert defaults.reranker_api_endpoint == "https://openrouter.ai/api/v1/rerank"
     assert defaults.reranker_local_catalog_id == "qwen3-reranker-0.6b"
-    assert defaults.resolution_decision == "typesafe/jev-1.14"
+    assert defaults.resolution_decision == "d1.3-ultra"
 
     assert wizard.REFERENCE_GENERATION_MODEL == defaults.generation_openrouter
     assert (
@@ -77,7 +77,7 @@ def test_override_file_merges_only_requested_values(tmp_path, monkeypatch) -> No
         assert defaults.generation_openrouter == "private/generation-model"
         assert defaults.generation_openrouter_route == "google-vertex/global"
         assert defaults.generation_nvidia_nim == "nvidia/nemotron-3-super-120b-a12b"
-        assert defaults.resolution_decision == "typesafe/jev-1.14"
+        assert defaults.resolution_decision == "d1.3-ultra"
     finally:
         load_model_defaults.cache_clear()
 
@@ -101,7 +101,7 @@ def test_override_file_can_set_openrouter_route(tmp_path, monkeypatch) -> None:
 def test_resolution_profile_uses_the_configured_model(tmp_path, monkeypatch) -> None:
     override = tmp_path / "model-defaults.json"
     override.write_text(
-        json.dumps({"resolution_decision": {"model": "private/jev-model"}}),
+        json.dumps({"resolution_decision": {"model": "private/decision-model"}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("LEDGERMIND_MODEL_DEFAULTS_FILE", str(override))
@@ -112,4 +112,4 @@ def test_resolution_profile_uses_the_configured_model(tmp_path, monkeypatch) -> 
         load_model_defaults.cache_clear()
 
     assert profile is not None
-    assert profile["model"] == "private/jev-model"
+    assert profile["model"] == "private/decision-model"

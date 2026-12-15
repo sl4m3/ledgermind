@@ -50,7 +50,7 @@ def load_non_interactive_config(
         and config.resolution_decision is None
     ):
         config = config.model_copy(
-            update={"resolution_decision": ResolutionDecisionConfig(backend="jev")}
+            update={"resolution_decision": ResolutionDecisionConfig(backend="decisions")}
         )
     generation_stdin: str | None = None
     embedding_stdin: str | None = None

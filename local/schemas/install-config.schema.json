@@ -8,7 +8,7 @@
       "type": ["object", "null"],
       "additionalProperties": false,
       "properties": {
-        "backend": {"enum": ["jev"]},
+        "backend": {"enum": ["decisions"]},
         "token": {"type": ["string", "null"]},
         "token_env": {"type": ["string", "null"]},
         "secret_ref": {"type": ["string", "null"]}

@@ -526,17 +526,17 @@
       </div>
 
       <div class="card">
-        <h2 class="card-title">Resolution decision (Jev)</h2>
-        <p class="card-desc">Core's <code>memory_write</code> pipeline uses <span class="mono" id="jev-model-label">typesafe/jev-1.14</span> via OpenRouter decisions API.</p>
+        <h2 class="card-title">Resolution decision</h2>
+        <p class="card-desc">Core's <code>memory_write</code> pipeline uses <span class="mono" id="decision-model-label">d1.3-ultra</span> via OpenRouter decisions API.</p>
         <label class="check-row">
-          <input type="checkbox" id="jev-reuse-token" checked>
+          <input type="checkbox" id="decision-reuse-token" checked>
           <span>Reuse generation token for resolution decisions</span>
         </label>
-        <div class="field hidden" id="jev-token-wrap">
-          <label class="lbl" for="jev-token">OpenRouter decision API token</label>
+        <div class="field hidden" id="decision-token-wrap">
+          <label class="lbl" for="decision-token">OpenRouter decision API token</label>
           <div class="input-row">
-            <input type="password" id="jev-token" placeholder="Paste OpenRouter API key for Jev decisions" autocomplete="off">
-            <button type="button" data-toggle-vis="jev-token">Show</button>
+            <input type="password" id="decision-token" placeholder="Paste OpenRouter API key for resolution decisions" autocomplete="off">
+            <button type="button" data-toggle-vis="decision-token">Show</button>
           </div>
         </div>
       </div>
@@ -787,7 +787,7 @@
       const endpointEl = document.getElementById("gen-endpoint");
       const modelEl = document.getElementById("gen-model");
       const orBox = document.getElementById("openrouter-routes-box");
-      const jevReuse = document.getElementById("jev-reuse-token");
+      const decisionReuse = document.getElementById("decision-reuse-token");
       if (provider === "openrouter") {
         if (updateDefaults || !endpointEl.value) endpointEl.value = defaults.openrouter_base_url || "https://openrouter.ai/api/v1";
         endpointEl.readOnly = true;
@@ -797,13 +797,13 @@
           orRouteManual.value = defaults.generation_openrouter_route;
         }
         orBox.classList.remove("hidden");
-        if (updateDefaults) jevReuse.checked = true;
+        if (updateDefaults) decisionReuse.checked = true;
       } else if (provider === "nvidia_nim") {
         if (updateDefaults || !endpointEl.value) endpointEl.value = defaults.nvidia_nim_base_url || "https://integrate.api.nvidia.com/v1";
         endpointEl.readOnly = true;
         if (updateDefaults || !modelEl.value) modelEl.value = defaults.generation_nvidia_nim || "";
         orBox.classList.add("hidden");
-        if (updateDefaults) jevReuse.checked = false;
+        if (updateDefaults) decisionReuse.checked = false;
       } else {
         if (updateDefaults) {
           endpointEl.value = "";
@@ -833,7 +833,7 @@
           rerankerReuse.checked = false;
         }
       }
-      syncJevTokenField();
+      syncDecisionTokenField();
       syncEmbeddingFields();
       syncRerankerFields();
     }
@@ -858,9 +858,9 @@
       document.getElementById("emb-token-wrap").classList.toggle("hidden", reuse);
     }
 
-    function syncJevTokenField() {
-      const reuse = document.getElementById("jev-reuse-token").checked;
-      document.getElementById("jev-token-wrap").classList.toggle("hidden", reuse);
+    function syncDecisionTokenField() {
+      const reuse = document.getElementById("decision-reuse-token").checked;
+      document.getElementById("decision-token-wrap").classList.toggle("hidden", reuse);
     }
 
     function syncAdvancedFields() {
@@ -925,8 +925,8 @@
         };
       }
 
-      const reuseJev = document.getElementById("jev-reuse-token").checked;
-      const jevToken = reuseJev ? genToken : document.getElementById("jev-token").value.trim();
+      const reuseDecision = document.getElementById("decision-reuse-token").checked;
+      const decisionToken = reuseDecision ? genToken : document.getElementById("decision-token").value.trim();
 
       const rerankerMode = radioValue("reranker_mode") || "disabled";
       let reranker = { mode: "disabled" };
@@ -969,8 +969,8 @@
         integrations: selectedAgents(),
         generation,
         resolution_decision: {
-          backend: "jev",
-          token: jevToken,
+          backend: "decisions",
+          token: decisionToken,
         },
         embedding,
         reranker,
@@ -1043,7 +1043,7 @@
         const dev = resolvedDevices.embedding || p.embedding.local.device;
         rows.push(["Embeddings", `Local · ${p.embedding.local.catalog_id} on ${String(dev).toUpperCase()}`]);
       }
-      rows.push(["Decision (Jev)", maskToken(p.resolution_decision.token)]);
+      rows.push(["Resolution decision", maskToken(p.resolution_decision.token)]);
       if (p.reranker.mode === "api") {
         rows.push(["Reranker", `API · ${p.reranker.api.model} (${maskToken(p.reranker.api.token)})`]);
       } else if (p.reranker.mode === "local") {
@@ -1189,7 +1189,7 @@
       syncAdvancedFields();
 
       if (data.defaults && data.defaults.resolution_decision) {
-        document.getElementById("jev-model-label").textContent = data.defaults.resolution_decision;
+        document.getElementById("decision-model-label").textContent = data.defaults.resolution_decision;
       }
 
       if (data.existing_config) {
@@ -1343,7 +1343,7 @@
         document.getElementById("custom-lang-wrap").classList.toggle("hidden", e.target.value !== "custom");
       });
       document.getElementById("emb-reuse-token").addEventListener("change", syncEmbeddingFields);
-      document.getElementById("jev-reuse-token").addEventListener("change", syncJevTokenField);
+      document.getElementById("decision-reuse-token").addEventListener("change", syncDecisionTokenField);
       document.getElementById("reranker-reuse-token").addEventListener("change", syncRerankerFields);
       document.getElementById("residency-mode").addEventListener("change", syncAdvancedFields);
 

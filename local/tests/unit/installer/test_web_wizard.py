@@ -37,8 +37,8 @@ def _api_payload() -> dict[str, Any]:
             "max_concurrency": 3,
         },
         "resolution_decision": {
-            "backend": "jev",
-            "token": "jev-secret",
+            "backend": "decisions",
+            "token": "decision-secret",
         },
         "embedding": {
             "mode": "api",

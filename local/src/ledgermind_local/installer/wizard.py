@@ -946,7 +946,7 @@ def build_interactive_config(
         )
         if existing_config is None:
             ui.line(
-                "  Resolution decisions: Jev API "
+                "  Resolution decisions: OpenRouter decisions API "
                 f"({REFERENCE_RESOLUTION_DECISION_MODEL})"
             )
             decision_token = (
@@ -955,7 +955,7 @@ def build_interactive_config(
                 else ui.secret("OpenRouter decision API key")
             )
             resolution_decision = ResolutionDecisionConfig(
-                backend="jev", token=decision_token
+                backend="decisions", token=decision_token
             )
         draft = InstallerConfig(
             semantic_language=semantic_language,

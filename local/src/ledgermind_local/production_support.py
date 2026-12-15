@@ -348,9 +348,9 @@ def seed_local(
             store.bind_slot(memory_space_id, slot=slot, profile_id=profile_id)
         decision = getattr(runtime_config, "resolution_decision", None)
         if decision is not None:
-            if decision.backend != "jev":
+            if decision.backend != "decisions":
                 raise ProductionSupportError(
-                    "only Jev is supported for resolution_decision"
+                    "only decisions backend is supported for resolution_decision"
                 )
             decision_token = (
                 decision.token.get_secret_value()
@@ -360,7 +360,7 @@ def seed_local(
             secret_store.put("resolution-decision-api", decision_token)
             profile = InferenceProfile(
                 profile_id="resolution-decision",
-                decision_backend="jev",
+                decision_backend="decisions",
                 base_url="https://openrouter.ai/api/alpha/decisions",
                 model=load_model_defaults().resolution_decision,
                 secret_ref="resolution-decision-api",

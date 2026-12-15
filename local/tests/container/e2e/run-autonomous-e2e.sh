@@ -133,8 +133,8 @@ cat > /tmp/web-payload.json <<\"JSON\"
     \"max_concurrency\": 4
   },
   \"resolution_decision\": {
-    \"backend\": \"jev\",
-    \"token\": \"mock-jev-key\"
+    \"backend\": \"decisions\",
+    \"token\": \"mock-decision-key\"
   },
   \"embedding\": {
     \"mode\": \"api\",
@@ -207,7 +207,7 @@ yes
 mock-embed
 1
 1
-mock-jev-key
+mock-decision-key
 1
 EOF
 test -f /tmp/cli-home/.config/ledgermind/local-config.json
@@ -249,7 +249,7 @@ jq -e \".reranker.mode == \\\"api\\\" and (.reranker.endpoint | startswith(\\\"h
     ~/.config/ledgermind/local-config.json >/dev/null || { echo \"Invalid reranker projection\" >&2; exit 1; }
 jq -e \".reranker.mode == \\\"api\\\" and .reranker.api.secret_ref != null and (.reranker.api | has(\\\"token\\\") | not)\" \
     ~/.config/ledgermind/config.json >/dev/null || { echo \"Reranker token not moved to secrets\" >&2; exit 1; }
-if grep -q \"mock-gen-key\\|mock-emb-key\\|mock-jev-key\\|mock-rr-key\" ~/.config/ledgermind/config.json ~/.config/ledgermind/local-config.json; then
+if grep -q \"mock-gen-key\\|mock-emb-key\\|mock-decision-key\\|mock-rr-key\" ~/.config/ledgermind/config.json ~/.config/ledgermind/local-config.json; then
     echo \"Plaintext secret leaked into config JSON!\" >&2
     exit 1
 fi
