@@ -59,32 +59,37 @@ Production rollout
 
 ## MemROI Benchmark
 
-Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-15): benchmark `1.0.0`, protocol `v9`, rubric `v3`, corpus `v5`. The snapshot covers **13 memory systems** (plus `raw_history` and `no_memory` anchors) on **24 probes** and **110 judged fields**, with five repeats per arm.
+Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-15): benchmark 1.0.0, protocol v9, rubric v3, corpus v5. The snapshot covers **13 memory systems** (plus raw-history and no-memory anchors) on **110 judged fields**, with five repeats per arm.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/memroi-index-dark.svg">
-  <img src="assets/memroi-index-light.svg" alt="MemROI v9-season1 composite index I_final for 13 memory systems: LedgerMind ranks first at 42.08, ahead of langmem at 40.99 and claude_mem at 38.84; cognee and supermemory are off-scale below -10." width="960" height="640">
-</picture>
+<p align="center">
+  <a href="https://huggingface.co/spaces/memroi/memroi-leaderboard">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/memroi-histogram-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/memroi-histogram-light.png">
+      <img src="assets/memroi-histogram-light.png" alt="MemROI Index histogram across 13 memory systems with 5-repeat min-max whiskers, raw-history and no-memory reference lines, capped at -10">
+    </picture>
+  </a>
+</p>
 
-| Rank | System | I_final | S_build | S_agent | Accuracy (110 fields) | Probes (24) | Build $ | Agent $ |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| **1** | **LedgerMind 5.7.0** | **42.083** | **44.340** | 39.940 | 96.7% (106.4) | 20.6 | 0.2281 | 0.0201 |
-| 2 | langmem | 40.989 | 38.592 | 43.534 | 95.6% (105.2) | 19.6 | 0.3350 | 0.0185 |
-| 3 | claude_mem | 38.835 | 38.651 | 39.021 | 98.0% (107.8) | 21.8 | 0.4143 | 0.0287 |
-| 4 | hindsight | 32.846 | 31.557 | 34.188 | 82.0% (90.2) | 12.8 | 0.2261 | 0.0131 |
-| 5 | honcho | 17.176 | 19.091 | 15.452 | 82.4% (90.6) | 13.2 | 0.2941 | 0.0304 |
-| 6 | reme | 11.052 | 11.291 | 10.818 | 74.0% (81.4) | 10.8 | 0.2695 | 0.0207 |
-| 7 | graphiti | 10.030 | 9.967 | 10.092 | 70.9% (78.0) | 8.6 | 0.4946 | 0.0341 |
-| 8 | mem0_oss | 9.266 | 11.996 | 7.158 | 62.0% (68.2) | 5.2 | 0.0224 | 0.0166 |
-| 9 | letta | 7.780 | 7.568 | 7.998 | 52.2% (57.4) | 2.8 | 0.3984 | 0.0254 |
-| 10 | memobase | −2.089 | −1.715 | −2.545 | 21.5% (23.6) | 0.6 | 0.0526 | 0.0155 |
-| 11 | sqlite_fts5 | −6.142 | −4.364 | −8.644 | 69.3% (76.2) | 11.0 | 0.0000 | 0.0203 |
-| 12 | cognee | −60.016 | −66.072 | −54.516 | 59.6% (65.6) | 7.0 | 0.5218 | 0.0267 |
-| 13 | supermemory | −751.512 | −815.590 | −692.468 | 52.4% (57.6) | 9.6 | 1.0032 | 0.0568 |
+| Rank | System | MemROI Index | Build score | Agent score | Accuracy (110 fields) | Build $ | Agent $ |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **1** | **LedgerMind 5.7.0** | **42.083** | **44.340** | 39.940 | 96.7% (106.4) | 0.2281 | 0.0201 |
+| 2 | langmem | 40.989 | 38.592 | 43.534 | 95.6% (105.2) | 0.3350 | 0.0185 |
+| 3 | claude_mem | 38.835 | 38.651 | 39.021 | 98.0% (107.8) | 0.4143 | 0.0287 |
+| 4 | hindsight | 32.846 | 31.557 | 34.188 | 82.0% (90.2) | 0.2261 | 0.0131 |
+| 5 | honcho | 17.176 | 19.091 | 15.452 | 82.4% (90.6) | 0.2941 | 0.0304 |
+| 6 | reme | 11.052 | 11.291 | 10.818 | 74.0% (81.4) | 0.2695 | 0.0207 |
+| 7 | graphiti | 10.030 | 9.967 | 10.092 | 70.9% (78.0) | 0.4946 | 0.0341 |
+| 8 | mem0_oss | 9.266 | 11.996 | 7.158 | 62.0% (68.2) | 0.0224 | 0.0166 |
+| 9 | letta | 7.780 | 7.568 | 7.998 | 52.2% (57.4) | 0.3984 | 0.0254 |
+| 10 | memobase | −2.089 | −1.715 | −2.545 | 21.5% (23.6) | 0.0526 | 0.0155 |
+| 11 | sqlite_fts5 | −6.142 | −4.364 | −8.644 | 69.3% (76.2) | 0.0000 | 0.0203 |
+| 12 | cognee | −60.016 | −66.072 | −54.516 | 59.6% (65.6) | 0.5218 | 0.0267 |
+| 13 | supermemory | −751.512 | −815.590 | −692.468 | 52.4% (57.6) | 1.0032 | 0.0568 |
 
-LedgerMind ranks **first of 13 memory systems** on the composite index `I_final` and on `S_build`, and second on `S_agent` (behind langmem at 43.534). `claude_mem` has higher field accuracy (98.0%) but ranks third on `I_final` (38.835). Against the `raw_history` baseline (`I_final` 27.949, 100% accuracy, `$0.2441` agent spend), LedgerMind uses about 12× less agent-side spend (`$0.0201`), while its total build + agent cost (`$0.2482`) is roughly 1.7% higher (`raw_history` total is `$0.2441`). The `no_memory` calibration anchor scores 0% accuracy.
+LedgerMind ranks **first of 13 memory systems** on the MemROI Index and on the build score, and second on the agent score (behind langmem at 43.534). claude_mem has higher field accuracy (98.0%) but ranks third on the MemROI Index (38.835). Against the raw-history baseline (MemROI Index 27.949, 100% accuracy, $0.2441 agent spend), LedgerMind uses about 12× less agent-side spend ($0.0201), while its total build + agent cost ($0.2482) is roughly 1.7% higher (raw_history total is $0.2441). The no-memory calibration anchor scores 0% accuracy.
 
-The index combines correctness (`Q`), build cost and agent cost with default weights `λ=10` and `w=0.50`, normalized by the median across the 13 memory arms (`M_build=0.29414218`, `M_agent=0.02068598`). Costs are simulated empty-cache prices excluding judging; whiskers are 5-repeat min–max, not confidence intervals. The 658 judged field rows (451 upgrades, 207 refusals) were scored by `opencode/deepseek-v4.1-flash` on 2026-12-15; this is not a human audit.
+The MemROI Index combines accuracy with build and agent cost, using the benchmark's default settings, with costs normalised against the median of the 13 memory systems. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 658 judged field rows (451 upgrades, 207 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash) on 2026-12-15; this is not a human audit.
 
 Sources: [MemROI leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard) · [dataset v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) · [memroi code](https://github.com/sl4m3/memroi).
 
