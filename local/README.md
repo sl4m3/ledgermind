@@ -342,12 +342,11 @@ must implement strict JSON Schema structured outputs; plain JSON mode is not a
 substitute. The installer defaults to `meta/muse-ember` with the primary
 OpenRouter route `google-vertex/global`. Alternative models are supported only
 when they satisfy the same capability requirements. Historical provider-backed
-benchmark and integration runs used `deepseek/deepseek-v4-flash-0731` (see the
-root README). The installer verifies strict structured-output support with a
-real provider probe. For OpenRouter it queries
-the selected model's current endpoints, lists only providers advertising
-strict structured outputs, and lets the user choose one primary route and at
-most one fallback. The same restricted route chain and
+benchmark and integration runs used `deepseek/deepseek-v4-flash-0731`. The
+installer verifies strict structured-output support with a real provider probe.
+For OpenRouter it queries the selected model's current endpoints, lists only
+providers advertising strict structured outputs, and lets the user choose one
+primary route and at most one fallback. The same restricted route chain and
 `require_parameters=true` are used during the probe and every production
 request; automatic provider routing is disabled. A capability verified on one
 model/route cannot be reused after either changes.

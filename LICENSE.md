@@ -209,7 +209,7 @@ programs in this repository. It is not the licence of every directory:
 
 | Path | Licence |
 |---|---|
-| root documentation, `skills/`, `benchmarks/`, `assets/` | Apache-2.0 |
+| root documentation, `skills/`, `assets/` | Apache-2.0 |
 | `protocol/` | Apache-2.0 |
 | `integrations/` | Apache-2.0 |
 | `cloud/` (installer script and channel docs) | Apache-2.0 |

@@ -276,7 +276,7 @@
   `runtime.endpoint_failover`) so agent hooks stay resilient across port changes.
 - Achieved 24/24 probes and 73/73 semantic fields (100%) on the 8-arm Memory
   Lifecycle Benchmark (`2026-11-22`) at `$0.345350` total cost and 269,844 agent
-  input tokens.
+  input tokens (historical run; superseded by the MemROI leaderboard).
 
 ## 4.1.0 - 2026-09-20
 

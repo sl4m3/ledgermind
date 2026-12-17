@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="#memory-lifecycle-benchmark">Benchmark</a> ·
+  <a href="#memroi-benchmark">Benchmark</a> ·
   <a href="#cloud-vs-local">Cloud vs Local</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#supported-agents">Supported agents</a> ·
@@ -57,29 +57,36 @@ Production rollout
 
 ---
 
-## Memory Lifecycle Benchmark
+## MemROI Benchmark
 
-Evaluated on real project history across **12 scenarios** in four families—**E** (execution), **I** (identity), **K** (knowledge evolution), and **R** (delivery)—with **24 probes** and **73 checked fields** across **8 configurations** on the same frozen corpus, scored by a completed manual semantic review.
+Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-15): benchmark `1.0.0`, protocol `v9`, rubric `v3`, corpus `v5`. The snapshot covers **13 memory systems** (plus `raw_history` and `no_memory` anchors) on **24 probes** and **110 judged fields**, with five repeats per arm.
 
-| Configuration | Version | Semantic (24 probes / 73 fields) | Agent input tokens | Agent cost (24 probes) | Total cost |
-|---|---:|---:|---:|---:|---:|
-| **LedgerMind** | 5.0.0 | **24/24, 73/73** | **269,844** | **$0.023185** | **$0.345350** |
-| Raw history | — | 24/24, 73/73 | 14,531,917 | $0.407496 | $0.407496 |
-| ReMe | 0.4.2.3 | 24/24, 73/73 | 366,693 | $0.023676 | $1.085034 |
-| Claude-Mem | 16.0.4 | 22/24, 68/73 | 514,426 | $0.032235 | $0.607301 |
-| Cognee | 1.6.10 | 21/24, 68/73 | 79,039 | $0.012222 | $0.765784 |
-| Hindsight | 1.2.3 | 19/24, 66/73 | 500,616 | $0.033248 | $1.585927 |
-| Mem0 OSS | 2.2.1 | 18/24, 60/73 | 172,064 | $0.019947 | $0.288878 |
-| Supermemory Local | 0.0.9 | 15/24, 57/73 | 162,023 | $0.024472 | $0.893317 |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/memroi-index-dark.svg">
+  <img src="assets/memroi-index-light.svg" alt="MemROI v9-season1 composite index I_final for 13 memory systems: LedgerMind ranks first at 42.08, ahead of langmem at 40.99 and claude_mem at 38.84; cognee and supermemory are off-scale below -10." width="960" height="640">
+</picture>
 
-![Semantic accuracy versus total cost](benchmarks/memory-lifecycle-2026-11-22/accuracy-vs-cost.svg)
+| Rank | System | I_final | S_build | S_agent | Accuracy (110 fields) | Probes (24) | Build $ | Agent $ |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **LedgerMind 5.7.0** | **42.083** | **44.340** | 39.940 | 96.7% (106.4) | 20.6 | 0.2281 | 0.0201 |
+| 2 | langmem | 40.989 | 38.592 | 43.534 | 95.6% (105.2) | 19.6 | 0.3350 | 0.0185 |
+| 3 | claude_mem | 38.835 | 38.651 | 39.021 | 98.0% (107.8) | 21.8 | 0.4143 | 0.0287 |
+| 4 | hindsight | 32.846 | 31.557 | 34.188 | 82.0% (90.2) | 12.8 | 0.2261 | 0.0131 |
+| 5 | honcho | 17.176 | 19.091 | 15.452 | 82.4% (90.6) | 13.2 | 0.2941 | 0.0304 |
+| 6 | reme | 11.052 | 11.291 | 10.818 | 74.0% (81.4) | 10.8 | 0.2695 | 0.0207 |
+| 7 | graphiti | 10.030 | 9.967 | 10.092 | 70.9% (78.0) | 8.6 | 0.4946 | 0.0341 |
+| 8 | mem0_oss | 9.266 | 11.996 | 7.158 | 62.0% (68.2) | 5.2 | 0.0224 | 0.0166 |
+| 9 | letta | 7.780 | 7.568 | 7.998 | 52.2% (57.4) | 2.8 | 0.3984 | 0.0254 |
+| 10 | memobase | −2.089 | −1.715 | −2.545 | 21.5% (23.6) | 0.6 | 0.0526 | 0.0155 |
+| 11 | sqlite_fts5 | −6.142 | −4.364 | −8.644 | 69.3% (76.2) | 11.0 | 0.0000 | 0.0203 |
+| 12 | cognee | −60.016 | −66.072 | −54.516 | 59.6% (65.6) | 7.0 | 0.5218 | 0.0267 |
+| 13 | supermemory | −751.512 | −815.590 | −692.468 | 52.4% (57.6) | 9.6 | 1.0032 | 0.0568 |
 
-- **Versus Raw history:** both reach 24/24, but Raw history feeds the agent **14,531,917 input tokens (53.9× LedgerMind)** at **$0.407496 query cost (17.6× LedgerMind)**. LedgerMind maintains a compact store of 1,343 active knowledge values across 195 memory objects.
-- **Versus ReMe:** ReMe reaches 24/24 at **$1.085034 total cost (3.14× LedgerMind)** and depends on two accepted borderlines (`blocked` in `E2-P1.test_status` and listing five scales instead of `5` in `R2-P2`; a stricter reading puts ReMe at **22/24, 71/73**).
+LedgerMind ranks **first of 13 memory systems** on the composite index `I_final` and on `S_build`, and second on `S_agent` (behind langmem at 43.534). `claude_mem` has higher field accuracy (98.0%) but ranks third on `I_final` (38.835). Against the `raw_history` baseline (`I_final` 27.949, 100% accuracy, `$0.2441` agent spend), LedgerMind uses about 12× less agent-side spend (`$0.0201`), while its total build + agent cost (`$0.2482`) is roughly 1.7% higher (`raw_history` total is `$0.2441`). The `no_memory` calibration anchor scores 0% accuracy.
 
-> **Reproducibility pins:** Corpus `sha256:1fd4d52163294f166fd481569bb6ab3f5654852ad0e3bdace72f74ce6158934f`, run config `sha256:645e9b85c1c175c3a16fe45439d2333b55433bf62b0ff22416e8375b51a8cf42`, model `meta/muse-ember` (agent reasoning `low`, memory reasoning `minimal`, route `google-vertex/global`), local 2048d `nemotron-3-embed-1b-bf16` embeddings (Claude-Mem used its built-in 384d ONNX model; Supermemory used a 2000d Matryoshka slice).
+The index combines correctness (`Q`), build cost and agent cost with default weights `λ=10` and `w=0.50`, normalized by the median across the 13 memory arms (`M_build=0.29414218`, `M_agent=0.02068598`). Costs are simulated empty-cache prices excluding judging; whiskers are 5-repeat min–max, not confidence intervals. The 658 judged field rows (451 upgrades, 207 refusals) were scored by `opencode/deepseek-v4.1-flash` on 2026-12-15; this is not a human audit.
 
-See [`BENCHMARK.md`](BENCHMARK.md) and [`benchmarks/memory-lifecycle-2026-11-22/README.md`](benchmarks/memory-lifecycle-2026-11-22/README.md).
+Sources: [MemROI leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard) · [dataset v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) · [memroi code](https://github.com/sl4m3/memroi).
 
 ---
 
@@ -118,7 +125,7 @@ irm https://ledgermind.org/install-cloud.ps1 | iex
 - Prebuilt `5.7.0` installer: Linux `x86_64` with `glibc >= 2.34` (`bubblewrap` / `bwrap`)
 - Builds are published for Linux `x86_64` only (glibc 2.34+). macOS, Windows and Linux on ARM are not available yet; Core startup fails closed if platform sandboxing is unavailable
 - At least one supported agent installed
-- An OpenAI-compatible generation model supporting **strict JSON Schema structured outputs** (120B+ parameters recommended; benchmark used `meta/muse-ember`, integration checks used `deepseek/deepseek-v4-flash-0731`)
+- An OpenAI-compatible generation model supporting **strict JSON Schema structured outputs** (120B+ parameters recommended; integration checks used `deepseek/deepseek-v4-flash-0731`)
 - An OpenAI-compatible embedding API or the signed local embedding runtime (CPU, NVIDIA CUDA, or AMD ROCm)
 
 **Install interactively** (opens a local setup wizard at `127.0.0.1` in your browser on desktop Linux, or falls back to the terminal wizard over SSH / `--cli`):
@@ -254,7 +261,7 @@ This repository is the public half of LedgerMind (the proprietary Core, Cloud ba
 | [`integrations/`](integrations) | 13 agent adapters and capture runtime | Apache-2.0 |
 | [`local/`](local) | LedgerMind Local `5.x` CLI, supervisor, installer, tests | [BUSL-1.1](local/LICENSE) |
 | [`cloud/`](cloud) | Cloud Connector channel (`cloud-v*`) | Apache-2.0 |
-| [`skills/`](skills), [`benchmarks/`](benchmarks) | Agent discovery skill and `2026-11-22` benchmark evidence | Apache-2.0 |
+| [`skills/`](skills) | Agent discovery skill | Apache-2.0 |
 | [GitHub Releases](https://github.com/sl4m3/ledgermind/releases) | Signed `install.sh`, `5.x` bundles, and `cloud-v*` archives | Per-package terms |
 
 Local's Business Source License 1.1 permits internal-tool and non-commercial use under its Additional Use Grant and converts to GPLv3-or-later on the Change Date stated in [`local/LICENSE`](local/LICENSE). For commercial licensing or enterprise evaluation, contact [s.zotov@ledgermind.org](mailto:s.zotov@ledgermind.org).

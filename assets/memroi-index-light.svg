@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+  <title id="title">MemROI v9-season1 composite index I_final for 13 memory systems</title>
+  <desc id="desc">Horizontal bar chart of the MemROI v9-season1 composite index I_final for 13 memory systems. LedgerMind ranks first at 42.08, ahead of langmem at 40.99 and claude_mem at 38.84. Bars below −10 are clipped; exact values are labelled: cognee −60.02 (off-scale) and supermemory −751.51 (off-scale).</desc>
+  <rect x="0" y="0" width="960" height="640" fill="#ffffff"/>
+  <text x="150" y="34" font-size="20" font-weight="700" fill="#111111">MemROI v9-season1 — I_final by memory system</text>
+  <text x="150" y="55" font-size="13" fill="#5a5a5a">Snapshot 2026-12-15 · 13 memory arms · 24 probes · 110 judged fields · higher is better</text>
+  <g>
+    <line x1="150.00" y1="72" x2="150.00" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+    <text x="150.00" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">−10</text>
+    <line x1="275.45" y1="72" x2="275.45" y2="540" stroke="#111111" stroke-width="1.6"/>
+    <text x="275.45" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">0</text>
+    <line x1="400.91" y1="72" x2="400.91" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+    <text x="400.91" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">10</text>
+    <line x1="526.36" y1="72" x2="526.36" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+    <text x="526.36" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">20</text>
+    <line x1="651.82" y1="72" x2="651.82" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+    <text x="651.82" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">30</text>
+    <line x1="777.27" y1="72" x2="777.27" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+    <text x="777.27" y="560" font-size="12" text-anchor="middle" fill="#5a5a5a">40</text>
+  </g>
+  <g>
+    <text x="138" y="100.5" font-size="13" text-anchor="end" font-weight="700" fill="#111111">LedgerMind 5.7.0</text>
+    <rect x="275.45" y="84.0" width="527.95" height="24" fill="#2563eb" fill-opacity="1"/>
+    <text x="809.40" y="100.5" font-size="12" font-weight="700" text-anchor="start" fill="#111111">42.08</text>
+    <text x="138" y="135.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">LangMem</text>
+    <rect x="275.45" y="119.0" width="514.23" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="795.68" y="135.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">40.99</text>
+    <text x="138" y="170.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Claude-Mem</text>
+    <rect x="275.45" y="154.0" width="487.20" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="768.66" y="170.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">38.84</text>
+    <text x="138" y="205.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Hindsight</text>
+    <rect x="275.45" y="189.0" width="412.07" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="693.52" y="205.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">32.85</text>
+    <text x="138" y="240.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Honcho</text>
+    <rect x="275.45" y="224.0" width="215.48" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="496.94" y="240.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">17.18</text>
+    <text x="138" y="275.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">ReMe</text>
+    <rect x="275.45" y="259.0" width="138.65" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="420.11" y="275.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">11.05</text>
+    <text x="138" y="310.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Graphiti</text>
+    <rect x="275.45" y="294.0" width="125.83" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="407.29" y="310.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">10.03</text>
+    <text x="138" y="345.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Mem0 OSS</text>
+    <rect x="275.45" y="329.0" width="116.25" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="397.70" y="345.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">9.27</text>
+    <text x="138" y="380.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Letta</text>
+    <rect x="275.45" y="364.0" width="97.60" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="379.06" y="380.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">7.78</text>
+    <text x="138" y="415.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Memobase</text>
+    <rect x="249.25" y="399.0" width="26.21" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="243.25" y="415.5" font-size="12" font-weight="400" text-anchor="end" fill="#5a5a5a">−2.09</text>
+    <text x="138" y="450.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">SQLite FTS5</text>
+    <rect x="198.40" y="434.0" width="77.05" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <text x="192.40" y="450.5" font-size="12" font-weight="400" text-anchor="end" fill="#5a5a5a">−6.14</text>
+    <text x="138" y="485.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Cognee</text>
+    <rect x="150.00" y="469.0" width="125.45" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <rect x="152.0" y="469.0" width="20" height="24" fill="#ffffff"/>
+    <line x1="156.0" y1="491.0" x2="164.0" y2="471.0" stroke="#5a5a5a" stroke-width="1.8"/>
+    <line x1="162.0" y1="491.0" x2="170.0" y2="471.0" stroke="#5a5a5a" stroke-width="1.8"/>
+    <text x="283.45" y="485.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">−60.02 (off-scale)</text>
+    <text x="138" y="520.5" font-size="13" text-anchor="end" font-weight="400" fill="#5a5a5a">Supermemory</text>
+    <rect x="150.00" y="504.0" width="125.45" height="24" fill="#5a5a5a" fill-opacity="0.45"/>
+    <rect x="152.0" y="504.0" width="20" height="24" fill="#ffffff"/>
+    <line x1="156.0" y1="526.0" x2="164.0" y2="506.0" stroke="#5a5a5a" stroke-width="1.8"/>
+    <line x1="162.0" y1="526.0" x2="170.0" y2="506.0" stroke="#5a5a5a" stroke-width="1.8"/>
+    <text x="283.45" y="520.5" font-size="12" font-weight="400" text-anchor="start" fill="#5a5a5a">−751.51 (off-scale)</text>
+  </g>
+  <line x1="150" y1="540" x2="840" y2="540" stroke="#d0d0d0" stroke-width="1"/>
+  <text x="150" y="588" font-size="11" fill="#5a5a5a">Bars below −10 are clipped; exact values are labelled.</text>
+</svg>
