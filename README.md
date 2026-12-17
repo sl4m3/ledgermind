@@ -59,7 +59,7 @@ Production rollout
 
 ## MemROI Benchmark
 
-Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (reissued 2026-12-17): benchmark 1.0.1, protocol v9, rubric v3, corpus v5. The snapshot covers **13 memory systems** (plus raw-history and no-memory anchors) on **110 judged fields**, with five repeats per arm.
+Evaluated on the public MemROI benchmark, snapshot [v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-17): benchmark 1.0.1, protocol v9, rubric v3, corpus v5. The snapshot covers 13 memory systems plus raw-history and no-memory anchors on 110 judged fields, with five repeats per arm.
 
 <p align="center">
   <a href="https://huggingface.co/spaces/memroi/memroi-leaderboard">
@@ -87,9 +87,9 @@ Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://hu
 | 12 | cognee | −61.746 | −69.935 | −54.516 | 59.6% (65.6) | 0.5218 | 0.0267 |
 | 13 | supermemory | −777.624 | −873.253 | −692.468 | 52.4% (57.6) | 1.0032 | 0.0568 |
 
-LedgerMind ranks **first of 13 memory systems** on the MemROI Index and on the build score, and second on the agent score (behind langmem at 43.534). claude_mem has higher field accuracy (98.0%) but ranks third on the MemROI Index (37.837). Against the raw-history baseline (MemROI Index 27.949, 100% accuracy, $0.2441 agent spend), LedgerMind uses about 12× less agent-side spend ($0.0201), while its total build + agent cost ($0.2482) is roughly 1.7% higher (raw-history total is $0.2441). The no-memory calibration anchor scores 0% accuracy.
+LedgerMind ranks **first of 13 memory systems** on the MemROI Index and on the build score, second on the agent score (behind langmem at 43.534). claude_mem has higher field accuracy (98.0%) but ranks third on the MemROI Index (37.837). Against the raw-history baseline (MemROI Index 27.949, 100% accuracy, $0.2441 agent spend), LedgerMind's agent-side spend is about 12× cheaper ($0.0201), while its total build + agent cost ($0.2482) is roughly 1.7% higher (raw-history total is $0.2441). The no-memory calibration anchor scores 0% accuracy.
 
-The MemROI Index combines accuracy with build and agent cost, using the benchmark's default settings, with costs normalised against the median of the 13 memory systems. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 650 judged field rows (443 upgrades, 207 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash) on 2026-12-15; the honcho re-runs were reviewed on 2026-12-17; this is not a human audit.
+The MemROI Index combines accuracy with build and agent cost, using the benchmark's default settings, with costs normalised against the median of the 13 memory systems. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 650 judged field rows (443 upgrades, 207 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash) on 2026-12-17; this is not a human audit.
 
 Sources: [MemROI leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard) · [dataset v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) · [memroi code](https://github.com/sl4m3/memroi).
 
