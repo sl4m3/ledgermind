@@ -59,7 +59,7 @@ Production rollout
 
 ## MemROI Benchmark
 
-Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-15): benchmark 1.0.0, protocol v9, rubric v3, corpus v5. The snapshot covers **13 memory systems** (plus raw-history and no-memory anchors) on **110 judged fields**, with five repeats per arm.
+Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (reissued 2026-12-17): benchmark 1.0.1, protocol v9, rubric v3, corpus v5. The snapshot covers **13 memory systems** (plus raw-history and no-memory anchors) on **110 judged fields**, with five repeats per arm.
 
 <p align="center">
   <a href="https://huggingface.co/spaces/memroi/memroi-leaderboard">
@@ -73,23 +73,23 @@ Evaluated on the public **MemROI** benchmark, snapshot [`v9-season1`](https://hu
 
 | Rank | System | MemROI Index | Build score | Agent score | Accuracy (110 fields) | Build $ | Agent $ |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| **1** | **LedgerMind 5.7.0** | **42.083** | **44.340** | 39.940 | 96.7% (106.4) | 0.2281 | 0.0201 |
-| 2 | langmem | 40.989 | 38.592 | 43.534 | 95.6% (105.2) | 0.3350 | 0.0185 |
-| 3 | claude_mem | 38.835 | 38.651 | 39.021 | 98.0% (107.8) | 0.4143 | 0.0287 |
-| 4 | hindsight | 32.846 | 31.557 | 34.188 | 82.0% (90.2) | 0.2261 | 0.0131 |
-| 5 | honcho | 17.176 | 19.091 | 15.452 | 82.4% (90.6) | 0.2941 | 0.0304 |
-| 6 | reme | 11.052 | 11.291 | 10.818 | 74.0% (81.4) | 0.2695 | 0.0207 |
-| 7 | graphiti | 10.030 | 9.967 | 10.092 | 70.9% (78.0) | 0.4946 | 0.0341 |
-| 8 | mem0_oss | 9.266 | 11.996 | 7.158 | 62.0% (68.2) | 0.0224 | 0.0166 |
-| 9 | letta | 7.780 | 7.568 | 7.998 | 52.2% (57.4) | 0.3984 | 0.0254 |
-| 10 | memobase | −2.089 | −1.715 | −2.545 | 21.5% (23.6) | 0.0526 | 0.0155 |
+| **1** | **LedgerMind 5.7.0** | **41.267** | **42.638** | 39.940 | 96.7% (106.4) | 0.2281 | 0.0201 |
+| 2 | langmem | 40.026 | 36.801 | 43.534 | 95.6% (105.2) | 0.3350 | 0.0185 |
+| 3 | claude_mem | 37.837 | 36.689 | 39.021 | 98.0% (107.8) | 0.4143 | 0.0287 |
+| 4 | hindsight | 32.212 | 30.351 | 34.188 | 82.0% (90.2) | 0.2261 | 0.0131 |
+| 5 | honcho | 24.640 | 26.684 | 22.752 | 83.6% (92.0) | 0.2612 | 0.0271 |
+| 6 | reme | 10.818 | 10.818 | 10.818 | 74.0% (81.4) | 0.2695 | 0.0207 |
+| 7 | graphiti | 9.754 | 9.427 | 10.092 | 70.9% (78.0) | 0.4946 | 0.0341 |
+| 8 | mem0_oss | 9.237 | 11.919 | 7.158 | 62.0% (68.2) | 0.0224 | 0.0166 |
+| 9 | letta | 7.583 | 7.189 | 7.998 | 52.2% (57.4) | 0.3984 | 0.0254 |
+| 10 | memobase | −2.103 | −1.738 | −2.545 | 21.5% (23.6) | 0.0526 | 0.0155 |
 | 11 | sqlite_fts5 | −6.142 | −4.364 | −8.644 | 69.3% (76.2) | 0.0000 | 0.0203 |
-| 12 | cognee | −60.016 | −66.072 | −54.516 | 59.6% (65.6) | 0.5218 | 0.0267 |
-| 13 | supermemory | −751.512 | −815.590 | −692.468 | 52.4% (57.6) | 1.0032 | 0.0568 |
+| 12 | cognee | −61.746 | −69.935 | −54.516 | 59.6% (65.6) | 0.5218 | 0.0267 |
+| 13 | supermemory | −777.624 | −873.253 | −692.468 | 52.4% (57.6) | 1.0032 | 0.0568 |
 
-LedgerMind ranks **first of 13 memory systems** on the MemROI Index and on the build score, and second on the agent score (behind langmem at 43.534). claude_mem has higher field accuracy (98.0%) but ranks third on the MemROI Index (38.835). Against the raw-history baseline (MemROI Index 27.949, 100% accuracy, $0.2441 agent spend), LedgerMind uses about 12× less agent-side spend ($0.0201), while its total build + agent cost ($0.2482) is roughly 1.7% higher (raw-history total is $0.2441). The no-memory calibration anchor scores 0% accuracy.
+LedgerMind ranks **first of 13 memory systems** on the MemROI Index and on the build score, and second on the agent score (behind langmem at 43.534). claude_mem has higher field accuracy (98.0%) but ranks third on the MemROI Index (37.837). Against the raw-history baseline (MemROI Index 27.949, 100% accuracy, $0.2441 agent spend), LedgerMind uses about 12× less agent-side spend ($0.0201), while its total build + agent cost ($0.2482) is roughly 1.7% higher (raw-history total is $0.2441). The no-memory calibration anchor scores 0% accuracy.
 
-The MemROI Index combines accuracy with build and agent cost, using the benchmark's default settings, with costs normalised against the median of the 13 memory systems. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 658 judged field rows (451 upgrades, 207 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash) on 2026-12-15; this is not a human audit.
+The MemROI Index combines accuracy with build and agent cost, using the benchmark's default settings, with costs normalised against the median of the 13 memory systems. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 650 judged field rows (443 upgrades, 207 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash) on 2026-12-15; the honcho re-runs were reviewed on 2026-12-17; this is not a human audit.
 
 Sources: [MemROI leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard) · [dataset v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) · [memroi code](https://github.com/sl4m3/memroi).
 
