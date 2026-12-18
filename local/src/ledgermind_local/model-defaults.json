@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generation": {
-    "openrouter": "meta/muse-ember",
+    "openrouter": "meta/muse-ember-1.1",
     "openrouter_route": "google-vertex/global",
     "nvidia_nim": "nvidia/nemotron-3-super-120b-a12b"
   },

@@ -339,7 +339,7 @@ Provider credentials and persisted configuration are private (`0600`).
 
 Use a generation model with at least 120B parameters. Its provider endpoint
 must implement strict JSON Schema structured outputs; plain JSON mode is not a
-substitute. The installer defaults to `meta/muse-ember` with the primary
+substitute. The installer defaults to `meta/muse-ember-1.1` with the primary
 OpenRouter route `google-vertex/global`. Alternative models are supported only
 when they satisfy the same capability requirements. Historical provider-backed
 benchmark and integration runs used `deepseek/deepseek-v4-flash-0731`. The

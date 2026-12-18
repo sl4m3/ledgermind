@@ -37,7 +37,7 @@ class LocalVersionlessNamesTests(unittest.TestCase):
     def test_external_model_literal_allowance_is_exact(self) -> None:
         gate = _load_gate()
         path = "tests/unit/installer/test_model_defaults.py"
-        self.assertEqual(gate._EXTERNAL_MODEL_LITERALS[path], {"meta/muse-ember"})
+        self.assertEqual(gate._EXTERNAL_MODEL_LITERALS[path], {"meta/muse-ember-1.1"})
         # The retained e2e fixture literal is allowed only at its own consumer,
         # and it still contains a version token that the gate must recognise.
         e2e_path = "tests/container/e2e/run-real-api-e2e.sh"

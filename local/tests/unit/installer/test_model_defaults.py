@@ -29,7 +29,7 @@ def _config() -> SimpleNamespace:
 def test_packaged_defaults_are_valid_and_exposed_by_wizard() -> None:
     defaults = load_model_defaults()
 
-    assert defaults.generation_openrouter == "meta/muse-ember"
+    assert defaults.generation_openrouter == "meta/muse-ember-1.1"
     assert defaults.generation_openrouter_route == "google-vertex/global"
     assert defaults.generation_nvidia_nim == "nvidia/nemotron-3-super-120b-a12b"
     assert defaults.embedding_api == "nvidia/nemotron-3.5-embed-1b:free"
@@ -92,7 +92,7 @@ def test_override_file_can_set_openrouter_route(tmp_path, monkeypatch) -> None:
     load_model_defaults.cache_clear()
     try:
         defaults = load_model_defaults()
-        assert defaults.generation_openrouter == "meta/muse-ember"
+        assert defaults.generation_openrouter == "meta/muse-ember-1.1"
         assert defaults.generation_openrouter_route == "private/primary-route"
     finally:
         load_model_defaults.cache_clear()

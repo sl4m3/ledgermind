@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The default OpenRouter generation model for the wizard and fresh installs is now `meta/muse-ember-1.1` on route `google-vertex/global`. Existing installs keep the model saved in their configuration until it is changed.
+
 ## 5.7.0 - 2026-12-15
 
 ### Added

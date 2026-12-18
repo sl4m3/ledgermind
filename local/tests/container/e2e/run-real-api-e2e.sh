@@ -212,6 +212,6 @@ echo \"REAL API E2E RECALL PASSED:\"
 printf \"%s\n\" \"\$HOOK_RECALL\" | jq -c .
 ~/.local/bin/ledgermind runtime release --lease-id \"\$LEASE_ID\" --json >/dev/null || { echo \"runtime release failed\" >&2; exit 1; }
 ~/.local/bin/ledgermind runtime stop --force --json >/dev/null || { echo \"runtime stop failed\" >&2; exit 1; }
-echo \"=== REAL API DOCKER E2E PASSED (meta/muse-ember + Vertex + Nemotron-3.5 + Decisions + HookRecall) ===\"
+echo \"=== REAL API DOCKER E2E PASSED (meta/muse-ember-1.1 + Vertex + Nemotron-3.5 + Decisions + HookRecall) ===\"
 "
 '
