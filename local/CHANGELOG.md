@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 5.7.1 - 2026-12-18
 
 ### Changed
 
