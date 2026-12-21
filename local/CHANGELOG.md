@@ -1,10 +1,10 @@
 # Changelog
 
-## 5.7.2 - 2026-12-21
+## 5.8.0 - 2026-12-21
 
 ### Changed
 
-- When knowledge is recalled, the best matches found from different angles are now all kept and duplicates are shown once, so the strongest and most recent entries are no longer crowded out by weaker or repeated older ones. How much knowledge is recalled now follows how clearly the best matches stand out.
+- When knowledge is recalled, the best matches found from different angles are now all kept and duplicates are shown once, so the strongest and most recent entries are no longer crowded out by weaker or repeated older ones. How much knowledge is recalled now follows how clearly the best matches stand out, so recalled context is much leaner at the same accuracy and lower cost.
 
 ### Fixed
 
