@@ -806,13 +806,21 @@ def create_context_router(
                         if selection_status == "reranked"
                         else None
                     )
+                    effective_dependency_links = (
+                        _explicit_semantic_dependency_links(ranked)
+                        if (
+                            selection_status == "reranked"
+                            and payload.schema_version in {4, 5}
+                        )
+                        else pipeline.get("dependency_links")
+                    )
                     selected, injection, tokens, packing = pack_items_with_dependencies(
                         ranked,
                         original,
                         payload.query_language,
                         soft_budget=int(getattr(reranker_config, "soft_budget", 4096)),
                         token_counter=counter,
-                        dependency_links=pipeline.get("dependency_links"),
+                        dependency_links=effective_dependency_links,
                         max_items=int(getattr(reranker_config, "max_items", 32)),
                         selection_policy=(
                             getattr(reranker_config, "selection_policy", "adaptive_k")
@@ -1172,6 +1180,36 @@ _RERANK_ERRORS = (
     TypeError,
     ValueError,
 )
+
+
+def _explicit_semantic_dependency_links(
+    items: Sequence[Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    """Collect explicit graph dependencies declared in ``semantic_safety``.
+
+    In reranked semantic delivery (schema 4/5), same-object Constraint,
+    Decision, and Procedure values are already in the candidate pool and scored
+    by both bi-encoder and cross-encoder; only explicit
+    ``semantic_safety.dependencies`` links should bypass ``adaptive_k``.
+    """
+
+    links: dict[str, list[str]] = {}
+    for item in items:
+        value_id = str(item.get("value_id") or "")
+        safety = item.get("semantic_safety")
+        if not value_id or not isinstance(safety, Mapping):
+            continue
+        deps = safety.get("dependencies")
+        if not isinstance(deps, Sequence) or isinstance(deps, (str, bytes)):
+            continue
+        required_ids = [
+            str(dep["required_value_id"])
+            for dep in deps
+            if isinstance(dep, Mapping) and dep.get("required_value_id")
+        ]
+        if required_ids:
+            links[value_id] = required_ids
+    return links
 
 
 def _truncate_context_query(text: str, limit: int) -> str:

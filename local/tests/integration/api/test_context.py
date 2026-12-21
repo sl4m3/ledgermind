@@ -429,6 +429,95 @@ def test_internal_core_dependency_links_survive_public_context_projection():
     assert "retrieval_diagnostics" not in payload
 
 
+def test_reranked_semantic_delivery_ignores_heuristic_links_but_keeps_explicit_safety_deps():
+    from types import SimpleNamespace
+
+    class Gateway(_Gateway):
+        def retrieve_context(self, request):
+            original = super().retrieve_context(request).payload
+            base = original["items"][0]
+            original["items"] = [
+                {
+                    **base,
+                    "value_id": "v-hit",
+                    "content": "MagneticButton wraps the entire niche card.",
+                    "relevance": 0.90,
+                    "semantic_safety": {
+                        "dependencies": [
+                            {
+                                "required_value_id": "v-explicit-dep",
+                                "required_content_digest": "sha256:dep",
+                                "source_event_id": "ev-1",
+                                "state": "revalidation_required",
+                            }
+                        ],
+                        "scope_checks": [],
+                    },
+                    "requires_revalidation": True,
+                },
+                {
+                    **base,
+                    "value_id": "v-explicit-dep",
+                    "facet": "procedure",
+                    "explanation": {**base["explanation"], "item_facet": "procedure"},
+                    "content": "Explicit required rule for MagneticButton.",
+                    "relevance": 0.20,
+                    "semantic_safety": {"dependencies": [], "scope_checks": []},
+                    "requires_revalidation": False,
+                },
+                {
+                    **base,
+                    "value_id": "v-stale-constraint",
+                    "facet": "constraint",
+                    "explanation": {**base["explanation"], "item_facet": "constraint"},
+                    "content": "Old unrelated constraint about heading placement.",
+                    "relevance": 0.15,
+                    "semantic_safety": {"dependencies": [], "scope_checks": []},
+                    "requires_revalidation": False,
+                },
+            ]
+            original["retrieval_diagnostics"] = {
+                "pipeline": {
+                    "dependency_links": {
+                        "v-hit": ["v-stale-constraint", "v-explicit-dep"]
+                    }
+                }
+            }
+            original["memory_injection"]["item_count"] = 3
+            return RetrieveContextResult(original)
+
+    class Reranker:
+        def score(self, query, documents):
+            del query
+            return [0.99 if "MagneticButton wraps" in doc else 0.02 for doc in documents]
+
+    app = FastAPI()
+    app.include_router(
+        create_context_router(
+            lambda: "token",
+            Gateway(),
+            max_body_bytes=100_000,
+            query_embedder=_Embedder(),
+            reranker=Reranker(),
+            reranker_config=SimpleNamespace(
+                soft_budget=100_000,
+                selection_policy="adaptive_k",
+                adaptive_k_z=0.25,
+                adaptive_k_high_guarantee=False,
+            ),
+        )
+    )
+    response = TestClient(app).post(
+        "/context/retrieve",
+        json={"schema_version": 5, "memory_space_id": "space", "query": "deployment"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["delivered_value_ids"] == ["v-hit", "v-explicit-dep"]
+    assert "v-stale-constraint" not in payload["delivered_value_ids"]
+    assert payload["selection_diagnostics"]["dependency_value_ids"] == ["v-explicit-dep"]
+
+
 def test_host_request_time_is_forwarded_to_core():
     gateway = _Gateway()
     app = FastAPI()
