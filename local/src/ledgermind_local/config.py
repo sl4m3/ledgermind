@@ -61,7 +61,7 @@ class RerankerConfig(BaseModel):
     soft_budget: int = Field(default=4096, ge=1)
     max_items: int = Field(default=32, ge=1, le=64)
     selection_policy: Literal["adaptive_k", "hybrid"] = "adaptive_k"
-    adaptive_k_z: float | None = Field(default=0.25, ge=0.0)
+    adaptive_k_z: float | None = Field(default=0.40, ge=0.0)
     adaptive_k_high_guarantee: bool = False
     # Candidate selection is semantic when a reranker exists; formula is kept
     # as an explicit diagnostic/A-B override and for installs without a
