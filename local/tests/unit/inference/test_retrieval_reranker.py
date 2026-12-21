@@ -145,6 +145,7 @@ def test_adaptive_k_largest_drop_and_flat_distribution():
 def test_adaptive_k_is_default_with_explicit_legacy_opt_out():
     assert RerankerConfig().selection_policy == "adaptive_k"
     assert RerankerConfig().soft_budget == 4096
+    assert RerankerConfig().max_items == 32
     assert RerankerConfig(selection_policy="hybrid").selection_policy == "hybrid"
     with pytest.raises(ValueError):
         RerankerConfig(selection_policy="unknown")
@@ -158,7 +159,7 @@ def test_reranker_config_adaptive_k_z_round_trip_and_validation():
 
     assert adaptive_k_z_cutoff([0.9, 0.8, 0.7, 0.2], 0.5)[0] == 2
     assert RerankerConfig().adaptive_k_z == 0.25
-    assert RerankerConfig().adaptive_k_high_guarantee is True
+    assert RerankerConfig().adaptive_k_high_guarantee is False
     assert RerankerConfig(adaptive_k_z=None).adaptive_k_z is None
 
     reranker = RerankerConfig(

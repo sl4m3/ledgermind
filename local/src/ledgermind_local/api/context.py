@@ -500,6 +500,14 @@ def create_context_router(
                 "selection_mode": selection_mode,
             }
             core_items = response_payload["items"]
+            primary_core_scores: dict[str, float] = {
+                str(item["value_id"]): float(item["relevance"])
+                for item in core_items
+                if isinstance(item, Mapping)
+                and item.get("value_id")
+                and isinstance(item.get("relevance"), (int, float))
+                and not isinstance(item.get("relevance"), bool)
+            }
             aspect_views: list[RerankView] = []
             aspect_query_count = 0
             aspect_candidate_count = 0
@@ -511,6 +519,7 @@ def create_context_router(
                 and aspects
             ):
                 aspect_pools: list[list[dict[str, Any]]] = []
+                aspect_core_scores: dict[int, dict[str, float]] = {}
                 aspect_injections: list[Mapping[str, Any]] = []
                 for index, aspect in enumerate(aspects):
                     try:
@@ -558,13 +567,19 @@ def create_context_router(
                     aspect_query_count += 1
                     aspect_items = aspect_payload.get("items")
                     if isinstance(aspect_items, list) and aspect_items:
-                        aspect_pools.append(
-                            [
-                                dict(item)
-                                for item in aspect_items
-                                if isinstance(item, Mapping)
-                            ]
-                        )
+                        copied_aspect_items = [
+                            dict(item)
+                            for item in aspect_items
+                            if isinstance(item, Mapping)
+                        ]
+                        aspect_pools.append(copied_aspect_items)
+                        aspect_core_scores[index] = {
+                            str(item["value_id"]): float(item["relevance"])
+                            for item in copied_aspect_items
+                            if item.get("value_id")
+                            and isinstance(item.get("relevance"), (int, float))
+                            and not isinstance(item.get("relevance"), bool)
+                        }
                     aspect_injection = aspect_payload.get("memory_injection")
                     if isinstance(aspect_injection, Mapping):
                         aspect_injections.append(aspect_injection)
@@ -596,6 +611,7 @@ def create_context_router(
                         RerankView(
                             name=f"aspect:{index}",
                             query=aspect.question,
+                            core_scores=aspect_core_scores.get(index),
                         )
                         for index, aspect in enumerate(aspects)
                     ]
@@ -767,6 +783,7 @@ def create_context_router(
                     has_session_context=bool(session_context),
                     dual_view=retrieval_settings.dual_view_rerank,
                     aspect_views=aspect_views,
+                    primary_core_scores=primary_core_scores or None,
                 )
                 try:
                     counter = (
@@ -780,6 +797,15 @@ def create_context_router(
                     pipeline = (result.payload.get("retrieval_diagnostics") or {}).get(
                         "pipeline"
                     ) or {}
+                    rrf_ranking_scores = (
+                        {
+                            row["value_id"]: row["rrf_score"]
+                            for row in ranking
+                            if "rrf_score" in row
+                        }
+                        if selection_status == "reranked"
+                        else None
+                    )
                     selected, injection, tokens, packing = pack_items_with_dependencies(
                         ranked,
                         original,
@@ -787,7 +813,7 @@ def create_context_router(
                         soft_budget=int(getattr(reranker_config, "soft_budget", 4096)),
                         token_counter=counter,
                         dependency_links=pipeline.get("dependency_links"),
-                        max_items=32,
+                        max_items=int(getattr(reranker_config, "max_items", 32)),
                         selection_policy=(
                             getattr(reranker_config, "selection_policy", "adaptive_k")
                             if selection_status == "reranked"
@@ -796,13 +822,14 @@ def create_context_router(
                         reranker_scores={
                             row["value_id"]: row["reranker_score"] for row in ranking
                         },
+                        ranking_scores=rrf_ranking_scores or None,
                         adaptive_k_z=(
                             getattr(reranker_config, "adaptive_k_z", 0.25)
                             if selection_status == "reranked"
                             else None
                         ),
                         adaptive_k_high_guarantee=bool(
-                            getattr(reranker_config, "adaptive_k_high_guarantee", True)
+                            getattr(reranker_config, "adaptive_k_high_guarantee", False)
                         )
                         if selection_status == "reranked"
                         else False,
@@ -1170,6 +1197,7 @@ def _rerank_candidates(
     has_session_context: bool,
     dual_view: bool,
     aspect_views: Sequence[RerankView] = (),
+    primary_core_scores: Mapping[str, float] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1182,7 +1210,14 @@ def _rerank_candidates(
     """Rank candidates, preferring dual-view and degrading one view at a time."""
 
     if aspect_views:
-        views = [RerankView(name="task", query=effective_query), *aspect_views]
+        views = [
+            RerankView(
+                name="task",
+                query=effective_query,
+                core_scores=primary_core_scores,
+            ),
+            *aspect_views,
+        ]
         if dual_view and has_session_context:
             views.append(RerankView(name="context", query=rerank_query))
         try:
@@ -1237,7 +1272,11 @@ def _rerank_candidates(
     if dual_view and has_session_context:
         try:
             dual_views = [
-                RerankView(name="task", query=effective_query),
+                RerankView(
+                    name="task",
+                    query=effective_query,
+                    core_scores=primary_core_scores,
+                ),
                 RerankView(name="context", query=rerank_query),
             ]
             ranked, ranking = rank_items_with_views(
