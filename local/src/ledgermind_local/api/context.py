@@ -832,7 +832,7 @@ def create_context_router(
                         },
                         ranking_scores=rrf_ranking_scores or None,
                         adaptive_k_z=(
-                            getattr(reranker_config, "adaptive_k_z", 0.40)
+                            getattr(reranker_config, "adaptive_k_z", 0.25)
                             if selection_status == "reranked"
                             else None
                         ),

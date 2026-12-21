@@ -158,7 +158,7 @@ def test_reranker_config_adaptive_k_z_round_trip_and_validation():
     from ledgermind_local.inference.retrieval_reranker import adaptive_k_z_cutoff
 
     assert adaptive_k_z_cutoff([0.9, 0.8, 0.7, 0.2], 0.5)[0] == 2
-    assert RerankerConfig().adaptive_k_z == 0.40
+    assert RerankerConfig().adaptive_k_z == 0.25
     assert RerankerConfig().adaptive_k_high_guarantee is False
     assert RerankerConfig(adaptive_k_z=None).adaptive_k_z is None
 
