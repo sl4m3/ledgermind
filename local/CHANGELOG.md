@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.7.2 - 2026-12-21
+
+### Changed
+
+- When knowledge is recalled, the best matches found from different angles are now all kept and duplicates are shown once, so the strongest and most recent entries are no longer crowded out by weaker or repeated older ones. How much knowledge is recalled now follows how clearly the best matches stand out.
+
+### Fixed
+
+- Before a conversation is saved, repetitive technical chatter from tools and checks — duplicated outputs, routine transport details, and failed attempts that a later successful retry superseded — is now cleaned up first. Saved knowledge keeps the meaningful result instead of repeating that noise.
+- When a file was first read in full and only part of it is shown again later in the same conversation, the full contents seen earlier are now kept instead of shrinking to the later partial view, and the parts of a file are kept in a sensible order.
+- When existing knowledge about an item is updated, parts that were not contradicted are kept as they were, while contradicted summaries are dropped or trimmed instead of lingering alongside the corrected version. Facts stated in a conversation are also no longer quietly downgraded into personal experience, and a finished outcome is not treated as if it were later undone by an unrelated correction.
+- Tentative plans that were never confirmed no longer linger indefinitely: once later conversation does not confirm them, they expire instead of being recalled as if they were still current.
+- A file or folder mentioned later by its short name alone is now recognised as the same item as the full path seen earlier, while two different items that merely share a short name are kept apart instead of being merged.
+- Knowledge saved from one conversation now stays grouped around its real subjects instead of splitting into orphan fragments, and throwaway working notes from a task are no longer saved as if they were lasting knowledge about you or your project.
+
 ## 5.7.1 - 2026-12-18
 
 ### Changed
