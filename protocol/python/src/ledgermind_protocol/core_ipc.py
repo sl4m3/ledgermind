@@ -41,6 +41,7 @@ CORE_IPC_SUPPORTED_OPERATIONS = (
     "submit_execution_result",
     "fail_execution_task",
     "retrieve_context",
+    "advance_recall",
     "record_retrieval_outcome",
     "run_control_maintenance",
     "get_object_facet_statistics",
@@ -201,7 +202,11 @@ class CoreRequestEnvelope:
 
     def to_json(self) -> str:
         return json.dumps(
-            self.to_payload(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            self.to_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
         )
 
     @classmethod
@@ -283,7 +288,11 @@ class CoreResponseEnvelope:
 
     def to_json(self) -> str:
         return json.dumps(
-            self.to_payload(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            self.to_payload(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
         )
 
     @classmethod

@@ -90,6 +90,24 @@ def test_envelopes_reject_unsupported_versions_and_unknown_operations() -> None:
         CoreRequestEnvelope(1, "request-1", "not-an-operation", {}).to_json()
 
 
+def test_published_schemas_name_every_operation() -> None:
+    for name, path in (
+        ("handshake.schema.json", ("$defs", "operation")),
+        ("request-envelope.schema.json", ("properties", "operation")),
+    ):
+        node = json.loads((_SCHEMA_ROOT / name).read_text(encoding="utf-8"))
+        for key in path:
+            node = node[key]
+        assert set(node["enum"]) == CORE_IPC_OPERATIONS, name
+
+
+def test_numbers_outside_json_are_refused_before_sending() -> None:
+    envelope = CoreRequestEnvelope(1, "request-1", "health", {"value": float("nan")})
+
+    with pytest.raises(ValueError, match="JSON"):
+        envelope.to_json()
+
+
 def test_removed_projection_operations_are_not_part_of_core_ipc() -> None:
     for operation in ("poll_projection_events", "ack_projection_events"):
         with pytest.raises(ValueError, match="operation"):
@@ -115,6 +133,7 @@ def test_complete_core_operation_inventory_is_advertisable() -> None:
             "submit_execution_result",
             "fail_execution_task",
             "retrieve_context",
+            "advance_recall",
             "record_retrieval_outcome",
             "run_control_maintenance",
             "get_object_facet_statistics",
