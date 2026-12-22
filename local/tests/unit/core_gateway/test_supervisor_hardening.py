@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from ledgermind_local.core_gateway.security_policy import (
 from ledgermind_local.core_gateway.supervisor import (
     CoreSupervisor,
     CoreSupervisorBusy,
+    CoreSupervisorCrashed,
     CoreSupervisorError,
 )
 
@@ -54,6 +56,52 @@ def test_diagnostic_request_fails_fast_when_core_channel_is_busy(
         holder.join(timeout=1)
 
     assert time.monotonic() - started < 0.25
+
+
+def test_core_outlives_the_thread_that_started_it(tmp_path: Path) -> None:
+    # The thread of a web request may have to restart Core, and it ends soon.
+    ready = tmp_path / "ready"
+    supervisor = CoreSupervisor(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)",
+            str(ready),
+        ],
+        core_data_dir=tmp_path,
+        semantic_language="ru",
+    )
+
+    def start() -> None:
+        supervisor._spawn_locked()
+        deadline = time.monotonic() + 5.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    request_thread = threading.Thread(target=start)
+    request_thread.start()
+    request_thread.join()
+    try:
+        assert ready.exists()
+        with pytest.raises(subprocess.TimeoutExpired):
+            supervisor._process.wait(timeout=0.5)
+    finally:
+        supervisor._terminate_locked()
+
+
+def test_the_error_holds_the_last_words_of_a_crashed_core(tmp_path: Path) -> None:
+    supervisor = CoreSupervisor(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.buffer.read(4); print('no space left', file=sys.stderr)",
+        ],
+        core_data_dir=tmp_path,
+        semantic_language="ru",
+    )
+
+    with pytest.raises(CoreSupervisorCrashed, match="no space left"):
+        supervisor.start()
 
 
 def test_core_child_receives_restricted_environment_cwd_and_fds(

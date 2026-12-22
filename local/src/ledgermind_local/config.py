@@ -58,15 +58,6 @@ class RerankerConfig(BaseModel):
     timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     startup_timeout_seconds: float = Field(default=300.0, gt=0, le=3_600)
     score_timeout_seconds: float = Field(default=120.0, gt=0, le=3_600)
-    soft_budget: int = Field(default=4096, ge=1)
-    max_items: int = Field(default=32, ge=1, le=64)
-    selection_policy: Literal["adaptive_k", "hybrid"] = "adaptive_k"
-    adaptive_k_z: float | None = Field(default=0.25, ge=0.0)
-    adaptive_k_high_guarantee: bool = False
-    # Candidate selection is semantic when a reranker exists; formula is kept
-    # as an explicit diagnostic/A-B override and for installs without a
-    # reranker.
-    candidate_policy: Literal["semantic", "formula"] = "semantic"
     # Set only while loading the 5.0.x local CPU projection, which runs exactly
     # as mode="disabled".  Diagnostic only: never read from input or written back.
     legacy_cpu_reranker: bool = Field(default=False, exclude=True)
@@ -78,6 +69,17 @@ class RerankerConfig(BaseModel):
             return value
         data = dict(value)
         data.pop("legacy_cpu_reranker", None)
+        # Releases up to 5.8 selected memory here and wrote these settings into
+        # every configuration file. Core decides now; the files keep loading.
+        for selection_setting in (
+            "soft_budget",
+            "max_items",
+            "selection_policy",
+            "adaptive_k_z",
+            "adaptive_k_high_guarantee",
+            "candidate_policy",
+        ):
+            data.pop(selection_setting, None)
         if "enabled" in data:
             enabled = bool(data.pop("enabled", False))
             data.setdefault("mode", "local" if enabled else "disabled")
@@ -117,24 +119,6 @@ class RerankerConfig(BaseModel):
     @property
     def enabled(self) -> bool:
         return self.mode != "disabled"
-
-
-class RetrievalConfig(BaseModel):
-    """Local retrieval policy for session-aware context assembly."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    dual_view_rerank: bool = True
-    adaptive_merge: bool = True
-    # 0 disables the secondary-retrieval context cap.
-    session_context_query_chars: int = Field(default=96, ge=0, le=1000)
-    # Explicit comma/semicolon-separated multi-aspect queries keep all 32
-    # primary candidates and append up to 8 unique aspect candidates (<= 40)
-    # before reranking.
-    multi_aspect_quota: bool = True
-    multi_aspect_max_aspects: int = Field(default=4, ge=1, le=6)
-    multi_aspect_primary_slots: int = Field(default=32, ge=0, le=32)
-    multi_aspect_aspect_slots: int = Field(default=8, ge=0, le=32)
 
 
 class RuntimeResidencyConfig(BaseModel):
@@ -334,7 +318,6 @@ class LocalConfig(BaseModel):
     allow_remote_bind: bool = False
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     reranker: RerankerConfig = Field(default_factory=RerankerConfig)
-    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     runtime_residency: RuntimeResidencyConfig = Field(
         default_factory=RuntimeResidencyConfig
     )
@@ -538,6 +521,7 @@ class LocalConfig(BaseModel):
             "processing_heartbeat_interval_seconds",
             "projection_poll_interval_seconds",
             "search",
+            "retrieval",
             "markdown_projection",
             "markdown_audit",
             "markdown_audit_enabled",

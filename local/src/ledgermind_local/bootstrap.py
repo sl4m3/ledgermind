@@ -21,9 +21,11 @@ import httpx
 from ledgermind_inference.embedding_purpose import (
     KNOWLEDGE_QUERY_ROLE,
     OBJECT_QUERY_ROLE,
+    EmbeddingPurpose,
 )
 from ledgermind_inference.semantic_contract import configured_resolution_pipeline
 from ledgermind_inference.strict import STRICT_JSON_SCHEMA_MODE
+from ledgermind_inference.vectorizer import EmbeddingRole
 
 from ledgermind_local.config import CURRENT_CONFIG_VERSION, LocalConfig, WorkerConfig
 from ledgermind_local.constants import (
@@ -54,7 +56,6 @@ from ledgermind_local.core_gateway.supervisor import (
 )
 from ledgermind_local.inference.core_task_executor import CoreTaskExecutor
 from ledgermind_local.inference.embedding_provider import (
-    EmbeddingBatchRequest,
     EmbeddingProvider,
     PersistentEmbeddingCache,
 )
@@ -97,6 +98,12 @@ logger = logging.getLogger(__name__)
 # on the Core lease so a slow reasoning provider cannot be claimed twice while
 # Local is still completing the first request.
 MIN_CORE_MODEL_TASK_LEASE_SECONDS = 360
+
+# How the kinds of text in a recall's ``embed`` task are embedded.
+_RECALL_INPUT_KINDS: dict[str, tuple[EmbeddingPurpose, EmbeddingRole]] = {
+    "query": ("retrieval_query", KNOWLEDGE_QUERY_ROLE),
+    "object_query": ("object_candidate_query", OBJECT_QUERY_ROLE),
+}
 
 
 def _env_float(name: str, default: float) -> float:
@@ -360,7 +367,6 @@ class LocalRuntime:
         self._workers: dict[str, _RuntimeWorkerHandle] = {}
         self._prepared_workers: dict[str, object] = {}
         self._raw_round_handler: RawRoundIngestHandler | None = None
-        self._context_gateway: object | None = None
         self._backup_service: CoreBackupService | None = None
         self._restore_service: CoordinatedRestoreService | None = None
         self._restore_status: dict[str, object] | None = None
@@ -427,10 +433,6 @@ class LocalRuntime:
     def full_ready(self) -> bool:
         report = self.health_report()
         return bool(report["full_ready"])
-
-    @property
-    def context_gateway(self) -> object | None:
-        return self._context_gateway
 
     @property
     def ingest_handler(self) -> RawRoundIngestHandler | None:
@@ -517,7 +519,6 @@ class LocalRuntime:
         self._object_facet_statistics = None
         self._object_facet_bootstrap_pending = False
         self._migrations_applied = False
-        self._context_gateway = None
         self._backup_service = None
         self._raw_round_handler = None
         if self.config.core_security.profile == "permissive":
@@ -542,7 +543,6 @@ class LocalRuntime:
             # no worker can observe a partially migrated database.
             self._start_core_if_available()
             self._recover_restore_journal()
-            self._build_context_gateway()
             self._started = True
             return self
         except BaseException:
@@ -581,11 +581,6 @@ class LocalRuntime:
         self._stop_requested = True
         for handle in reversed(tuple(self._workers.values())):
             handle.loop.request_stop()
-
-    def embed_query(self, memory_space_id: str, query: str) -> tuple[float, ...]:
-        """Compute a retrieval embedding through the Local technical backend."""
-
-        return self.embed_query_with_metadata(memory_space_id, query)[0]
 
     @property
     def retrieval_reranker(self) -> Any | None:
@@ -645,102 +640,39 @@ class LocalRuntime:
             self._retrieval_reranker = scorer
         return scorer
 
-    def embed_query_with_metadata(
-        self, memory_space_id: str, query: str
-    ) -> tuple[tuple[float, ...], str, str]:
-        """Compute a retrieval embedding and preserve its model identity."""
+    def embed_recall_inputs(
+        self, memory_space_id: str, inputs: Sequence[Mapping[str, str]]
+    ) -> tuple[list[tuple[float, ...]], str, str]:
+        """Embed the texts Core asked for, one provider call per kind of text."""
 
-        resolver = DatabaseBackedProfileResolver(self.database_path)
-        profile = resolver.resolve_profile(memory_space_id, ProfileSlot.EMBEDDING)
+        kinds = [_RECALL_INPUT_KINDS[item["role"]] for item in inputs]
+        profile = DatabaseBackedProfileResolver(self.database_path).resolve_profile(
+            memory_space_id, ProfileSlot.EMBEDDING
+        )
         provider = EmbeddingProvider(
             vectorizer_factory=_build_runtime_vectorizer_factory(
                 self.config, priority="interactive"
             )
         )
-        batch = provider.embed(
-            (query,), profile, "retrieval_query", role=KNOWLEDGE_QUERY_ROLE
-        )
-        return batch.vectors[0], batch.model, batch.model_version
-
-    def embed_object_query_with_metadata(
-        self, memory_space_id: str, query: str
-    ) -> tuple[tuple[float, ...], str, str]:
-        """Compute the asymmetric query vector for object identity passages."""
-
-        resolver = DatabaseBackedProfileResolver(self.database_path)
-        profile = resolver.resolve_profile(memory_space_id, ProfileSlot.EMBEDDING)
-        provider = EmbeddingProvider(
-            vectorizer_factory=_build_runtime_vectorizer_factory(
-                self.config, priority="interactive"
+        vectors: list[tuple[float, ...]] = [()] * len(inputs)
+        models: set[tuple[str, str]] = set()
+        for purpose, role in dict.fromkeys(kinds):
+            places = [
+                place for place, kind in enumerate(kinds) if kind == (purpose, role)
+            ]
+            batch = provider.embed(
+                [inputs[place]["text"] for place in places],
+                profile,
+                purpose,
+                role=role,
             )
-        )
-        batch = provider.embed(
-            (query,),
-            profile,
-            "object_candidate_query",
-            role=OBJECT_QUERY_ROLE,
-        )
-        return batch.vectors[0], batch.model, batch.model_version
-
-    def embed_query_batch_with_metadata(
-        self, memory_space_id: str, texts: Sequence[str]
-    ) -> list[tuple[tuple[float, ...], tuple[float, ...] | None, str, str]]:
-        """Embed several retrieval texts with one profile resolution.
-
-        Value and object requests are grouped separately so a future role
-        rollback still produces two valid batches instead of an incompatible
-        mixed batch. Within each group all texts share one provider call.
-        """
-
-        if not texts:
-            return []
-        resolver = DatabaseBackedProfileResolver(self.database_path)
-        profile = resolver.resolve_profile(memory_space_id, ProfileSlot.EMBEDDING)
-        provider = EmbeddingProvider(
-            vectorizer_factory=_build_runtime_vectorizer_factory(
-                self.config, priority="interactive"
-            )
-        )
-        value_batches = provider.embed_many(
-            tuple(
-                EmbeddingBatchRequest(
-                    texts=(text,),
-                    profile=profile,
-                    purpose="retrieval_query",
-                    role=KNOWLEDGE_QUERY_ROLE,
-                )
-                for text in texts
-            )
-        )
-        object_batches = provider.embed_many(
-            tuple(
-                EmbeddingBatchRequest(
-                    texts=(text,),
-                    profile=profile,
-                    purpose="object_candidate_query",
-                    role=OBJECT_QUERY_ROLE,
-                )
-                for text in texts
-            )
-        )
-        if len(value_batches) != len(texts) or len(object_batches) != len(texts):
-            raise TransientCoreError("query embedding batch result is incomplete")
-        model_id = value_batches[0].model
-        model_version = value_batches[0].model_version
-        for batch in (*value_batches, *object_batches):
-            if (batch.model, batch.model_version) != (model_id, model_version):
-                raise TransientCoreError(
-                    "value and object query embedding identities disagree"
-                )
-        return [
-            (
-                value_batches[index].vectors[0],
-                object_batches[index].vectors[0],
-                model_id,
-                model_version,
-            )
-            for index in range(len(texts))
-        ]
+            models.add((batch.model, batch.model_version))
+            for place, vector in zip(places, batch.vectors, strict=True):
+                vectors[place] = vector
+        if len(models) != 1:
+            raise RuntimeError("one recall must be embedded by one model version")
+        model_id, model_version = models.pop()
+        return vectors, model_id, model_version
 
     def embedding_profile_metadata(self, memory_space_id: str) -> dict[str, object]:
         """Resolve the active embedding identity without exposing provider secrets."""
@@ -829,7 +761,6 @@ class LocalRuntime:
         if reranker is not None:
             reranker.close()
             self._retrieval_reranker = None
-        self._context_gateway = None
         self._backup_service = None
         self._restore_service = None
         self._raw_round_handler = None
@@ -2052,21 +1983,6 @@ class LocalRuntime:
                 "automatic stalled-round recovery failed",
                 extra={"error_code": _safe_error_code(exc)},
             )
-
-    def _build_context_gateway(self) -> None:
-        if self.core_gateway is None:
-            self._context_gateway = None
-            return
-        if self.config.workers.core_commands.enabled:
-            from .core_gateway.queued_context import QueuedContextGateway
-
-            self._context_gateway = QueuedContextGateway(
-                self.core_gateway, self.database_path
-            )
-        else:
-            # Explicitly disabled command delivery must not create an outbox
-            # which nobody drains. Core's incremental usage path remains cheap.
-            self._context_gateway = self.core_gateway
 
     def _configured_workers(self) -> tuple[tuple[str, WorkerConfig], ...]:
         return tuple(

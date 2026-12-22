@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -835,136 +834,6 @@ class FailExecutionTaskResult:
 
 
 @dataclass(frozen=True, slots=True)
-class RetrieveContextCommand:
-    request_id: str
-    memory_space_id: str
-    query_text: str
-    query_embedding: tuple[float, ...]
-    object_query_embedding: tuple[float, ...] | None = None
-    embedding_model_id: str = "retrieval-embedder"
-    embedding_model_version: str = "1"
-    request_time: str | None = None
-    limit: int = 5
-    project_id: str | None = None
-    repository_id: str | None = None
-    task_id: str | None = None
-    conversation_id: str | None = None
-    query_language: str | None = None
-    target_id: str | None = None
-    target_alias: str | None = None
-    related_object_ids: tuple[str, ...] = ()
-    visible_value_ids: tuple[str, ...] = ()
-    requested_facets: tuple[str, ...] = ()
-    explanation_level: str = "compact"
-    semantic_delivery: bool = False
-    scoped_dependencies: bool = False
-    candidate_policy: Literal["formula", "semantic"] = "formula"
-
-    def __post_init__(self) -> None:
-        if self.scoped_dependencies and not self.semantic_delivery:
-            raise ValueError("scoped dependencies require semantic delivery")
-        if self.candidate_policy not in {"formula", "semantic"}:
-            raise ValueError("candidate_policy must be formula or semantic")
-        _required(self.request_id, "request_id")
-        _required(self.memory_space_id, "memory_space_id")
-        _required(self.query_text, "query_text")
-        if not self.query_embedding:
-            raise ValueError("query_embedding must not be empty")
-        if any(
-            not isinstance(component, (int, float))
-            or isinstance(component, bool)
-            or not math.isfinite(float(component))
-            for component in self.query_embedding
-        ):
-            raise ValueError("query_embedding must contain finite values")
-        if self.object_query_embedding is not None:
-            if len(self.object_query_embedding) != len(self.query_embedding):
-                raise ValueError(
-                    "object_query_embedding must match query_embedding dimensions"
-                )
-            if any(
-                not isinstance(component, (int, float))
-                or isinstance(component, bool)
-                or not math.isfinite(float(component))
-                for component in self.object_query_embedding
-            ):
-                raise ValueError("object_query_embedding must contain finite values")
-        _required(self.embedding_model_id, "embedding_model_id")
-        _required(self.embedding_model_version, "embedding_model_version")
-        if self.query_language is not None:
-            _required(self.query_language, "query_language")
-        if self.request_time is not None:
-            _required(self.request_time, "request_time")
-            if len(self.request_time) > 64:
-                raise ValueError("request_time must not exceed 64 characters")
-        if self.target_id is not None:
-            _required(self.target_id, "target_id")
-        if self.target_alias is not None:
-            _required(self.target_alias, "target_alias")
-        if not 1 <= self.limit <= 100:
-            raise ValueError("limit must be between 1 and 100")
-        if self.repository_id is not None and self.project_id is None:
-            raise ValueError("repository_id requires project_id")
-        if self.explanation_level not in {"compact", "none"}:
-            raise ValueError("explanation_level must be compact or none")
-        if len(set(self.related_object_ids)) != len(self.related_object_ids):
-            raise ValueError("related_object_ids must be unique")
-        if (
-            len(self.visible_value_ids) > 4096
-            or len(set(self.visible_value_ids)) != len(self.visible_value_ids)
-            or any(
-                not value_id or len(value_id) > 200
-                for value_id in self.visible_value_ids
-            )
-        ):
-            raise ValueError(
-                "visible_value_ids must contain at most 4096 unique non-empty ids"
-            )
-        if len(set(self.requested_facets)) != len(self.requested_facets):
-            raise ValueError("requested_facets must be unique")
-
-    def to_payload(self) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "schema_version": 5
-            if self.scoped_dependencies
-            else 4
-            if self.semantic_delivery
-            else 2,
-            "memory_space_id": self.memory_space_id,
-            "query_text": self.query_text,
-            "query_embedding": list(self.query_embedding),
-            "object_query_embedding": (
-                list(self.object_query_embedding)
-                if self.object_query_embedding is not None
-                else None
-            ),
-            "embedding_model_id": self.embedding_model_id,
-            "embedding_model_version": self.embedding_model_version,
-            "request_time": self.request_time,
-            "limit": self.limit,
-            "project_id": self.project_id,
-            "repository_id": self.repository_id,
-            "task_id": self.task_id,
-            "conversation_id": self.conversation_id,
-            "query_language": self.query_language,
-            "target_id": self.target_id,
-            "target_alias": self.target_alias,
-            "related_object_ids": list(self.related_object_ids),
-            "visible_value_ids": list(self.visible_value_ids),
-            "requested_facets": list(self.requested_facets),
-            "explanation_level": self.explanation_level,
-        }
-        if self.semantic_delivery:
-            payload["candidate_policy"] = self.candidate_policy
-        return payload
-
-
-@dataclass(frozen=True, slots=True)
-class RetrieveContextResult:
-    payload: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
 class RecordRetrievalOutcomeCommand:
     request_id: str
     retrieval_request_id: str
@@ -1322,8 +1191,6 @@ __all__ = [
     "PollExecutionTasksCommand",
     "PollExecutionTasksResult",
     "RecordRetrievalOutcomeCommand",
-    "RetrieveContextCommand",
-    "RetrieveContextResult",
     "RunControlMaintenanceCommand",
     "SubmitExecutionResult",
     "SubmitExecutionResultCommand",

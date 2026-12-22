@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from ledgermind_local.bootstrap import build_ingest_raw_round_handler
+from ledgermind_local.recall import RecallModels
 
 from .auth import (
     build_bearer_token_dependency,
@@ -28,24 +29,6 @@ from .runtime import create_runtime_router
 
 def _normalize_database_path(database_path: str | Path) -> Path:
     return Path(database_path)
-
-
-def _resolve_session_context_database_path(
-    runtime: object | None, fallback: Path
-) -> Path:
-    """Prefer Core's durable raw-round history over cleared Local payloads."""
-
-    runtime_config = getattr(runtime, "config", None)
-    runtime_paths = getattr(runtime, "paths", None)
-    resolve_core_database = getattr(
-        runtime_paths, "resolve_knowledge_database_path", None
-    )
-    if runtime_config is not None and callable(resolve_core_database):
-        try:
-            return Path(resolve_core_database(runtime_config.knowledge_database_path))
-        except (OSError, ValueError):
-            pass
-    return fallback
 
 
 def create_app(
@@ -95,21 +78,13 @@ def create_app(
     runtime = getattr(application, "runtime", None)
     if runtime is None and callable(getattr(application, "health_report", None)):
         runtime = application
-    context_gateway = getattr(application, "context_gateway", None)
-    if context_gateway is None:
-        context_gateway = core_gateway
     app.state.raw_round_handler = raw_round_handler
     app.state.core_gateway = core_gateway
     app.state.runtime = runtime
     app.state.runtime_supervisor = settings.runtime_supervisor
-    query_embedder = (
-        runtime if callable(getattr(runtime, "embed_query", None)) else None
-    )
-    reranker = getattr(runtime, "retrieval_reranker", None)
-    reranker_config = getattr(getattr(runtime, "config", None), "reranker", None)
-    retrieval_config = getattr(getattr(runtime, "config", None), "retrieval", None)
-    session_context_database_path = _resolve_session_context_database_path(
-        runtime, app.state.database_path
+    recall_models = RecallModels(
+        embed=getattr(runtime, "embed_recall_inputs", None),
+        reranker=getattr(runtime, "retrieval_reranker", None),
     )
 
     require_token = build_bearer_token_dependency(settings=settings)
@@ -136,13 +111,9 @@ def create_app(
     app.include_router(
         create_context_router(
             require_token,
-            context_gateway,
+            core_gateway,
             max_body_bytes=settings.max_raw_round_bytes,
-            query_embedder=query_embedder,
-            reranker=reranker,
-            reranker_config=reranker_config,
-            session_context_database_path=session_context_database_path,
-            retrieval_config=retrieval_config,
+            models=recall_models,
         )
     )
     app.include_router(create_maintenance_router(require_token, runtime))

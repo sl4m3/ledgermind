@@ -28,8 +28,6 @@ from .contracts import (
     PollExecutionTasksCommand,
     PollExecutionTasksResult,
     RecordRetrievalOutcomeCommand,
-    RetrieveContextCommand,
-    RetrieveContextResult,
     RunControlMaintenanceCommand,
     SubmitExecutionResult,
     SubmitExecutionResultCommand,
@@ -52,6 +50,7 @@ from .supervisor import (
     CoreSupervisor,
     CoreSupervisorError,
     CoreSupervisorRemoteError,
+    CoreSupervisorRequestError,
 )
 
 _CAPABILITY_REQUIREMENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -77,7 +76,7 @@ _CAPABILITY_REQUIREMENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "poll_execution_tasks",
                 "submit_execution_result",
                 "fail_execution_task",
-                "retrieve_context",
+                "advance_recall",
                 "record_retrieval_outcome",
                 "run_control_maintenance",
                 "get_object_facet_statistics",
@@ -113,6 +112,13 @@ _CAPABILITY_REQUIREMENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         ),
         frozenset({"core_owned_backup", "coordinated_restore"}),
     ),
+}
+
+# What a recall step may answer and what each answer has to carry.
+_RECALL_ANSWERS: dict[str, dict[str, type]] = {
+    "needs_models": {"task": dict, "continuation": dict},
+    "completed": {"context": dict},
+    "unavailable": {"reason": str},
 }
 
 # Backwards-compatible import for maintenance callers.  New code should use
@@ -163,32 +169,6 @@ def _validate_retrieval_outcome_payload(payload: Mapping[str, Any]) -> None:
         raise ValueError("retrieval outcome IDs must be unique")
     if not set(delivered).issubset(set(candidates)):
         raise ValueError("delivered_value_ids must be a subset of candidates")
-
-
-def _normalize_core_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Remove Core-only retrieval provenance before the public protocol boundary.
-
-    Core includes ``source_kind`` on retrieval items for durable audit and
-    ranking diagnostics.  The Python wire protocol deliberately exposes the
-    smaller public ContextView contract, so strict protocol validation must
-    happen after this boundary normalization rather than treating the newer
-    internal field as a malformed Core response.
-    """
-
-    normalized = dict(payload)
-    raw_items = payload.get("items")
-    if not isinstance(raw_items, list):
-        return normalized
-    normalized_items: list[Any] = []
-    for raw_item in raw_items:
-        if isinstance(raw_item, Mapping):
-            item = dict(raw_item)
-            item.pop("source_kind", None)
-            normalized_items.append(item)
-        else:
-            normalized_items.append(raw_item)
-    normalized["items"] = normalized_items
-    return normalized
 
 
 class ProcessCoreGateway(CoreGateway):
@@ -439,24 +419,18 @@ class ProcessCoreGateway(CoreGateway):
             result_json=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
         )
 
-    def retrieve_context(
-        self, request: RetrieveContextCommand
-    ) -> RetrieveContextResult:
-        payload = request.to_payload()
-        result = self._request(
-            "retrieve_context",
-            payload,
-            request_id=request.request_id,
-        )
-        try:
-            from ledgermind_protocol.object_facet import RetrievalResponse
+    def advance_recall(
+        self, request: Mapping[str, Any], *, request_id: str
+    ) -> dict[str, Any]:
+        """Take one step of a recall; its content is between the client and Core."""
 
-            validated_result = RetrievalResponse.model_validate(
-                _normalize_core_retrieval_payload(result)
-            )
-        except (ImportError, TypeError, ValueError) as exc:
-            raise TransientCoreError("Core retrieval result is malformed") from exc
-        return RetrieveContextResult(validated_result.model_dump(mode="json"))
+        answer = self._request("advance_recall", dict(request), request_id=request_id)
+        parts = _RECALL_ANSWERS.get(str(answer.get("status")))
+        if parts is None or not all(
+            isinstance(answer.get(name), kind) for name, kind in parts.items()
+        ):
+            raise TransientCoreError("Core recall answer is malformed")
+        return answer
 
     def record_retrieval_outcome(self, command: RecordRetrievalOutcomeCommand) -> None:
         payload = command.to_payload()
@@ -751,6 +725,8 @@ class ProcessCoreGateway(CoreGateway):
             if exc.retryable:
                 raise TransientCoreError(str(exc)) from exc
             raise DomainRejectedError(exc.code, exc.detail) from exc
+        except CoreSupervisorRequestError as exc:
+            raise DomainRejectedError("INVALID_REQUEST", str(exc)) from exc
         except CoreSupervisorError as exc:
             raise TransientCoreError(str(exc)) from exc
         except CoreGatewayError:

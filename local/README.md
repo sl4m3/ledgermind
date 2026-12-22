@@ -179,57 +179,39 @@ terminal shows a menu (Local GPU, API, No reranker, Cancel) and applies the
 choice only after the user picks an option. Local GPU is listed only when a
 supported GPU is found; No reranker is always listed. The rules are described
 in the installation section below.
-When enabled, Core first supplies up to 32 eligible
-candidates and the selected reranker reorders only those candidates. By default,
-Adaptive-k selects the prefix before the largest adjacent reranker-score drop
-(ties choose the earlier boundary; flat scores retain the pool). Whole items
-and Core-approved one-hop dependencies are packed under a 1024-unit safety cap.
-This is a relative selection boundary, not a calibrated relevance threshold.
-`reranker.selection_policy="hybrid"` retains the legacy minimum-six/400-unit
-soft-target policy. Local Qwen uses its own
-tokenizer; API rerankers and Core-order fallback use the existing word/punctuation
-estimate, explicitly labelled in diagnostics. Neither measure is an exact count
-for the host agent's tokenizer. The final renderer prints each object/facet
-heading once while retaining every selected claim, condition, and original
-rank; packing measures this exact grouped text. Items never get truncated.
-A failed or timed-out reranker falls back to Core order and legacy hybrid
-packing; `selection_diagnostics` reports the fallback. API credentials are
-stored only in LedgerMind's private secret store. The endpoint must be the full
+When enabled, Core chooses up to 32 candidates (up to 40 for a request with
+several parts) and asks Local to run the selected reranker on them. Core then
+combines the reranker's order with its own, keeps the entries that stand out
+from the rest of the pool, drops repeats and packs whole entries, at most 32 of
+them, up to 4096 word and punctuation units. This is a relative boundary, not a
+calibrated relevance threshold, and the unit is not an exact token count of the
+host agent's model. Entries are listed newest first and never get truncated.
+Without a reranker Core's own order is final and `limit` says how many entries
+to return.
+
+If the reranker fails or times out, Core asks it for less and then uses its own
+order; `selection_diagnostics.status` is `core_fallback` in that case. The
+diagnostics also hold the reranker scores, the original Core positions, the
+cutoff and the ids of entries that did not fit. API credentials are stored only
+in LedgerMind's private secret store. The endpoint must be the full
 Cohere-compatible `/rerank` operation URL or NVIDIA NIM `/ranking` or
 `/reranking` URL.
 
-Selection diagnostics include reranker scores, original Core positions,
-selected value IDs and the size-counting unit. If packing or token counting
-fails, the response retains only the minimum set of complete items rather than
-injecting the entire candidate pool. Diagnostics also record the Adaptive-k
-cutoff, score gap, and omitted base/dependency IDs.
-An optional explicit host task description may accompany the query; Local
-uses the same combined text for embeddings, Core retrieval and reranking.
+How entries are selected is decided in Core, the same way for Local and Cloud,
+and is not configurable here. Selection settings of earlier releases
+(`reranker.selection_policy` and others) are still accepted and have no effect.
 
-### Retrieval usage delivery
+An optional explicit host task description may accompany the query; Core uses
+the same combined text for search and reranking. A text longer than 20,000
+characters is shortened to its beginning and end.
 
-With the Core command worker enabled, retrieval persists an identifier-only
-`record_retrieval_outcome` event in the existing Local outbox before returning
-the ContextView. Statistics are delivered asynchronously through the normal
-lease, retry and recovery path. A lost Core acknowledgement replays the same
-event; Core increments counters only for newly inserted usage events. The
-original event timestamp survives retries. Terminal delivery failures retain
-their payload and error in the outbox rather than silently dropping statistics.
+### Retrieval usage
 
-`X-LedgerMind-Usage-Status: queued` and
-`selection_diagnostics.usage_status` distinguish pending statistics from
-`recorded`. Both describe **service selection**, not confirmed visibility in
-the host's model context. Failure to persist the event fails the request; an
-in-memory background task is not sufficient for durability. With the command
-worker explicitly disabled, usage is recorded synchronously instead.
-
-SQLite Core updates only the affected usage counters in one transaction; it
-does not rebuild all evidence and lineage statistics for each retrieval item.
-Missing projections can still be repaired through the canonical rebuild.
-Ranking, knowledge text, reranker selection and Adaptive-k are unchanged by
-this delivery mechanism. A Cloud proxy backed by Local uses the same path;
-native PostgreSQL already records usage with an incremental idempotent SQL
-statement and is not converted to a Local outbox by this change.
+Core records which entries were considered and which were delivered, together
+with the answer. `selection_diagnostics.usage_status` is then `recorded`. It
+describes **service selection**, not confirmed visibility in the host's model
+context. A repeated request id is counted once. Usage events that an earlier
+release left in the Local outbox are still delivered.
 
 The local reranker is installed completely by the installer and runs **only on
 a GPU** (NVIDIA CUDA or AMD ROCm); without a GPU choose the API reranker. The

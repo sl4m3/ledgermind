@@ -52,6 +52,7 @@ def _patch_noop_core_runtime(monkeypatch) -> None:
                 "submit_execution_result",
                 "fail_execution_task",
                 "retrieve_context",
+                "advance_recall",
                 "record_retrieval_outcome",
                 "run_control_maintenance",
                 "get_object_facet_statistics",

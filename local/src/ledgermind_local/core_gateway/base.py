@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .contracts import (
@@ -15,8 +16,6 @@ from .contracts import (
     PollExecutionTasksCommand,
     PollExecutionTasksResult,
     RecordRetrievalOutcomeCommand,
-    RetrieveContextCommand,
-    RetrieveContextResult,
     RunControlMaintenanceCommand,
     SubmitExecutionResult,
     SubmitExecutionResultCommand,
@@ -43,9 +42,9 @@ class CoreGateway(Protocol):
         self, command: IngestRawRoundCommand
     ) -> IngestRawRoundResult: ...
 
-    def retrieve_context(
-        self, request: RetrieveContextCommand
-    ) -> RetrieveContextResult: ...
+    def advance_recall(
+        self, request: Mapping[str, Any], *, request_id: str
+    ) -> dict[str, Any]: ...
 
     def record_retrieval_outcome(
         self, command: RecordRetrievalOutcomeCommand

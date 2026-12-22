@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- What to recall is now decided entirely in the core, by the same rules for the local and the cloud version, so the same knowledge and the same question give the same answer in both. Selection settings left in your configuration file are still accepted and no longer have any effect.
+- Every recalled fact now shows where it comes from. A fact that you stated yourself and that was also seen in the work is marked as yours.
+- A very long question is now shortened to its beginning and end instead of being refused, and a long recent conversation is shortened to what the reranker can read.
+- Which knowledge was recalled is now recorded together with the answer instead of being queued for later. Entries queued by an earlier release are still delivered.
+- `POST /context/retrieve` no longer returns the `X-LedgerMind-Selection` and `X-LedgerMind-Usage-Status` headers; the same facts are in `selection_diagnostics` of the answer. Requests of context schema 2 and 4 are answered with schema 5.
+
+### Fixed
+
+- What you asked for no longer disappears from memory because the agent did something else. A requirement, preference or decision of yours is replaced or removed only when you say so; what was actually done is saved next to it.
+- When only one detail of a saved fact changes, the rest of the fact is now kept. A new width of a card, for example, no longer erases the border, colours and shadow that were saved together with the old width.
+- Different facts that merely sound alike, such as the ports of two services, are all recalled. Only true repeats are shown once, and the newest of them is kept.
+- A saved change now always says which part of the file it was made in, for example the style rule or the function, and the same change in two files with one name is remembered for both.
+- Commands that change something are no longer mistaken for lookups, so what they did is remembered, and lookups are no longer saved as finished work.
+- Names and file masks in the tables of a recent conversation, such as `MAX_FILE_SIZE`, now reach the agent unchanged.
+- A request whose text is not valid Unicode now gets a 422 answer instead of restarting the core.
+- After the core had to be restarted in the middle of a request, it could stop again a little later and make another request fail. It now keeps running, and the error message of a stopped core includes the core's own last words.
+
 ## 5.8.0 - 2026-12-21
 
 ### Changed

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
-from ledgermind_local.config import LocalConfig
 from pydantic import ValidationError
+
+from ledgermind_local.config import LocalConfig
 
 
 def test_config_version_required() -> None:
@@ -149,64 +152,47 @@ def test_log_level_is_normalized_to_uppercase() -> None:
     assert config.log_level == "INFO"
 
 
-def test_reranker_candidate_policy_defaults_to_semantic_and_accepts_formula() -> None:
-    from ledgermind_local.config import RerankerConfig
+def test_selection_settings_of_earlier_releases_are_accepted_and_dropped() -> None:
+    """Every release up to 5.8 wrote them out; what to deliver is Core's now."""
 
-    assert RerankerConfig().candidate_policy == "semantic"
-    assert RerankerConfig(candidate_policy="formula").candidate_policy == "formula"
-    with pytest.raises(ValidationError):
-        RerankerConfig(candidate_policy="lexical")  # type: ignore[arg-type]
-
-
-def test_retrieval_defaults_enable_dual_view_and_adaptive_merge() -> None:
-    config = LocalConfig(config_version=1, semantic_language="ru")
-
-    assert config.retrieval.dual_view_rerank is True
-    assert config.retrieval.adaptive_merge is True
-    assert config.retrieval.session_context_query_chars == 96
-    assert config.retrieval.multi_aspect_quota is True
-    assert config.retrieval.multi_aspect_primary_slots == 32
-    assert config.retrieval.multi_aspect_aspect_slots == 8
-
-
-def test_retrieval_config_validation() -> None:
-    from ledgermind_local.config import RetrievalConfig
-
-    with pytest.raises(ValidationError):
-        RetrievalConfig(session_context_query_chars=-1)
-    with pytest.raises(ValidationError):
-        RetrievalConfig(session_context_query_chars=1001)
-    assert (
-        RetrievalConfig(session_context_query_chars=0).session_context_query_chars == 0
+    selection = {
+        "soft_budget": 1,
+        "max_items": 2,
+        "selection_policy": "hybrid",
+        "adaptive_k_z": None,
+        "adaptive_k_high_guarantee": True,
+        "candidate_policy": "formula",
+    }
+    config = LocalConfig.from_dict(
+        {
+            "config_version": 1,
+            "semantic_language": "ru",
+            "reranker": {
+                "mode": "api",
+                "endpoint": "https://reranker.example/rerank",
+                "model": "model",
+                "secret_ref": "secret",
+                **selection,
+            },
+            "retrieval": {"dual_view_rerank": False, "multi_aspect_max_aspects": 6},
+        }
     )
 
-
-def test_retrieval_config_is_optional_for_old_configurations() -> None:
-    config = LocalConfig.model_validate(
-        {"config_version": 2, "semantic_language": "ru"}
-    )
-
-    assert config.retrieval.dual_view_rerank is True
+    assert config.reranker.mode == "api"
+    saved = json.loads(config.to_json())
+    assert "retrieval" not in saved
+    assert selection.keys().isdisjoint(saved["reranker"])
 
 
-def test_retrieval_config_round_trips_through_json() -> None:
-    from ledgermind_local.config import RetrievalConfig
-
-    config = LocalConfig(
-        config_version=2,
-        semantic_language="ru",
-        retrieval=RetrievalConfig(
-            dual_view_rerank=False,
-            adaptive_merge=False,
-            session_context_query_chars=0,
-        ),
-    )
-
-    restored = LocalConfig.model_validate_json(config.to_json())
-
-    assert restored.retrieval.dual_view_rerank is False
-    assert restored.retrieval.adaptive_merge is False
-    assert restored.retrieval.session_context_query_chars == 0
+def test_other_unknown_reranker_settings_are_still_rejected() -> None:
+    with pytest.raises(ValidationError, match="soft_budgets"):
+        LocalConfig.from_dict(
+            {
+                "config_version": 1,
+                "semantic_language": "ru",
+                "reranker": {"soft_budgets": 4096},
+            }
+        )
 
 
 def test_worker_poll_limit_migrates_to_lease_batch_with_a_warning() -> None:

@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,10 @@ class CoreSupervisorBusy(CoreSupervisorError):
     reason_code = "core_activity_busy"
 
 
+class CoreSupervisorRequestError(CoreSupervisorError):
+    """The request cannot be sent at all; Core has not seen any of it."""
+
+
 class CoreSupervisorCrashed(CoreSupervisorError):
     """The Core process exited or its protocol stream broke."""
 
@@ -58,6 +63,18 @@ class CoreSupervisorRemoteError(CoreSupervisorError):
         self.detail = error.message
         self.retryable = error.retryable
         super().__init__(f"Core returned {self.code}: {self.detail}")
+
+
+def _encode_request(
+    operation: str, payload: Mapping[str, Any] | None, request_id: str | None
+) -> tuple[CoreRequestEnvelope, bytes]:
+    envelope = CoreRequestEnvelope(
+        protocol_version=SUPPORTED_PROTOCOL_MAX,
+        request_id=request_id or str(uuid.uuid4()),
+        operation=operation,
+        payload=dict(payload or {}),
+    )
+    return envelope, envelope.to_json().encode("utf-8")
 
 
 class CoreSupervisor:
@@ -139,6 +156,9 @@ class CoreSupervisor:
         self._handshake_result: dict[str, Any] | None = None
         self._lock = threading.RLock()
         self._process: subprocess.Popen[bytes] | None = None
+        # Not guarded by the main lock: a request holds that one while it waits
+        # for an answer, and Core writes its last words just then.
+        self._stderr_lock = threading.Lock()
         self._stderr_lines: deque[str] = deque(maxlen=100)
         self._stderr_thread: threading.Thread | None = None
         self._stdout_queue: queue.Queue[bytes | None] = queue.Queue()
@@ -177,14 +197,17 @@ class CoreSupervisor:
         request_id: str | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
+        # Encoded before Core is involved: a request that is not JSON is the
+        # caller's mistake, and a running Core must survive it.
+        try:
+            envelope, encoded = _encode_request(operation, payload, request_id)
+        except (TypeError, ValueError) as exc:
+            raise CoreSupervisorRequestError(str(exc)) from exc
         with self._lock:
             self.start()
             try:
-                return self._exchange_locked(
-                    operation,
-                    dict(payload or {}),
-                    request_id=request_id,
-                    timeout=timeout_seconds or self._operation_timeout,
+                return self._send_locked(
+                    envelope, encoded, timeout=timeout_seconds or self._operation_timeout
                 )
             except CoreSupervisorTimeout:
                 self._terminate_locked()
@@ -252,7 +275,7 @@ class CoreSupervisor:
             return self._process.pid if self._process is not None else None
 
     def stderr_lines(self) -> tuple[str, ...]:
-        with self._lock:
+        with self._stderr_lock:
             return tuple(self._stderr_lines)
 
     @property
@@ -323,26 +346,9 @@ class CoreSupervisor:
             self._isolation_capabilities
         )
         try:
-            self._process = subprocess.Popen(
-                sandbox_plan.command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                close_fds=True,
-                cwd=str(self._core_data_dir),
-                env=self._build_environment(),
-            )
+            self._process = self._launch(sandbox_plan.command)
         except OSError as exc:
             raise CoreSupervisorCrashed("failed to start Core process") from exc
-        assert self._process.stderr is not None
-        self._stderr_thread = threading.Thread(
-            target=self._drain_stderr,
-            args=(self._process.stderr,),
-            name="ledgermind-core-stderr",
-            daemon=True,
-        )
-        self._stderr_thread.start()
         self._stdout_queue = queue.Queue()
         self._stdout_buffer.clear()
         self._stdout_thread = None
@@ -359,6 +365,40 @@ class CoreSupervisor:
                     daemon=True,
                 )
                 self._stdout_thread.start()
+
+    def _launch(self, command: Sequence[str]) -> subprocess.Popen[bytes]:
+        """Start the process from a thread that lives as long as the process.
+
+        The sandbox ends Core together with its parent, and to Linux the parent
+        is the thread that started it. Any request may have to restart Core, but
+        its thread ends soon. The thread below reads the error output, which
+        stays open until Core exits.
+        """
+        started: Future[subprocess.Popen[bytes]] = Future()
+
+        def run() -> None:
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    close_fds=True,
+                    cwd=str(self._core_data_dir),
+                    env=self._build_environment(),
+                )
+            except BaseException as exc:  # noqa: BLE001 - raised by the caller
+                started.set_exception(exc)
+                return
+            started.set_result(process)
+            self._drain_stderr(process.stderr)
+
+        self._stderr_thread = threading.Thread(
+            target=run, name="ledgermind-core-stderr", daemon=True
+        )
+        self._stderr_thread.start()
+        return started.result()
 
     def _build_environment(self) -> dict[str, str]:
         environment = {
@@ -386,19 +426,17 @@ class CoreSupervisor:
         operation: str,
         payload: dict[str, Any],
         *,
-        request_id: str | None = None,
         timeout: float,
+    ) -> dict[str, Any]:
+        envelope, encoded = _encode_request(operation, payload, None)
+        return self._send_locked(envelope, encoded, timeout=timeout)
+
+    def _send_locked(
+        self, envelope: CoreRequestEnvelope, encoded: bytes, *, timeout: float
     ) -> dict[str, Any]:
         process = self._process
         if process is None or process.stdin is None or process.stdout is None:
             raise CoreSupervisorCrashed("Core process is not running")
-        envelope = CoreRequestEnvelope(
-            protocol_version=SUPPORTED_PROTOCOL_MAX,
-            request_id=request_id or str(uuid.uuid4()),
-            operation=operation,
-            payload=payload,
-        )
-        encoded = envelope.to_json().encode("utf-8")
         write_frame(process.stdin, encoded)
         response = CoreResponseEnvelope.from_json(
             self._read_frame_with_timeout(process.stdout, timeout).decode("utf-8")
@@ -433,8 +471,7 @@ class CoreSupervisor:
                 except queue.Empty as exc:
                     raise CoreSupervisorTimeout("Core response timed out") from exc
                 if chunk is None:
-                    stderr_text = "\n".join(self._stderr_lines)
-                    raise CoreSupervisorCrashed(f"Core process closed stdout. Stderr:\n{stderr_text}")
+                    raise self._closed_stdout()
                 self._stdout_buffer.extend(chunk)
             result = bytes(self._stdout_buffer[:size])
             del self._stdout_buffer[:size]
@@ -451,11 +488,18 @@ class CoreSupervisor:
                 raise CoreSupervisorTimeout("Core response timed out")
             chunk = stream.read(remaining)
             if not chunk:
-                stderr_text = "\n".join(self._stderr_lines)
-                raise CoreSupervisorCrashed(f"Core process closed stdout. Stderr:\n{stderr_text}")
+                raise self._closed_stdout()
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
+
+    def _closed_stdout(self) -> CoreSupervisorCrashed:
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1.0)
+        stderr_text = "\n".join(self.stderr_lines())
+        return CoreSupervisorCrashed(
+            f"Core process closed stdout. Stderr:\n{stderr_text}"
+        )
 
     @staticmethod
     def _drain_stdout(fd: int, target_queue: queue.Queue[bytes | None]) -> None:
@@ -497,7 +541,7 @@ class CoreSupervisor:
             for raw_line in iter(stream.readline, b""):
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 if line:
-                    with self._lock:
+                    with self._stderr_lock:
                         self._stderr_lines.append(line)
         except (OSError, ValueError):
             return

@@ -41,6 +41,7 @@ _CURRENT_OPERATIONS = {
     "submit_execution_result",
     "fail_execution_task",
     "retrieve_context",
+    "advance_recall",
     "record_retrieval_outcome",
     "run_control_maintenance",
     "get_object_facet_statistics",
@@ -122,6 +123,53 @@ def _exchange_file(core_data_dir: Path, relative_path: str) -> Path:
     root = core_data_dir.resolve()
     candidate.relative_to(root)
     return candidate
+
+
+def _advance_recall(request: CoreRequestEnvelope) -> None:
+    """One question to the embedder, when there is one, and an empty answer."""
+
+    step = request.payload["step"]
+    if "start" in step:
+        start = step["start"]
+        body = start["request"]
+        if not isinstance(body.get("query"), str):
+            _error(request.request_id, "INVALID_REQUEST", "missing field `query`")
+            return
+        retrieval_request_id = start["retrieval_request_id"]
+        if "embed" in start["models"]:
+            _write(
+                CoreResponseEnvelope.ok(
+                    request.request_id,
+                    {
+                        "status": "needs_models",
+                        "task": {
+                            "kind": "embed",
+                            "inputs": [{"text": body["query"], "role": "query"}],
+                        },
+                        "continuation": {
+                            "memory_space_id": body["memory_space_id"],
+                            "state": retrieval_request_id,
+                        },
+                    },
+                )
+            )
+            return
+    else:
+        retrieval_request_id = step["resume"]["continuation"]["state"]
+    _write(
+        CoreResponseEnvelope.ok(
+            request.request_id,
+            {
+                "status": "completed",
+                "context": {
+                    "schema_version": 5,
+                    "retrieval_request_id": retrieval_request_id,
+                    "items": [],
+                    "delivered_value_ids": [],
+                },
+            },
+        )
+    )
 
 
 def main() -> int:
@@ -240,40 +288,8 @@ def main() -> int:
                     },
                 )
             )
-        elif request.operation == "retrieve_context":
-            _write(
-                CoreResponseEnvelope.ok(
-                    request.request_id,
-                    {
-                        "retrieval_request_id": request.request_id,
-                        "items": [
-                            {
-                                "value_id": "value-1",
-                                "primary_object_id": "object-1",
-                                "object_name": "Fake object",
-                                "facet": "property",
-                                "content": "Fake context",
-                                "relevance": 0.9,
-                                "explanation": {
-                                    "object_reasons": ["direct_value_semantic"],
-                                    "item_facet": "property",
-                                    "activated_facets": [],
-                                    "score_components": {
-                                        "semantic": 0.9,
-                                        "object": 0.0,
-                                        "facet": 0.0,
-                                        "scope_time": 0.0,
-                                        "context": 0.0,
-                                        "recency": 0.0,
-                                        "support": 0.0,
-                                        "usage": 0.0,
-                                    },
-                                },
-                            }
-                        ],
-                    },
-                )
-            )
+        elif request.operation == "advance_recall":
+            _advance_recall(request)
         elif request.operation == "record_retrieval_outcome":
             _write(CoreResponseEnvelope.ok(request.request_id, {"recorded": True}))
         elif request.operation == "run_control_maintenance":

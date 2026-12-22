@@ -1,22 +1,25 @@
 from __future__ import annotations
 
+import pytest
 from ledgermind_inference.profiles import InferenceProfile
 
+from ledgermind_local import bootstrap
+from ledgermind_local.bootstrap import LocalRuntime
 
-def test_embed_query_batch_groups_value_and_object(monkeypatch) -> None:
-    from ledgermind_local import bootstrap
-    from ledgermind_local.bootstrap import LocalRuntime
 
-    calls: list[tuple[tuple[str, ...], str | None]] = []
+@pytest.fixture
+def calls(monkeypatch) -> list[tuple[tuple[str, ...], str | None]]:
+    """Fake embedding service: the texts and model role of every call."""
+
+    recorded: list[tuple[tuple[str, ...], str | None]] = []
 
     class Vectorizer:
         dimension = 2
         fingerprint = "sha256:fake"
 
         def encode(self, texts, *, role=None):
-            calls.append((tuple(texts), role))
-            role_size = float(len(role or ""))
-            return [[float(len(text)), role_size] for text in texts]
+            recorded.append((tuple(texts), role))
+            return [[float(len(text)), float(len(recorded))] for text in texts]
 
         def close(self) -> None:
             pass
@@ -30,9 +33,10 @@ def test_embed_query_batch_groups_value_and_object(monkeypatch) -> None:
 
     class Resolver:
         def __init__(self, database_path) -> None:
-            self.database_path = database_path
+            pass
 
         def resolve_profile(self, memory_space_id, slot):
+            assert memory_space_id == "space"
             return profile
 
     monkeypatch.setattr(bootstrap, "DatabaseBackedProfileResolver", Resolver)
@@ -41,39 +45,46 @@ def test_embed_query_batch_groups_value_and_object(monkeypatch) -> None:
         "_build_runtime_vectorizer_factory",
         lambda config, priority=None: lambda: Vectorizer(),
     )
+    return recorded
 
+
+@pytest.fixture
+def runtime() -> LocalRuntime:
     runtime = object.__new__(LocalRuntime)
     runtime.database_path = "/tmp/fixture.db"
     runtime.config = None
-
-    results = runtime.embed_query_batch_with_metadata("space", ["a", "bb", "ccc"])
-
-    assert calls == [
-        (("a", "bb", "ccc"), "query"),
-        (("a", "bb", "ccc"), "query"),
-    ]
-    assert len(results) == 3
-    assert [row[0] for row in results] == [
-        (1.0, 5.0),
-        (2.0, 5.0),
-        (3.0, 5.0),
-    ]
-    assert [row[1] for row in results] == [
-        (1.0, 5.0),
-        (2.0, 5.0),
-        (3.0, 5.0),
-    ]
-    assert {row[2] for row in results} == {"fixture-model"}
-    versions = {row[3] for row in results}
-    assert len(versions) == 1
-    assert versions.pop().startswith("sha256:")
+    return runtime
 
 
-def test_embed_query_batch_empty_input_is_a_noop(monkeypatch) -> None:
-    from ledgermind_local.bootstrap import LocalRuntime
+def test_the_texts_of_one_recall_are_embedded_in_one_call(calls, runtime) -> None:
+    vectors, model_id, model_version = runtime.embed_recall_inputs(
+        "space",
+        [{"text": "a", "role": "query"}, {"text": "bb", "role": "query"}],
+    )
 
-    runtime = object.__new__(LocalRuntime)
-    runtime.database_path = "/tmp/fixture.db"
-    runtime.config = None
+    assert calls == [(("a", "bb"), "query")]
+    assert vectors == [(1.0, 1.0), (2.0, 1.0)]
+    assert model_id == "fixture-model"
+    assert model_version.startswith("sha256:")
 
-    assert runtime.embed_query_batch_with_metadata("space", []) == []
+
+def test_values_and_objects_are_separate_calls_in_the_order_core_asked(
+    calls, runtime
+) -> None:
+    vectors, _, _ = runtime.embed_recall_inputs(
+        "space",
+        [
+            {"text": "a", "role": "query"},
+            {"text": "a", "role": "object_query"},
+            {"text": "bb", "role": "query"},
+        ],
+    )
+
+    assert calls == [(("a", "bb"), "query"), (("a",), "query")]
+    assert vectors == [(1.0, 1.0), (1.0, 2.0), (2.0, 1.0)]
+
+
+def test_a_role_this_version_does_not_know_is_an_error(calls, runtime) -> None:
+    with pytest.raises(KeyError):
+        runtime.embed_recall_inputs("space", [{"text": "a", "role": "passage"}])
+    assert calls == []
