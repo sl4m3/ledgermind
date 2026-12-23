@@ -11,7 +11,9 @@ from typing import Any
 
 from ledgermind_protocol import build_resolution_extension
 
+from ..lifecycle.conversation import begin_round, heard, message, words_of
 from ..normalization import normalize_arguments, normalize_status
+from .voices import split_notes
 
 
 class HermesStateReader:
@@ -138,7 +140,6 @@ class HermesStateReader:
                     "id",
                     "role",
                     "content",
-                    "api_content",
                     "tool_call_id",
                     "tool_name",
                     "tool_calls",
@@ -232,6 +233,8 @@ class HermesStateReader:
         for event in events:
             event.pop("_terminal_assistant", None)
             event.pop("_synthetic_tool_call", None)
+        if trim_to_round:
+            begin_round(events, "")
         return events
 
     @classmethod
@@ -276,6 +279,11 @@ class HermesStateReader:
             # message.  Preserve the observable text as a neutral system
             # message instead of inventing semantic fields.
             role = "system"
+        if role == "user":
+            notes, words = split_notes(words_of(content))
+            if notes:
+                said = [{**message("user", words), "event_id": row_id}] if words else []
+                return [*heard(row_id, notes), *said]
         event = {
             "event_id": row_id,
             "kind": "message",
@@ -394,8 +402,8 @@ class HermesStateReader:
 
     @staticmethod
     def _row_content(row: sqlite3.Row, columns: set[str]) -> object:
-        if "api_content" in columns and row["api_content"]:
-            return row["api_content"]
+        # ``api_content`` is what the model received: the same words with recalled
+        # knowledge added to them.
         return row["content"] if "content" in columns else ""
 
     @staticmethod

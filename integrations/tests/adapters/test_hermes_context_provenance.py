@@ -381,6 +381,7 @@ def test_context_refs_do_not_cross_rounds_in_one_session(tmp_path: Path) -> None
         runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="one")
         first_state = runtime.get_active_round("session-1", "turn-1")
         assert first_state is not None
+        _complete(runtime, "session-1", "turn-1")
 
         runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-2", user_message="two")
         second_state = runtime.get_active_round("session-1", "turn-2")
@@ -391,11 +392,30 @@ def test_context_refs_do_not_cross_rounds_in_one_session(tmp_path: Path) -> None
         assert first_state.retrieval_request_id is None
         assert first_state.delivered_value_ids == []
 
-        pending = json.loads(next(spool.pending_dir.glob("*.json")).read_text(encoding="utf-8"))
-        assert pending["extensions"]["ledgermind_context"] == {
+        assert _ready_payloads(spool)[0]["extensions"]["ledgermind_context"] == {
             "schema_version": 1,
             "retrieval_request_id": "retrieval-1",
             "delivered_value_ids": ["value-1"],
+        }
+    finally:
+        runtime.shutdown()
+
+
+def test_a_round_of_two_turns_names_the_knowledge_of_both(tmp_path: Path) -> None:
+    client = _Client([_response("retrieval-1", ["value-1"]), _response("retrieval-2", ["value-2"])])
+    spool = FileSpool(tmp_path / "spool")
+    runtime = HermesPluginRuntime(config=_config(tmp_path), client=client, spool=spool)  # type: ignore[arg-type]
+    try:
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-1", user_message="one")
+        runtime.on_session_end(session_id="session-1", completed=False, interrupted=True)
+        runtime.on_pre_llm_call(session_id="session-1", turn_id="turn-2", user_message="two")
+        _complete(runtime, "session-1", "turn-2")
+
+        [payload] = _ready_payloads(spool)
+        assert payload["extensions"]["ledgermind_context"] == {
+            "schema_version": 1,
+            "retrieval_request_id": "retrieval-2",
+            "delivered_value_ids": ["value-1", "value-2"],
         }
     finally:
         runtime.shutdown()

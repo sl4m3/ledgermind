@@ -52,6 +52,9 @@ READ_FAILURE_REASON = "max_read_attempts_exceeded"
 # kept byte for byte in failed/ under this reason instead of being rewritten.
 UNDECODABLE_REASON = "invalid_utf8"
 
+# A waiting capture is not taken back this close to the moment when a worker may take it.
+PENDING_CLAIM_MARGIN_SECONDS = 60.0
+
 
 class FileSpool:
     def __init__(
@@ -233,10 +236,29 @@ class FileSpool:
             return f"item-{uuid4().hex}"
         return cleaned[:200]
 
-    def enqueue_pending(self, key: str, payload: Mapping[str, Any]) -> Path:
+    def enqueue_pending(
+        self, key: str, payload: Mapping[str, Any], *, not_before: float = 0.0
+    ) -> Path:
         pending = self._copy(payload)
-        pending["delivery"] = {"attempts": 0, "next_attempt_at": 0.0}
+        pending["delivery"] = {"attempts": 0, "next_attempt_at": not_before}
         return self._write(self.pending_dir / f"{self._safe_key(key)}.json", pending)
+
+    def waiting_pending(self, key_prefix: str) -> list[tuple[str, dict[str, Any]]]:
+        """Captures under this prefix that no worker may promote yet.
+
+        One that is due, or about to be, may be in a worker's hands already.
+        """
+        soon = time.time() + PENDING_CLAIM_MARGIN_SECONDS
+        waiting: list[tuple[str, dict[str, Any]]] = []
+        for path in sorted(self.pending_dir.glob(f"{self._safe_key(key_prefix)}*.json")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                not_before = float(payload["delivery"]["next_attempt_at"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # a damaged record is handled by the worker
+            if not_before > soon:
+                waiting.append((path.name, payload))
+        return waiting
 
     def enqueue_ready(
         self,

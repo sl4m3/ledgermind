@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- A short answer such as "yes, the second one" is now saved together with what it answers: the agent's message before it is read along with your words.
+- Everything you tell the agent now reaches the memory, also what you write while it is working, choose in a dialog or say when you refuse an action. When you interrupt the agent, your next message continues the same work instead of leaving it cut in two or lost.
+- Messages that other agents, background tasks or the program itself send to the agent are no longer saved as your words.
 - What you asked for no longer disappears from memory because the agent did something else. A requirement, preference or decision of yours is replaced or removed only when you say so; what was actually done is saved next to it.
 - When only one detail of a saved fact changes, the rest of the fact is now kept. A new width of a card, for example, no longer erases the border, colours and shadow that were saved together with the old width.
 - Different facts that merely sound alike, such as the ports of two services, are all recalled. Only true repeats are shown once, and the newest of them is kept.

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, field
@@ -25,12 +26,22 @@ from ...runtime.lease import RuntimeLease
 from ...runtime.spool import FileSpool
 from ...runtime.spool_migration import SpoolMigrationError, migrate_spool
 from ...runtime.worker_loop import HermesWorkerLoop
+from ..lifecycle.conversation import (
+    begin_round,
+    close_round,
+    heard,
+    kept_words,
+    message,
+    plain,
+    words_of,
+)
 from ..lifecycle.visibility import advance_epoch, assume_hook_returned, note_content, visible_ids
 from ..normalization import normalize_arguments, normalize_status
 from .config import HermesConfig, load_config
 from .hook_contracts import HermesPluginContext
 from .hooks import HermesRoundCapture, PendingCaptureWorker
 from .state_db import HermesStateReader
+from .voices import last_words, messages, split_notes, spoken_meanwhile
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +49,13 @@ MessageId = int | str | None
 _CONTEXT_EXTENSION_KEY = "ledgermind_context"
 _MAX_CONTEXT_IDS = 100
 _MAX_CONTEXT_RETRIEVAL_ATTEMPTS = 2
+
+# A turn that ended without an answer waits this long for the person to go on. After that,
+# or when the session ends, it is sent as it is.
+UNFINISHED_ROUND_WAIT_SECONDS = 24 * 3600.0
+
+# Turns that Hermes begins by itself, as it names them.
+_BEGUN_BY_HERMES = ("process_notification", "delegation_result", "kanban_wake")
 
 
 def _append_hook_trace(event: Mapping[str, Any]) -> None:
@@ -96,7 +114,10 @@ def _hermes_home() -> Path:
 
 @dataclass
 class ActiveRoundState:
-    """Mutable correlation state for one in-flight Hermes round."""
+    """The session's round that has no answer yet.
+
+    It lasts until the agent answers: a turn that was interrupted goes on with the next one.
+    """
 
     session_id: str
     round_id: str
@@ -113,6 +134,18 @@ class ActiveRoundState:
     tool_calls_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     resolution_metadata: dict[str, Any] = field(default_factory=dict)
     completed: bool = False
+    # The agent's message that the first words of the round may answer.
+    before: str = ""
+    # Where the round begins in the message list that the host hands over; 0 if unknown.
+    # Compression only makes that list shorter, so what follows this place is never older.
+    history_start: int = 0
+    # The current turn: how the host identifies it, where it begins in the captured events,
+    # and whether the words that began it are among them.
+    turn_key: str | None = None
+    turn_start: int = 0
+    heard: bool = False
+    # The file that keeps the round while it has no answer.
+    record: str = ""
 
 
 @dataclass
@@ -193,6 +226,8 @@ class HermesPluginRuntime:
         self._atexit_registered = False
         self._runtime_leases: dict[str, RuntimeLease] = {}
         self._hermes_metadata = dict(hermes_metadata or {})
+        self._host: HermesPluginContext | None = None
+        self._subagents: set[str] = set()
 
     @classmethod
     def from_context(cls, ctx: HermesPluginContext) -> HermesPluginRuntime:
@@ -244,12 +279,23 @@ class HermesPluginRuntime:
 
             return wrapped
 
+        self._host = ctx
         ctx.register_hook("pre_llm_call", active(self.on_pre_llm_call))
         ctx.register_hook("pre_tool_call", active(self.on_pre_tool_call))
         ctx.register_hook("post_tool_call", active(self.on_post_tool_call))
         ctx.register_hook("post_llm_call", active(self.on_post_llm_call))
         ctx.register_hook("on_session_end", self.on_session_end)
         ctx.register_hook("on_session_finalize", self.on_session_finalize)
+        # Older versions of Hermes do not have these.
+        for name, callback in (
+            ("on_interim_message", self.on_interim_message),
+            ("on_steer_drained", self.on_steer_drained),
+            ("subagent_start", self.on_subagent_start),
+        ):
+            try:
+                ctx.register_hook(name, callback)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Hermes has no hook %s: %s", name, type(exc).__name__)
 
     def start(self) -> None:
         with self._lock:
@@ -327,6 +373,9 @@ class HermesPluginRuntime:
                 return
             self.runtime_stopped = True
             self.runtime_started = False
+            # The person may resume the session in another process.
+            for state in tuple(self.active_rounds.values()):
+                self._pause(state, self._after_wait())
         self.loop.stop(timeout_seconds=timeout_seconds)
         self._context_executor.shutdown(wait=False, cancel_futures=True)
         for session_id in tuple(self._runtime_leases):
@@ -347,17 +396,19 @@ class HermesPluginRuntime:
             }
         )
         self._acquire_runtime_lease(session_id)
-        state = self._begin_llm_round(session_id, kwargs.get("turn_id"), kwargs)
+        state = self._begin_turn(session_id, kwargs)
         self._update_resolution_metadata(state, kwargs)
         query = kwargs.get("user_message")
-        if query is not None:
-            self._ensure_user_event(state, query, kwargs)
+        with self._lock:
+            if query is not None and not state.heard:
+                self._hear(state, kwargs, messages(kwargs.get("conversation_history")))
+                self._keep(state, self._after_wait())
         if not isinstance(query, str) or not query.strip():
             return None
         note_content(
             self.config,
             state.session_id,
-            f"{state.round_id}:user",
+            f"{state.round_id}:user" + (f":{state.turn_start}" if state.turn_start else ""),
             query,
         )
         context_turn_key = self._context_turn_key(kwargs)
@@ -604,73 +655,119 @@ class HermesPluginRuntime:
             self._update_bounds(state, kwargs)
         note_content(self.config, session_id, f"{state.round_id}:result:{tool_call_id}", result)
 
+    def on_interim_message(self, **kwargs: Any) -> None:
+        """The agent said something and went on working."""
+
+        words = words_of(kwargs.get("text"))
+        with self._lock:
+            state = self._open_round(
+                self._text(kwargs.get("session_id"), "session"),
+                self._text(kwargs.get("turn_id"), ""),
+            )
+            if state is not None and words:
+                state.captured_events.append(message("assistant", words))
+
+    def on_steer_drained(self, **kwargs: Any) -> None:
+        """Somebody spoke to the agent while it was working."""
+
+        session_id = self._text(kwargs.get("session_id"), "session")
+        words = words_of(kwargs.get("text"))
+        if not words:
+            return
+        with self._lock:
+            state = self._get_or_create_for_hook(session_id, kwargs.get("turn_id"), kwargs)
+            state.captured_events.extend(self._said_meanwhile(state, words, kwargs))
+
+    def on_subagent_start(self, **kwargs: Any) -> None:
+        """The words that begin this session are the parent agent's."""
+
+        child = self._text(kwargs.get("child_session_id"), "")
+        if child:
+            self._subagents.add(child)
+
     def on_post_llm_call(self, **kwargs: Any) -> None:
         session_id = self._text(kwargs.get("session_id"), "session")
         state = self._get_or_create_for_hook(session_id, kwargs.get("turn_id"), kwargs)
         self._update_resolution_metadata(state, kwargs)
-        self._ensure_user_event(state, kwargs.get("user_message", ""), kwargs)
-        assistant_response = kwargs.get("assistant_response")
-        if not isinstance(assistant_response, str) or not assistant_response.strip():
-            assistant_response = self._last_assistant_text(kwargs.get("conversation_history"))
-        if isinstance(assistant_response, str) and assistant_response.strip():
-            self._append_assistant_event(state, assistant_response, kwargs)
-            note_content(self.config, session_id, f"{state.round_id}:assistant", assistant_response)
-        events = list(state.captured_events)
+        history = messages(kwargs.get("conversation_history"))
+        asked = words_of(kwargs.get("user_message"))
+        opening = next(
+            (
+                index
+                for index in range(len(history) - 1, -1, -1)
+                if history[index].get("role") == "user"
+                and words_of(history[index].get("content")) == asked
+            ),
+            len(history),
+        )
+        answer = kwargs.get("assistant_response")
+        if not isinstance(answer, str) or not answer.strip():
+            answer = last_words(history[opening + 1 :])
+        with self._lock:
+            if not state.heard:
+                self._hear(state, kwargs, history[:opening] if opening < len(history) else [])
+            self._add_missed_words(state, history, kwargs)
+            if answer:
+                self._append_answer(state, answer, kwargs)
+        captured = False
+        if answer:
+            note_content(self.config, session_id, f"{state.round_id}:assistant", answer)
+            captured = self._send(state)
+        ready_dir = getattr(self.spool, "ready_dir", None)
+        ready_files = len(list(ready_dir.glob("*.json"))) if isinstance(ready_dir, Path) else 0
+        _append_hook_trace(
+            {
+                "event": "post_llm_call",
+                "session_id": state.session_id,
+                "round_id": state.round_id,
+                "retrieval_request_id": state.retrieval_request_id,
+                "delivered_value_ids": state.delivered_value_ids,
+                "captured": captured,
+                "ready_files": ready_files,
+            }
+        )
+        if answer:
+            self._complete_round(state)
+        else:
+            self._pause(state, self._after_wait())
+        self.loop.wake()
+
+    def _send(self, state: ActiveRoundState) -> bool:
+        """Queue an answered round for delivery."""
+
         completed_at = self._now()
         metadata = self._pending_metadata(state, completed_at)
         extensions = metadata.get("extensions")
         source_extensions = metadata.get("source_extensions")
-        captured = False
         try:
             self.capture.capture_or_defer(
                 session_id=state.session_id,
                 round_id=state.round_id,
                 started_at=state.started_at,
                 completed_at=completed_at,
-                events=events,
+                events=self._as_round(state.captured_events, state.before),
                 pending_metadata=metadata,
                 extensions=extensions if isinstance(extensions, Mapping) else None,
                 source_extensions=(
                     source_extensions if isinstance(source_extensions, Mapping) else None
                 ),
             )
-            captured = True
         except Exception as exc:  # noqa: BLE001
-            # Keep complete structural evidence for delayed recovery. The
-            # pending worker validates it and eventually quarantines it.
-            try:
-                pending = dict(metadata)
-                pending["events"] = events
-                pending["capture_error"] = type(exc).__name__
-                self.spool.enqueue_pending(state.round_id, pending)
-            except Exception as pending_exc:  # noqa: BLE001
-                logger.warning(
-                    "capture and pending queues unavailable: %s",
-                    type(pending_exc).__name__,
-                )
-        finally:
-            ready_dir = getattr(self.spool, "ready_dir", None)
-            ready_files = len(list(ready_dir.glob("*.json"))) if isinstance(ready_dir, Path) else 0
-            _append_hook_trace(
-                {
-                    "event": "post_llm_call",
-                    "session_id": state.session_id,
-                    "round_id": state.round_id,
-                    "retrieval_request_id": state.retrieval_request_id,
-                    "delivered_value_ids": state.delivered_value_ids,
-                    "captured": captured,
-                    "ready_files": ready_files,
-                }
-            )
-            self._complete_round(state)
-            self.loop.wake()
+            # The complete round waits for the pending worker, which validates it and
+            # eventually quarantines it.
+            logger.warning("Hermes round %s not queued: %s", state.round_id, type(exc).__name__)
+            self._keep(state, 0.0)
+            return False
+        self._forget_record(state)
+        return True
 
     def on_session_end(self, **kwargs: Any) -> None:
         session_id = self._text(kwargs.get("session_id"), "")
         if session_id:
             if kwargs.get("reason") in {"reset", "compaction", "deleted"}:
                 advance_epoch(self.config, session_id)
-            self.finish_session(session_id)
+            # Hermes calls this after every turn, whether it was answered or not.
+            self._leave_session(session_id)
 
     def on_session_finalize(self, **kwargs: Any) -> None:
         session_id = self._text(kwargs.get("session_id"), "")
@@ -688,51 +785,33 @@ class HermesPluginRuntime:
         user_message_id: MessageId = None,
         assistant_message_id: MessageId = None,
     ) -> ActiveRoundState:
-        """Return the single active round for a session."""
+        """Return the session's round that has no answer yet, or begin one."""
 
         normalized_session_id = self._text(session_id, "session")
         external_turn_id = self._text(turn_id, "") or None
         with self._lock:
-            current = self.active_rounds.get(normalized_session_id)
-            if current is not None and not current.completed:
-                if external_turn_id and current.external_turn_id == external_turn_id:
-                    self._set_round_bounds(
-                        current,
-                        first_message_id=first_message_id,
-                        last_message_id=last_message_id,
-                        user_message_id=user_message_id,
-                        assistant_message_id=assistant_message_id,
-                    )
-                    return current
-                if external_turn_id and current.external_turn_id is None:
-                    current.external_turn_id = external_turn_id
-                    self._set_round_bounds(
-                        current,
-                        first_message_id=first_message_id,
-                        last_message_id=last_message_id,
-                        user_message_id=user_message_id,
-                        assistant_message_id=assistant_message_id,
-                    )
-                    return current
-                if not external_turn_id:
-                    return current
-                self._defer_active_round_locked(current)
-            round_id = external_turn_id or uuid4().hex
-            state = ActiveRoundState(
-                session_id=normalized_session_id,
-                round_id=round_id,
-                external_turn_id=external_turn_id,
-                started_at=started_at or self._now(),
+            state = self._open_round(normalized_session_id, external_turn_id or "")
+            if state is None:
+                state = ActiveRoundState(
+                    session_id=normalized_session_id,
+                    round_id=external_turn_id or uuid4().hex,
+                    external_turn_id=external_turn_id,
+                    started_at=started_at or self._now(),
+                )
+                self.active_rounds[normalized_session_id] = state
+            elif state.external_turn_id is None:
+                state.external_turn_id = external_turn_id
+            self._set_round_bounds(
+                state,
                 first_message_id=first_message_id,
                 last_message_id=last_message_id,
                 user_message_id=user_message_id,
                 assistant_message_id=assistant_message_id,
             )
-            self.active_rounds[normalized_session_id] = state
             session_state = self.session_states.setdefault(
                 normalized_session_id, SessionState(normalized_session_id)
             )
-            session_state.active_round_id = round_id
+            session_state.active_round_id = state.round_id
             return state
 
     def get_active_round(self, session_id: str, turn_id: object = None) -> ActiveRoundState | None:
@@ -766,20 +845,32 @@ class HermesPluginRuntime:
             if session_state is not None:
                 session_state.active_round_id = None
             if state is not None:
+                self._forget_record(state)
                 self._clear_context_refs(state)
             return state
 
     def finish_session(self, session_id: str) -> None:
         """Finish one session without affecting other sessions or workers."""
 
+        self._leave_session(session_id, ends=True)
+        self.loop.wake()
+
+    def _leave_session(self, session_id: str, *, ends: bool = False) -> None:
+        """Free what a session holds between its turns.
+
+        A round without an answer waits on disk for the next turn. When the session
+        ``ends``, no turn will come, and the worker may send the round as it is.
+        """
+
         normalized_session_id = self._text(session_id, "")
         if not normalized_session_id:
             return
         with self._lock:
             state = self.active_rounds.get(normalized_session_id)
-            if state is not None and not state.completed:
-                self._defer_active_round_locked(state)
-            self.active_rounds.pop(normalized_session_id, None)
+            if state is None and ends:
+                state = self._kept_round(normalized_session_id)
+            if state is not None:
+                self._pause(state, 0.0 if ends else self._after_wait())
             self.session_states.pop(normalized_session_id, None)
         self._release_runtime_lease(normalized_session_id)
 
@@ -787,6 +878,10 @@ class HermesPluginRuntime:
         session_id = pending.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             return None
+        captured = pending.get("events")
+        if isinstance(captured, list) and captured:
+            return self._as_round(captured, words_of(pending.get("before")))
+        # A round of an older version has only its place in the host's database.
         events = self.state_reader.round_events(
             session_id,
             first_message_id=self._db_message_id(pending.get("first_message_id")),
@@ -834,35 +929,151 @@ class HermesPluginRuntime:
                 logger.debug("pending resolution metadata unavailable: %s", type(exc).__name__)
         return events or None
 
-    def _begin_llm_round(
-        self, session_id: str, turn_id: object, kwargs: Mapping[str, Any]
-    ) -> ActiveRoundState:
-        external_turn_id = self._text(turn_id, "")
-        existing = self.get_active_round(session_id)
-        if existing is not None:
-            same_turn = external_turn_id and existing.external_turn_id == external_turn_id
-            if not same_turn:
-                with self._lock:
-                    self._defer_active_round_locked(existing)
-        return self.get_or_create_active_round(
-            session_id,
-            turn_id,
-            started_at=kwargs.get("started_at")
-            if isinstance(kwargs.get("started_at"), str)
-            else None,
-            first_message_id=self._message_id_from_kwargs(kwargs, "first_message_id"),
-            last_message_id=self._message_id_from_kwargs(kwargs, "last_message_id"),
-            user_message_id=self._message_id_from_kwargs(kwargs, "user_message_id"),
-        )
+    def _begin_turn(self, session_id: str, kwargs: Mapping[str, Any]) -> ActiveRoundState:
+        """The round of a new turn: the one that still has no answer, or a new one."""
+
+        turn_id = self._text(kwargs.get("turn_id"), "") or None
+        turn_key = self._context_turn_key(kwargs)
+        started_at = kwargs.get("started_at")
+        with self._lock:
+            state = self.get_or_create_active_round(
+                session_id,
+                turn_id,
+                started_at=started_at if isinstance(started_at, str) else None,
+                first_message_id=self._message_id_from_kwargs(kwargs, "first_message_id"),
+                last_message_id=self._message_id_from_kwargs(kwargs, "last_message_id"),
+                user_message_id=self._message_id_from_kwargs(kwargs, "user_message_id"),
+            )
+            if turn_key is None or state.turn_key != turn_key:
+                state.external_turn_id = turn_id or state.external_turn_id
+                state.turn_key = turn_key
+                state.turn_start = len(state.captured_events)
+                state.heard = False
+            return state
 
     def _get_or_create_for_hook(
         self, session_id: str, turn_id: object, kwargs: Mapping[str, Any]
     ) -> ActiveRoundState:
-        state = self.get_active_round(session_id, turn_id)
-        if state is None:
-            state = self.get_or_create_active_round(session_id, turn_id)
+        state = self.get_or_create_active_round(session_id, turn_id)
         self._update_bounds(state, kwargs)
         return state
+
+    def _open_round(self, session_id: str, turn_id: str) -> ActiveRoundState | None:
+        """The session's round that has no answer yet, in memory or on disk."""
+
+        with self._lock:
+            state = self.active_rounds.get(session_id)
+            if state is None and turn_id:
+                # Compression gives a running turn a new session.
+                state = next(
+                    (s for s in self.active_rounds.values() if s.external_turn_id == turn_id), None
+                )
+                if state is not None:
+                    self.active_rounds.pop(state.session_id, None)
+                    self._forget_record(state)
+                    state.session_id = session_id
+                    self.active_rounds[session_id] = state
+                    self._keep(state, self._after_wait())
+            if state is None:
+                state = self._kept_round(session_id)
+                if state is not None:
+                    self.active_rounds[session_id] = state
+            return state
+
+    def _keep(self, state: ActiveRoundState, not_before: float) -> bool:
+        """Keep a round on disk. The worker may send it as it is after ``not_before``."""
+
+        if not state.captured_events:
+            return True
+        record = self._pending_metadata(state, self._now())
+        record["events"] = state.captured_events
+        record["before"] = state.before
+        record["history_start"] = state.history_start
+        try:
+            path = self.spool.enqueue_pending(
+                state.record.removesuffix(".json") or f"{state.session_id}--{state.round_id}",
+                record,
+                not_before=not_before,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cannot keep Hermes round %s: %s", state.round_id, type(exc).__name__)
+            return False
+        state.record = path.name
+        return True
+
+    def _kept_round(self, session_id: str) -> ActiveRoundState | None:
+        """The round that a turn of this session, maybe in another process, has left behind."""
+
+        waiting = self.spool.waiting_pending(f"{session_id}--")
+        for name, record in sorted(
+            waiting, key=lambda item: str(item[1].get("completed_at")), reverse=True
+        ):
+            events = record.get("events")
+            if (
+                record.get("session_id") != session_id
+                or not isinstance(events, list)
+                or not record.get("round_id")
+                or not record.get("started_at")
+            ):
+                continue
+            turn_id = record.get("external_turn_id")
+            state = ActiveRoundState(
+                session_id=session_id,
+                round_id=str(record["round_id"]),
+                external_turn_id=turn_id if isinstance(turn_id, str) else None,
+                started_at=str(record["started_at"]),
+                first_message_id=record.get("first_message_id"),
+                last_message_id=record.get("last_message_id"),
+                user_message_id=record.get("user_message_id"),
+                captured_events=events,
+                tool_calls_by_id={
+                    str(event.get("tool_call_id")): event
+                    for event in events
+                    if event.get("kind") == "tool_call"
+                },
+                resolution_metadata=dict(record.get("resolution_metadata") or {}),
+                before=words_of(record.get("before")),
+                history_start=int(record.get("history_start") or 0),
+                turn_key=f"turn:{turn_id}" if turn_id else None,
+                heard=True,
+                record=name,
+            )
+            context = (record.get("extensions") or {}).get(_CONTEXT_EXTENSION_KEY)
+            if isinstance(context, Mapping):
+                state.retrieval_request_id = context.get("retrieval_request_id")
+                state.delivered_value_ids = list(context.get("delivered_value_ids") or [])
+            return state
+        return None
+
+    def _forget_record(self, state: ActiveRoundState) -> None:
+        if state.record:
+            self.spool.complete_pending(state.record)
+            state.record = ""
+
+    def _pause(self, state: ActiveRoundState, not_before: float) -> None:
+        """Leave a round without an answer on disk. Tool results that nobody asked for go."""
+
+        with self._lock:
+            if state.completed:
+                return
+            asked = state.heard or state.turn_start
+            if asked and not self._keep(state, not_before):
+                return  # it waits in memory until the disk accepts it
+            self._close_state(state)
+
+    @staticmethod
+    def _after_wait() -> float:
+        return time.time() + UNFINISHED_ROUND_WAIT_SECONDS
+
+    @staticmethod
+    def _as_round(captured: Sequence[Mapping[str, Any]], before: str) -> list[dict[str, Any]]:
+        """The events of a round as they are sent."""
+
+        events = [dict(event) for event in captured]
+        if not any(event.get("final") for event in events):
+            close_round(events)
+        begin_round(events, before)
+        return events
 
     def _update_resolution_metadata(
         self, state: ActiveRoundState, kwargs: Mapping[str, Any]
@@ -893,25 +1104,13 @@ class HermesPluginRuntime:
         with self._lock:
             if state.completed:
                 return
-            state.completed = True
-            if self.active_rounds.get(state.session_id) is state:
-                self.active_rounds.pop(state.session_id, None)
-            self._clear_context_refs(state)
+            self._close_state(state)
             session_state = self.session_states.get(state.session_id)
             if session_state is not None:
-                session_state.active_round_id = None
                 session_state.last_completed_round_id = state.round_id
                 session_state.completed_rounds += 1
 
-    def _defer_active_round_locked(self, state: ActiveRoundState) -> None:
-        if state.completed:
-            return
-        completed_at = self._now()
-        pending = self._pending_metadata(state, completed_at)
-        try:
-            self.spool.enqueue_pending(state.round_id, pending)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("cannot defer Hermes round %s: %s", state.round_id, type(exc).__name__)
+    def _close_state(self, state: ActiveRoundState) -> None:
         state.completed = True
         if self.active_rounds.get(state.session_id) is state:
             self.active_rounds.pop(state.session_id, None)
@@ -993,55 +1192,117 @@ class HermesPluginRuntime:
         state.delivered_value_ids.clear()
         state.context_view = None
 
-    def _ensure_user_event(
-        self, state: ActiveRoundState, content: object, kwargs: Mapping[str, Any]
+    def _hear(
+        self,
+        state: ActiveRoundState,
+        kwargs: Mapping[str, Any],
+        earlier: Sequence[Mapping[str, Any]],
     ) -> None:
-        with self._lock:
-            if any(
-                event.get("kind") == "message" and event.get("role") == "user"
-                for event in state.captured_events
-            ):
-                self._update_bounds(state, kwargs)
-                return
-            event_id = self._message_id_from_kwargs(kwargs, "user_message_id", "message_id")
-            event = {
-                "event_id": str(event_id) if event_id is not None else f"{state.round_id}:user",
-                "kind": "message",
-                "role": "user",
-                "content": content if content is not None else "",
-            }
-            state.captured_events.append(event)
+        """Take down the words that began the turn, and what the agent had said before them."""
+
+        events = state.captured_events
+        beginning: list[dict[str, Any]] = []
+        if state.turn_start == 0:
+            state.before = last_words(earlier)
+            state.history_start = len(earlier)
+        elif state.history_start:
+            # The agent may have been stopped in the middle of an answer.
+            said = last_words(earlier[state.history_start :])
+            if said and plain(said) not in {
+                plain(kept_words(words_of(event.get("content"))))
+                for event in events
+                if event.get("role") == "assistant"
+            }:
+                beginning.append(message("assistant", said))
+        asked = words_of(kwargs.get("user_message"))
+        by_person = not (
+            self._is_subagent(state.session_id, kwargs)
+            or self._ask_host("turn_origin") in _BEGUN_BY_HERMES
+            or self._ask_host("current_cron_execution") is not None
+        )
+        notes, words = split_notes(asked) if by_person else (asked, "")
+        persons = [event for event in events if event.get("role") == "user"]
+        if notes:
+            beginning.extend(heard(f"{state.round_id}:{len(events)}", notes))
+            # After a restart Hermes repeats the message that it had not answered.
+            if any(plain(words_of(event.get("content"))) == plain(words) for event in persons):
+                words = ""
+        if words:
+            event = message("user", words)
+            event_id = self._message_id_from_kwargs(kwargs, "user_message_id")
             if event_id is not None:
                 state.user_message_id = event_id
-            self._update_bounds(state, kwargs)
+                event["event_id"] = str(event_id)
+            elif not persons:
+                event["event_id"] = f"{state.round_id}:user"
+            beginning.append(event)
+        events[state.turn_start : state.turn_start] = beginning
+        state.heard = True
 
-    def _append_assistant_event(
-        self, state: ActiveRoundState, content: str, kwargs: Mapping[str, Any]
+    def _said_meanwhile(
+        self, state: ActiveRoundState, words: str, kwargs: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        if self._is_subagent(state.session_id, kwargs):
+            return heard(f"{state.round_id}:{len(state.captured_events)}", words)
+        return [message("user", words)]
+
+    def _add_missed_words(
+        self,
+        state: ActiveRoundState,
+        history: Sequence[Mapping[str, Any]],
+        kwargs: Mapping[str, Any],
     ) -> None:
-        with self._lock:
-            assistant_id = self._message_id_from_kwargs(
-                kwargs, "assistant_message_id", "message_id"
-            )
-            event_id = (
-                str(assistant_id) if assistant_id is not None else f"{state.round_id}:assistant"
-            )
-            for event in state.captured_events:
-                if event.get("event_id") == event_id:
-                    event.update({"role": "assistant", "final": True, "content": content})
-                    break
-            else:
-                state.captured_events.append(
-                    {
-                        "event_id": event_id,
-                        "kind": "message",
-                        "role": "assistant",
-                        "final": True,
-                        "content": content,
-                    }
-                )
-            if assistant_id is not None:
-                state.assistant_message_id = assistant_id
-            self._update_bounds(state, kwargs)
+        """Add what was said while the agent worked, if no hook has handed it over."""
+
+        events = state.captured_events
+        for index, call, words in spoken_meanwhile(history):
+            known = {
+                plain(words_of(event.get("content")))
+                for event in events
+                if event.get("role") == "user"
+                or str(event.get("tool_call_id", "")).startswith("received:")
+            }
+            calls = [n for n, event in enumerate(events) if event.get("tool_call_id") == call]
+            of_this_round = bool(calls) or 0 < state.history_start <= index
+            if not of_this_round or plain(words) in known:
+                continue
+            place = calls[-1] + 1 if calls else len(events)
+            while place < len(events) and events[place].get("role") == "user":
+                place += 1
+            events[place:place] = self._said_meanwhile(state, words, kwargs)
+
+    def _is_subagent(self, session_id: str, kwargs: Mapping[str, Any]) -> bool:
+        return session_id in self._subagents or kwargs.get("platform") == "subagent"
+
+    def _ask_host(self, question: str) -> Any:
+        """Ask Hermes about the running turn; older versions do not know."""
+
+        ask = getattr(self._host, question, None)
+        if not callable(ask):
+            return None
+        try:
+            return ask()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Hermes did not answer %s: %s", question, type(exc).__name__)
+            return None
+
+    def _append_answer(
+        self, state: ActiveRoundState, answer: str, kwargs: Mapping[str, Any]
+    ) -> None:
+        events = state.captured_events
+        last = events[-1] if events else {}
+        if last.get("role") == "assistant" and plain(words_of(last["content"])) == plain(answer):
+            events.pop()
+        assistant_id = self._message_id_from_kwargs(kwargs, "assistant_message_id", "message_id")
+        event = message("assistant", answer)
+        event["event_id"] = (
+            str(assistant_id) if assistant_id is not None else f"{state.round_id}:assistant"
+        )
+        event["final"] = True
+        events.append(event)
+        if assistant_id is not None:
+            state.assistant_message_id = assistant_id
+        self._update_bounds(state, kwargs)
 
     def _update_bounds(self, state: ActiveRoundState, kwargs: Mapping[str, Any]) -> None:
         self._set_round_bounds(
@@ -1129,17 +1390,6 @@ class HermesPluginRuntime:
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-    @staticmethod
-    def _last_assistant_text(history: object) -> str | None:
-        if not isinstance(history, Sequence) or isinstance(history, (str, bytes)):
-            return None
-        for item in reversed(history):
-            if isinstance(item, Mapping) and item.get("role") == "assistant":
-                content = item.get("content")
-                if isinstance(content, str) and content.strip():
-                    return content
-        return None
 
     @staticmethod
     def _format_context(response: ContextView) -> str:

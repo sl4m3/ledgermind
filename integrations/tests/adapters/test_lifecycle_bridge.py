@@ -859,7 +859,10 @@ def test_full_queue_preserves_completed_turn_without_mixing_next_prompt(tmp_path
     for path in ready:
         request = json.loads(path.read_text())["request"]
         texts.append([event["content"][0]["text"] for event in request["round"]["events"]])
-    assert sorted(texts) == [["first turn", "first answer"], ["second turn", "second answer"]]
+    assert sorted(texts) == [
+        ["first answer", "second turn", "second answer"],
+        ["first turn", "first answer"],
+    ]
 
 
 def test_protocol_failure_retains_original_capture_and_clears_active_state(tmp_path, monkeypatch):
@@ -939,9 +942,17 @@ def test_codex_background_stop_isolated_by_native_turn_id(tmp_path, monkeypatch)
         for path in (tmp_path / "spool/ready-delivery").glob("*.json")
     ]
     assert len(requests) == 2
-    assert sorted(request["round"]["events"][0]["content"][0]["text"] for request in requests) == [
-        "first turn",
-        "second turn",
+    messages = [
+        [
+            event["content"][0]["text"]
+            for event in request["round"]["events"]
+            if event["kind"] == "message"
+        ]
+        for request in requests
+    ]
+    assert sorted(messages) == [
+        ["first turn", "old answer"],
+        ["old answer", "second turn", "new answer"],
     ]
     handle_hook(
         config,
@@ -1647,24 +1658,26 @@ def test_stop_builds_round_from_claude_code_transcript(
 
     events = captured["events"]
     assert [(event.get("kind"), event.get("role")) for event in events] == [
+        ("message", "assistant"),
         ("message", "user"),
         ("message", "assistant"),
         ("tool_call", None),
         ("tool_result", None),
         ("message", "assistant"),
     ]
+    # The round begins with the message that the person answered.
     assert [event["content"] for event in events if event["kind"] == "message"] == [
+        "old round answer",
         "current question",
         "first",
         "final",
     ]
-    assert events[0]["content"] == "current question"
-    assert events[2]["tool_call_id"] == "call-1"
-    assert events[2]["tool_name"] == "terminal"
-    assert events[2]["arguments"] == {"command": "run tests"}
     assert events[3]["tool_call_id"] == "call-1"
-    assert events[3]["status"] == "success"
-    assert events[3]["content"] == "4 segments from Groq"
+    assert events[3]["tool_name"] == "terminal"
+    assert events[3]["arguments"] == {"command": "run tests"}
+    assert events[4]["tool_call_id"] == "call-1"
+    assert events[4]["status"] == "success"
+    assert events[4]["content"] == "4 segments from Groq"
     assert events[-1]["final"] is True
     assert sum(bool(event.get("final")) for event in events) == 1
     assert "probe question" not in json.dumps(events, ensure_ascii=False)
@@ -3803,16 +3816,16 @@ def test_kiro_stop_rounds_from_gen2_gen1_and_live(tmp_path: Path, monkeypatch) -
     kr = replace(_config(tmp_path / "kr"), target="kiro")
     monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
     monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path / "data"))
-    _write_kiro_gen2(tmp_path / "kiro-home", "k-gen2", _kiro_gen2_rows())
-    _write_kiro_gen1(tmp_path / "data", "k-gen1", _kiro_gen1_history())
 
     handle_hook(kr, "UserPromptSubmit", {"session_id": "k-gen2", "prompt": "new question"})
+    _write_kiro_gen2(tmp_path / "kiro-home", "k-gen2", _kiro_gen2_rows())
     handle_hook(kr, "Stop", {"session_id": "k-gen2"})
     assert client.submitted[-1]["round"]["events"][-1]["content"] == [
         {"type": "text", "text": "All listed."}
     ]
 
     handle_hook(kr, "UserPromptSubmit", {"session_id": "k-gen1", "prompt": "new q"})
+    _write_kiro_gen1(tmp_path / "data", "k-gen1", _kiro_gen1_history())
     handle_hook(kr, "Stop", {"session_id": "k-gen1"})
     assert client.submitted[-1]["round"]["events"][-1]["content"] == [
         {"type": "text", "text": "done gen1"}
@@ -3831,10 +3844,10 @@ def test_cline_taskcomplete_round_and_repeat_dedup(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(bridge_module, "_client", lambda _cfg: client)
     cl = replace(_config(tmp_path / "cl"), target="cline")
     monkeypatch.setenv("CLINE_HOME", str(tmp_path / "cline-home"))
-    _write_cline_legacy(tmp_path / "cline-home", "task-9", _cline_history())
 
     handle_hook(cl, "TaskStart", {"taskId": "task-9"})
     handle_hook(cl, "UserPromptSubmit", {"taskId": "task-9", "prompt": "do it"})
+    _write_cline_legacy(tmp_path / "cline-home", "task-9", _cline_history())
     handle_hook(cl, "TaskComplete", {"taskId": "task-9"})
     assert len(client.submitted) == 1
     assert client.submitted[-1]["round"]["events"][-1]["content"] == [
@@ -4121,11 +4134,13 @@ def test_windsurf_with_transcript_merged_round_and_dedup(tmp_path: Path, monkeyp
     events = client.submitted[-1]["round"]["events"]
     assert [e["kind"] for e in events] == [
         "message",
+        "message",
         "tool_call",
         "tool_result",
         "message",
     ]
-    assert events[0]["content"] == [{"type": "text", "text": "check status"}]
+    assert events[0]["content"] == [{"type": "text", "text": "old answer"}]
+    assert events[1]["content"] == [{"type": "text", "text": "check status"}]
     assert events[-1]["content"] == [{"type": "text", "text": "All good."}]
 
     # Repeat with the same execution_id: dedup skips the second seal.
@@ -4169,7 +4184,8 @@ def test_copilot_agentstop_and_stop_dialects_with_dedup(tmp_path: Path, monkeypa
 
     assert len(client.submitted) == 1
     events = client.submitted[-1]["round"]["events"]
-    assert events[0]["content"] == [{"type": "text", "text": "hello"}]
+    assert events[0]["content"] == [{"type": "text", "text": "old hi"}]
+    assert events[1]["content"] == [{"type": "text", "text": "hello"}]
     assert events[-1]["content"] == [{"type": "text", "text": "Done copilot."}]
     assert [e["kind"] for e in events].count("tool_call") == 2
 
@@ -4465,6 +4481,45 @@ def test_round_with_many_events_and_long_ids_still_fits_envelope(tmp_path: Path)
     # what its payload-size check measures.
     assert len(bridge_module._encoded_bytes(payload["request"])) <= 2_000_000
     assert bridge_module.pending_captures(config) == []
+
+
+def test_round_with_many_tool_calls_keeps_the_output_that_fits(tmp_path: Path) -> None:
+    limit = 2_000_000
+    config = replace(_config(tmp_path), max_round_payload_bytes=limit)
+    calls = 1_500
+    events: list[dict[str, Any]] = [{"kind": "message", "role": "user", "content": "go"}]
+    for index in range(calls):
+        call = {"tool_call_id": f"call-{index}"}
+        events.append({"kind": "tool_call", "tool_name": "shell", "arguments": {}, **call})
+        events.append(
+            {
+                "kind": "tool_result",
+                "status": "success",
+                "content": f"line {index}: " + "output " * 160,
+                **call,
+            }
+        )
+    events.append({"kind": "message", "role": "assistant", "content": "done", "final": True})
+    state = {
+        "round_id": "many-calls",
+        "started_at": bridge_module._now(),
+        "completed_at": bridge_module._now(),
+        "events": events,
+    }
+
+    assert bridge_module._enqueue_capture_snapshot(config, "s-calls", state) is not None
+
+    (ready,) = (tmp_path / "spool" / "ready-delivery").glob("*.json")
+    request = json.loads(ready.read_text(encoding="utf-8"))["request"]
+    size = len(bridge_module._encoded_bytes(request))
+    whole = [
+        event
+        for event in request["round"]["events"]
+        if event["kind"] == "tool_result" and event["content"][0].get("text")
+    ]
+    # Only as much output is left out as the limit asks for.
+    assert 0.98 * limit < size <= limit
+    assert len(whole) > calls // 2
 
 
 def test_minimal_envelope_over_limit_stays_pending_and_recovers_after_limit_raise(

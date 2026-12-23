@@ -16,6 +16,7 @@ from ...runtime.defaults import (
     DEFAULT_PENDING_CAPTURE_MAX_ATTEMPTS,
 )
 from ...runtime.spool import FileSpool
+from ..lifecycle.conversation import close_round
 from .config import HermesConfig
 from .round_capture import build_raw_round
 
@@ -222,6 +223,15 @@ class PendingCaptureWorker:
             except Exception as exc:  # noqa: BLE001
                 events = None
                 resolver_reason = self._resolver_failure_reason(exc)
+            if (
+                events
+                and attempts >= self.max_attempts
+                and not any(bool(event.get("final")) for event in events)
+            ):
+                # The database had time to receive the answer: the turn was interrupted.
+                unanswered = [dict(event) for event in events]
+                close_round(unanswered)
+                events = unanswered
             if not events or not any(bool(event.get("final")) for event in events):
                 self._retry_pending(
                     item_name,

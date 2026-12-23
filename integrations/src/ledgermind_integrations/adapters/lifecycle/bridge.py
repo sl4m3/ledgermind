@@ -11,6 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,11 +47,21 @@ from .capture_backlog import (
     sync_directory,
 )
 from .config import LifecycleConfig
+from .conversation import (
+    Cut,
+    Sent,
+    answer_with_question,
+    close_round,
+    heard,
+    last_answer,
+    message,
+)
 from .transcripts import (
     last_assistant_from_native_transcript,
     merge_antigravity_round,
     native_transcript_anchor,
     round_from_native_transcript,
+    start_of_native_transcript,
     transcript_path_from_payload,
 )
 from .visibility import advance_epoch, assume_hook_returned, note_content, visible_ids
@@ -72,8 +83,8 @@ _FULL_ROUND_TRIGGERS: Mapping[str, frozenset[str]] = {
     "cline": frozenset({"taskcomplete"}),
 }
 
-# Targets whose sealing event can fire twice for one turn (plan §3.B); Stop
-# targets keep the continuation semantics and never dedup.
+# Targets whose sealing event can fire twice for one turn (plan §3.B). The anchor
+# is for rounds that are not known to begin where the last one ended.
 _DEDUP_SEAL_TARGETS: frozenset[str] = frozenset({"windsurf", "copilot", "cline"})
 
 # Targets whose native transcript carries messages only: live tool events are
@@ -553,6 +564,72 @@ def _write_native_seal_anchor(
         sealed["sealed_at"] = _now()
 
 
+# A session that has been silent for this long does not need its last message any more.
+_SENT_KEPT_SECONDS = 30 * 24 * 60 * 60
+
+
+def _sent_key(session_id: str) -> str:
+    return f"{_safe(session_id)[:150]}-sent"
+
+
+def _sent(kept: Mapping[str, Any]) -> Sent:
+    """What the last round of this session left for the next one."""
+
+    place = kept.get("place")
+    return Sent(
+        path=str(kept.get("path") or ""),
+        place=place if isinstance(place, int) else None,
+        digest=_text(kept.get("digest")),
+        answer=_text(kept.get("answer")),
+    )
+
+
+def _keep_sent(kept: dict[str, Any], sent: Sent) -> None:
+    kept.clear()
+    kept.update(asdict(sent))
+
+
+def _forget_sent(config: LifecycleConfig, session_id: str) -> None:
+    """The conversation starts anew: its next message does not answer the last one."""
+
+    (_state_root(config) / f"{_sent_key(session_id)}.json").unlink(missing_ok=True)
+
+
+def _mark_start(
+    config: LifecycleConfig, session_id: str, payload: Mapping[str, Any], deadline: float | None
+) -> None:
+    """Remember where a turn begins in the host's file, before the turn can be interrupted."""
+
+    if config.target not in _FULL_ROUND_TRIGGERS:
+        return
+    path_value = transcript_path_from_payload(config.target, payload)
+    path = str(Path(path_value).expanduser()) if path_value else ""
+
+    def is_known(kept: Mapping[str, Any]) -> bool:
+        sent = _sent(kept)
+        return sent.place is not None and (not path or sent.path in (path, ""))
+
+    root = _state_root(config)
+    try:
+        kept_before = json.loads((root / f"{_sent_key(session_id)}.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        kept_before = {}
+    if isinstance(kept_before, dict) and is_known(kept_before):
+        return
+    start = start_of_native_transcript(config.target, path_value, session_id)
+    if start is None:
+        return
+    with _locked_state(config, _sent_key(session_id), deadline=deadline) as kept:
+        if not is_known(kept):
+            _keep_sent(kept, replace(start, answer=start.answer or _sent(kept).answer))
+    if not kept_before:
+        silent = time.time() - _SENT_KEPT_SECONDS
+        for other in root.glob("*-sent.json"):
+            with suppress(OSError):
+                if other.stat().st_mtime < silent:
+                    other.unlink()
+
+
 def _spool(config: LifecycleConfig) -> FileSpool:
     return FileSpool(
         config.spool_dir,
@@ -748,6 +825,51 @@ def _append(state: dict[str, Any], event: dict[str, Any]) -> None:
     if isinstance(events, list):
         event.setdefault("event_id", f"{state.get('round_id', 'round')}:{len(events)}")
         events.append(event)
+
+
+def _append_heard(state: dict[str, Any], words: str) -> None:
+    """Add words that reached the agent from the host or another agent, not from the person."""
+
+    if not _has_user_message(state.get("events")):
+        _append(state, message("user", []))
+    for event in heard(f"{state.get('round_id')}:{len(state['events'])}", words):
+        _append(state, event)
+
+
+def _has_user_message(events: object) -> bool:
+    return isinstance(events, list) and any(
+        isinstance(event, Mapping)
+        and event.get("kind") == "message"
+        and event.get("role") == "user"
+        for event in events
+    )
+
+
+def _close_live_round(
+    state: dict[str, Any], answer: object, before: str, *, session_ends: bool
+) -> list[dict[str, Any]]:
+    """Close a round that the hooks captured: one final message, and what it answers first.
+
+    Captured events are numbered in their order, so the added messages get numbers too.
+    """
+
+    captured = state.get("events")
+    events: list[dict[str, Any]] = captured if isinstance(captured, list) else []
+    state["events"] = events
+    count = len(events)
+    close_round(events, answer)
+    for added in events[count:]:
+        added["event_id"] = f"{state['round_id']}:{count}"
+    # Work that no prompt began is a round too; an answer alone is one that was already sent.
+    unasked = count > 0 and not session_ends and not _has_user_message(events)
+    count = len(events)
+    if unasked and last_answer(events) != before:
+        events.insert(0, message("user", []))
+    else:
+        answer_with_question(events, before)
+    if len(events) > count:
+        events[0]["event_id"] = f"{state['round_id']}:before"
+    return events
 
 
 def _encoded_bytes(value: object) -> bytes:
@@ -1157,12 +1279,7 @@ def _enqueue_capture_snapshot(
     events = state.get("events")
     if not isinstance(events, list) or not events:
         return None
-    if not any(
-        isinstance(event, Mapping)
-        and event.get("kind") == "message"
-        and event.get("role") == "user"
-        for event in events
-    ):
+    if not _has_user_message(events):
         # RawRound requires a user message. Keeping tool-only or assistant-only
         # state would mix separate turns when the next prompt arrives.
         state.clear()
@@ -1201,14 +1318,22 @@ def _enqueue_capture_snapshot(
     except SpoolFullError as exc:
         if str(exc) != "payload byte limit exceeded":
             raise
-        compacted = _compact_tool_events(events, max_encoded_bytes=1)
-        raw_round = build(compacted)
+        # A round of very many events needs more than the reserve above: leave out only
+        # as much tool output as its real envelope asks for.
+        compacted = candidate_events
+        for _attempt in range(3):
+            excess = len(_encoded_bytes(raw_round)) - spool.max_payload_bytes
+            kept_size = sum(len(_encoded_bytes(event)) for event in compacted)
+            if excess <= 0 or excess >= kept_size:
+                break
+            compacted = _compact_tool_events(events, max_encoded_bytes=kept_size - excess)
+            raw_round = build(compacted)
         try:
             spool.enqueue_ready(raw_round["idempotency_key"], raw_round)
         except SpoolFullError as retry_exc:
             if str(retry_exc) != "payload byte limit exceeded":
                 raise
-            # Tool payloads are already omitted: the messages themselves are
+            # Leaving out tool payloads is not enough: the messages themselves are
             # larger than the payload limit (for example a pasted log).
             # Measure the actual RawRound envelope overhead instead of the
             # flat 256_000 reserve above, and rebuild with the remaining
@@ -1249,13 +1374,7 @@ def _enqueue_finished_round(
     invalid RawRound. The unmodified evidence remains in a separate durable
     capture until a validated transport envelope can be committed.
     """
-    events = state.get("events")
-    if not isinstance(events, list) or not any(
-        isinstance(event, Mapping)
-        and event.get("kind") == "message"
-        and event.get("role") == "user"
-        for event in events
-    ):
+    if not _has_user_message(state.get("events")):
         state.clear()
         return False
     state.setdefault("round_id", uuid4().hex)
@@ -1556,6 +1675,7 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
     if normalized in {"sessionstart", "agentspawn", "taskstart"}:
         if payload.get("source") == "clear":
             advance_epoch(config, session_id)
+            _forget_sent(config, session_id)
         return {}
     if normalized in {
         "postcompact",
@@ -1567,6 +1687,8 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         "taskcancel",
     }:
         advance_epoch(config, session_id)
+        if normalized in {"sessionreset", "beforereset"}:
+            _forget_sent(config, session_id)
         return {}
     if normalized in {
         "userpromptsubmit",
@@ -1596,10 +1718,15 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 if config.target == "antigravity" and normalized == "preinvocation":
                     state["last_prompt"] = prompt
                 round_id = state["round_id"]
-                if prompt:
-                    _append(state, {"kind": "message", "role": "user", "content": prompt})
+                if prompt and payload.get("prompt_origin") == "agent":
+                    # Our plugins tell when another agent or the host itself wrote it.
+                    _append_heard(state, prompt)
+                elif prompt:
+                    _append(state, message("user", prompt))
         if skip_turn:
             return {}
+        with suppress(TimeoutError):
+            _mark_start(config, session_id, payload, deadline)
         if prompt:
             note_content(
                 config,
@@ -1821,6 +1948,14 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 value,
             )
         return {}
+    if normalized == "received":
+        with _locked_capture_state(config, session_id, payload) as state:
+            words = _text(payload.get("text"))
+            if words:
+                state.setdefault("round_id", uuid4().hex)
+                state.setdefault("started_at", _now())
+                _append_heard(state, words)
+        return {}
     if normalized in {"afteragentresponse", "assistant", "llmoutput"}:
         with _locked_capture_state(config, session_id, payload) as state:
             state.setdefault("round_id", uuid4().hex)
@@ -1830,10 +1965,8 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 payload.get("assistant", payload.get("message", payload.get("text", ""))),
             )
             if _text(answer):
-                _append(
-                    state,
-                    {"kind": "message", "role": "assistant", "content": answer, "final": True},
-                )
+                # Which message is the final one is known only when the round is closed.
+                _append(state, {"kind": "message", "role": "assistant", "content": answer})
                 note_content(
                     config,
                     session_id,
@@ -1850,7 +1983,12 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
         "postcascaderesponsewithtranscript",
         "taskcomplete",
     }:
-        with _locked_capture_state(config, session_id, payload) as state:
+        turn_id = _text(payload.get("turn_id"))
+        session_ends = normalized == "sessionend"
+        with (
+            _locked_capture_state(config, session_id, payload) as state,
+            _locked_state(config, _sent_key(session_id)) as kept,
+        ):
             runtime_lease_id = _text(state.get("runtime_lease_id"))
             state.pop("runtime_lease_id", None)
             state.setdefault("round_id", uuid4().hex)
@@ -1865,49 +2003,56 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                 or (tool_info.get("response") if isinstance(tool_info, Mapping) else None)
                 or ""
             )
+            sent = _sent(kept)
             transcript_path_value = transcript_path_from_payload(config.target, payload)
-            if not _text(answer):
-                answer = last_assistant_from_native_transcript(
-                    config.target,
-                    transcript_path_value,
-                    session_id,
-                )
-            transcript_events: list[dict[str, Any]] = []
-            if normalized in _FULL_ROUND_TRIGGERS.get(config.target, frozenset()):
+            cut: Cut | None = None
+            if session_ends or normalized in _FULL_ROUND_TRIGGERS.get(config.target, ()):
                 # Only the per-target full-round trigger seals from the native
-                # transcript. Other sealing events in this branch are final-only
-                # live paths and must not replay the same transcript round.
-                transcript_events = round_from_native_transcript(
+                # transcript, and the end of a session takes what is left there. Other
+                # sealing events in this branch are final-only live paths and must not
+                # replay the same transcript round.
+                cut = round_from_native_transcript(
                     config.target,
                     transcript_path_value,
                     session_id,
-                    answer,
+                    sent,
+                    answer=_text(answer),
+                    turn_id=turn_id,
+                    session_ends=session_ends,
                 )
-            if transcript_events:
+            if cut is not None:
                 # The transcript is the source of truth: it keeps assistant/tool
                 # interleaving and cannot contain a probe question that was never
                 # written to it. Probe metadata must not describe this round.
                 # Messages-only transcripts (antigravity/cursor/windsurf) keep
                 # the live tool events captured by hooks via the merge.
-                if config.target in _MERGE_ROUND_TARGETS:
-                    state["events"] = merge_antigravity_round(
-                        transcript_events, state.get("events") or []
-                    )
+                if cut.events and config.target in _MERGE_ROUND_TARGETS:
+                    state["events"] = merge_antigravity_round(cut.events, state.get("events") or [])
                 else:
-                    state["events"] = transcript_events
+                    state["events"] = cut.events
                 state["round_id"] = uuid4().hex
                 state.pop("delivered_context", None)
-            elif _text(answer):
-                _append(
-                    state,
-                    {"kind": "message", "role": "assistant", "content": answer, "final": True},
-                )
-                note_content(
-                    config,
-                    session_id,
-                    f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}",
-                    answer,
-                )
+                left = cut.sent
+            else:
+                if not _text(answer):
+                    answer = last_assistant_from_native_transcript(
+                        config.target, transcript_path_value, session_id
+                    )
+                    if answer == sent.answer:
+                        # The host's file ends with the answer of an earlier turn.
+                        answer = ""
+                events = _close_live_round(state, answer, sent.answer, session_ends=session_ends)
+                left = Sent(answer=last_answer(events) or sent.answer)
+                if _text(answer):
+                    note_content(
+                        config,
+                        session_id,
+                        f"{state['round_id']}:assistant:{hashlib.sha256(_text(answer).encode()).hexdigest()}",
+                        answer,
+                    )
+            if "resolution" not in state:
+                # Nobody typed a prompt: another agent or a notification began this turn.
+                state["resolution"] = _safe_resolution(session_id, payload)
             enqueued = False
             if config.target in _DEDUP_SEAL_TARGETS:
                 anchor = native_transcript_anchor(
@@ -1917,7 +2062,8 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                     payload,
                     events=state.get("events") or [],
                 ) or _canonical_events_hash(config.target, session_id, state.get("events") or [])
-                if anchor == _read_native_seal_anchor(config, session_id):
+                follows = cut is not None and cut.follows
+                if not follows and anchor == _read_native_seal_anchor(config, session_id):
                     logger.warning(
                         "dropping duplicate native-transcript seal for %s (anchor=%s…)",
                         config.target,
@@ -1930,7 +2076,10 @@ def handle_hook(config: LifecycleConfig, event: str, payload: Mapping[str, Any])
                         _write_native_seal_anchor(config, session_id, config.target, anchor)
             else:
                 enqueued = _enqueue_finished_round(config, session_id, state)
-        turn_id = _text(payload.get("turn_id"))
+            if enqueued:
+                _keep_sent(kept, left)
+            if session_ends and config.target in _FULL_ROUND_TRIGGERS:
+                kept.pop("answer", None)  # the host's own file has these words
         if config.target == "codex" and turn_id:
             with _locked_state(config, session_id) as lease_state:
                 # An old background Stop must not release the new turn's lease.

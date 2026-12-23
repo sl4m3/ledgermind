@@ -12,6 +12,19 @@ function bridge(event, payload) {
   try { return JSON.parse(result.stdout) } catch { return {} }
 }
 
+// Whether the person wrote the turn's input. Older hosts only name what started the run.
+function byPerson(ctx) {
+  const origin = ctx.inputProvenance?.kind
+  if (origin) return origin === "external_user"
+  return !["heartbeat", "cron", "exec", "memory", "overflow"].includes(ctx.trigger)
+}
+
+function messageText(message) {
+  const content = message?.content ?? message
+  if (!Array.isArray(content)) return typeof content === "string" ? content : ""
+  return content.filter((part) => part?.type === "text").map((part) => part.text).join("\n")
+}
+
 export default definePluginEntry({
   id: "ledgermind-memory",
   name: "LedgerMind Memory",
@@ -20,7 +33,9 @@ export default definePluginEntry({
     api.on("before_prompt_build", async (event, ctx) => {
       const response = bridge("UserPromptSubmit", {
         session_id: ctx.sessionKey ?? ctx.sessionId ?? ctx.runId,
-        prompt: event.prompt,
+        // The prepared prompt may hold earlier messages as well.
+        prompt: event.currentUserMessage ?? event.prompt,
+        ...(byPerson(ctx) ? {} : { prompt_origin: "agent" }),
       })
       const context = response?.hookSpecificOutput?.additionalContext ?? response?.additional_context
       return context ? { prependContext: context } : undefined
@@ -47,10 +62,10 @@ export default definePluginEntry({
       })
     })
     api.on("llm_output", async (event, ctx) => {
-      bridge("assistant", {
-        session_id: ctx.sessionKey ?? ctx.sessionId ?? ctx.runId,
-        response: event.lastAssistant ?? event.assistantTexts,
-      })
+      const response = (event.assistantTexts ?? []).join("\n\n") || messageText(event.lastAssistant)
+      if (response) {
+        bridge("assistant", { session_id: ctx.sessionKey ?? ctx.sessionId ?? ctx.runId, response })
+      }
     })
     api.on("agent_end", async (event, ctx) => {
       bridge("agent_end", {

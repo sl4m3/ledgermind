@@ -417,7 +417,7 @@ def test_hooks_without_turn_id_share_one_active_round(tmp_path: Path) -> None:
         runtime.shutdown()
 
 
-def test_new_pre_llm_defers_previous_round_with_exact_boundaries(tmp_path: Path) -> None:
+def test_new_pre_llm_continues_an_unanswered_round_with_exact_boundaries(tmp_path: Path) -> None:
     runtime = HermesPluginRuntime(
         config=_config(tmp_path),
         client=cast(
@@ -449,19 +449,19 @@ def test_new_pre_llm_defers_previous_round_with_exact_boundaries(tmp_path: Path)
             user_message_id=20,
         )
 
-        pending_path = runtime.spool.pending_dir / f"{previous.round_id}.json"
+        assert runtime.get_active_round("session-1") is previous
+        [pending_path] = runtime.spool.pending_dir.glob("*.json")
         pending = json.loads(pending_path.read_text(encoding="utf-8"))
         assert pending["session_id"] == "session-1"
         assert pending["round_id"] == previous.round_id
         assert pending["external_turn_id"] is None
         assert pending["first_message_id"] == 10
         assert pending["last_message_id"] == 11
-        assert pending["user_message_id"] == 10
+        assert pending["user_message_id"] == 20
         assert pending["assistant_message_id"] is None
         assert pending["known_event_ids"]
         assert pending["known_tool_events"]
-        assert runtime.get_active_round("session-1") is not None
-        assert runtime.get_active_round("session-1").round_id != previous.round_id  # type: ignore[union-attr]
+        assert [event.get("content") for event in pending["events"]] == ["first", None, "second"]
     finally:
         runtime.shutdown()
 

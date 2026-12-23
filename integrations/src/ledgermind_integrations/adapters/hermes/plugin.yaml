@@ -8,4 +8,7 @@ provides_hooks:
   - post_llm_call
   - on_session_end
   - on_session_finalize
+  - on_interim_message
+  - on_steer_drained
+  - subagent_start
 capture_schema_version: 1

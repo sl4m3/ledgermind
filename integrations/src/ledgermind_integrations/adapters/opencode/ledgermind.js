@@ -12,8 +12,12 @@ function bridge(event, payload) {
   try { return JSON.parse(result.stdout) } catch { return {} }
 }
 
-function textParts(parts) {
-  return (parts ?? []).filter((part) => part?.type === "text").map((part) => part.text).join("\n")
+// The host marks the text that it adds to a message itself as synthetic, and the text
+// that only the person sees as ignored.
+function textParts(parts, synthetic) {
+  return (parts ?? [])
+    .filter((part) => part?.type === "text" && !part.ignored && Boolean(part.synthetic) === synthetic)
+    .map((part) => part.text).join("\n")
 }
 
 // Per-session round state shared by the legacy hook map and the setup() adapter.
@@ -22,14 +26,23 @@ function createRound(directory) {
   const textBySession = new Map()
   const finished = new Set()
 
+  // Hands over what the agent has said so far.
+  const say = (sessionID) => {
+    const parts = textBySession.get(sessionID)
+    textBySession.delete(sessionID)
+    const response = parts ? [...parts.values()].join("\n") : ""
+    if (response) bridge("assistant", { session_id: sessionID, response })
+  }
+
   const start = (sessionID) => {
     if (!sessionID) return
+    // The person may answer the agent in the middle of its work.
+    say(sessionID)
     finished.delete(sessionID)
-    textBySession.delete(sessionID)
   }
 
   const remember = (sessionID, key, text) => {
-    if (!sessionID || !text) return
+    if (!sessionID || !text || finished.has(sessionID)) return
     let parts = textBySession.get(sessionID)
     if (!parts) {
       parts = new Map()
@@ -41,11 +54,8 @@ function createRound(directory) {
   const finish = (sessionID) => {
     if (!sessionID || finished.has(sessionID)) return
     finished.add(sessionID)
-    const parts = textBySession.get(sessionID)
-    const response = parts ? [...parts.values()].join("\n") : ""
     contextBySession.delete(sessionID)
-    textBySession.delete(sessionID)
-    if (response) bridge("assistant", { session_id: sessionID, response })
+    say(sessionID)
     // OpenCode awaits the idle/terminal hook even in `opencode run` mode,
     // so use Stop here: it durably enqueues the round and synchronously
     // flushes ready delivery before the short-lived process exits.
@@ -68,15 +78,26 @@ function createRound(directory) {
   }
 }
 
+// A subagent works in a session of its own, where another agent writes the prompts.
+async function isSubagent(getSession) {
+  try { return Boolean((await getSession())?.parentID) } catch { return false }
+}
+
 // Legacy OpenCode: named factory returning the hook map.
-export const LedgerMindPlugin = async ({ directory }) => {
+export const LedgerMindPlugin = async ({ directory, client }) => {
   const round = createRound(directory)
+  const asked = new Map()
   return {
     "chat.message": async (input, output) => {
       round.start(input.sessionID)
-      const prompt = textParts(output.parts)
+      asked.set(input.sessionID, output.message?.id ?? output.parts[0]?.messageID)
+      const own = textParts(output.parts, false)
+      const subagent = await isSubagent(
+        async () => (await client.session.get({ path: { id: input.sessionID } })).data,
+      )
       const response = bridge("UserPromptSubmit", {
-        session_id: input.sessionID, cwd: directory, prompt,
+        session_id: input.sessionID, cwd: directory, prompt: own || textParts(output.parts, true),
+        ...(own && !subagent ? {} : { prompt_origin: "agent" }),
       })
       const context = response?.hookSpecificOutput?.additionalContext ?? response?.additional_context
       // The existing text part has a host-issued part ID and is durably kept
@@ -99,10 +120,9 @@ export const LedgerMindPlugin = async ({ directory }) => {
     event: async ({ event }) => {
       if (event.type === "message.part.updated") {
         const part = event.properties?.part
-        if (part?.sessionID && part?.type === "text" && part?.text) {
-          // Legacy parts carry no role, so keep the latest text part per session.
-          round.remember(part.sessionID, "last", part.text)
-        }
+        // Legacy parts carry no role: the person's own message comes here as well.
+        const own = part?.messageID && part.messageID === asked.get(part.sessionID)
+        if (part?.type === "text" && !own) round.remember(part.sessionID, "last", part.text)
       }
       if (event.type === "session.idle") {
         round.finish(event.properties?.sessionID)
@@ -129,10 +149,12 @@ export default {
     const directory = ctx.location.directory
     const round = createRound(directory)
 
-    await ctx.session.hook("prompt", (event) => {
+    await ctx.session.hook("prompt", async (event) => {
       round.start(event.sessionID)
+      const subagent = await isSubagent(() => ctx.session.get({ sessionID: event.sessionID }))
       const response = bridge("UserPromptSubmit", {
         session_id: event.sessionID, cwd: directory, prompt: event.prompt.text ?? "",
+        ...(subagent ? { prompt_origin: "agent" } : {}),
       })
       round.setContext(
         event.sessionID,
@@ -165,6 +187,12 @@ export default {
         const data = event.data ?? {}
         if (event.type === "session.execution.started") {
           round.start(data.sessionID)
+          continue
+        }
+        if (event.type === "session.synthetic") {
+          // A notice of the host, for example of a finished subagent. It wakes the agent up.
+          round.start(data.sessionID)
+          bridge("received", { session_id: data.sessionID, text: data.text })
           continue
         }
         if (event.type === "session.text.ended") {

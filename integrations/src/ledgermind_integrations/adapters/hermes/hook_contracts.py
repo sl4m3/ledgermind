@@ -9,7 +9,11 @@ HookCallback = Callable[..., Any]
 
 
 class HermesPluginContext(Protocol):
-    """Subset of Hermes ``hermes_cli.plugins.PluginContext`` we use."""
+    """Subset of Hermes ``hermes_cli.plugins.PluginContext`` we use.
+
+    Newer versions also answer ``turn_origin()`` and ``current_cron_execution()``, which tell
+    a turn of the person from one that Hermes began. The adapter asks only if they exist.
+    """
 
     profile_name: str
 
@@ -96,11 +100,34 @@ class PostToolCallKwargs(PreToolCallKwargs, total=False):
     error_message: str | None
 
 
+class InterimMessageKwargs(TypedDict, total=False):
+    session_id: str
+    turn_id: str
+    text: str
+    already_streamed: bool
+    iteration: int
+
+
+class SteerDrainedKwargs(TypedDict, total=False):
+    session_id: str
+    turn_id: str
+    platform: str
+    text: str
+    stage: str
+
+
+class SubagentStartKwargs(TypedDict, total=False):
+    child_session_id: str
+
+
 __all__ = [
     "HermesPluginContext",
     "HookCallback",
+    "InterimMessageKwargs",
     "PostLLMCallKwargs",
     "PostToolCallKwargs",
     "PreLLMCallKwargs",
     "PreToolCallKwargs",
+    "SteerDrainedKwargs",
+    "SubagentStartKwargs",
 ]
