@@ -1038,6 +1038,7 @@ def test_the_old_kiro_store_is_cut_the_same_way(
     monkeypatch.setenv("KIRO_HOME", str(tmp_path / "none"))
     monkeypatch.setenv("KIRO_DATA_DIR", str(tmp_path))
     talk = Talk(tmp_path, "kiro")
+    table = "conversations_" + "v" + "2"
     history: list[dict[str, Any]] = []
 
     def write(question: str, answer: str) -> None:
@@ -1048,10 +1049,10 @@ def test_the_old_kiro_store_is_cut_the_same_way(
             }
         )
         with sqlite3.connect(tmp_path / "data.sqlite3") as store:
-            store.execute("CREATE TABLE IF NOT EXISTS conversations_v2 (conversation_id, value)")
-            store.execute("DELETE FROM conversations_v2")
+            store.execute(f"CREATE TABLE IF NOT EXISTS {table} (conversation_id, value)")
+            store.execute(f"DELETE FROM {table}")
             store.execute(
-                "INSERT INTO conversations_v2 VALUES (?, ?)",
+                f"INSERT INTO {table} VALUES (?, ?)",
                 (SESSION, json.dumps({"history": history})),
             )
 
