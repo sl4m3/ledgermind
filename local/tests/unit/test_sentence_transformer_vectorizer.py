@@ -55,26 +55,34 @@ def test_sentence_transformer_vectorizer_preserves_query_passage_roles(
     assert model.calls == [("query", ["find"]), ("passage", ["knowledge"])]
 
 
-def test_sentence_transformer_vectorizer_uses_small_batches_for_mixed_lengths(
+def test_sentence_transformer_vectorizer_keeps_each_batch_within_its_token_budget(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
     model = _Model()
+    budget = 5000
     vectorizer = SentenceTransformerVectorizer(
         model_path=tmp_path,
         device="cpu",
         expected_dimension=3,
+        forward_token_budget=budget,
         model_builder=lambda _path, _device: model,
     )
+    short, long = "short", "x" * 1000
 
-    vectorizer.encode(["short"] * 8, role="passage")
-    vectorizer.encode(["short"] * 8 + ["x" * 1000], role="passage")
-    vectorizer.encode(["x" * 1000] * 8, role="passage")
+    vectorizer.encode([short] * 8, role="passage")
+    assert model.batch_sizes == [8]
+    vectorizer.encode([short] * 8 + [long], role="passage")
+    vectorizer.encode([long] * 8, role="passage")
 
-    assert model.batch_sizes == [8, 4, 8]
+    batches = [texts for _role, texts in model.calls]
+    assert model.batch_sizes == [len(texts) for texts in batches]
+    assert sum(model.batch_sizes) == 8 + 9 + 8
+    # Every text of a batch is padded to the longest one.
+    assert max(len(texts) * max(map(len, texts)) for texts in batches) <= budget
 
 
-def test_sentence_transformer_vectorizer_counts_texts_over_the_model_window(
+def test_sentence_transformer_vectorizer_reads_a_text_over_the_model_window_whole(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
@@ -86,8 +94,12 @@ def test_sentence_transformer_vectorizer_counts_texts_over_the_model_window(
         max_seq_length=10,
         model_builder=lambda _path, _device: model,
     )
+    text = "abcdefghijklmnopqrstuvwxy"
 
-    vectorizer.encode(["x" * 20], role="passage")
-    vectorizer.encode(["x" * 5], role="passage")
+    vectors = vectorizer.encode([text], role="passage")
 
-    assert vectorizer.truncated_texts == 1
+    pieces = [piece for _role, texts in model.calls for piece in texts]
+    assert "".join(pieces) == text
+    assert max(map(len, pieces)) <= 10
+    assert len(vectors) == 1
+    assert vectorizer.truncated_texts == 0

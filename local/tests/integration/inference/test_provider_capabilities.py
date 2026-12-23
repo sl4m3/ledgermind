@@ -85,9 +85,10 @@ def test_migration_and_capability_persistence_are_restart_safe(tmp_path) -> None
             "last_probed_at",
             "last_error_code",
         } <= columns
-        assert connection.execute(
-            "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
-        ).fetchone()[0] == migrations.LOCAL_SCHEMA_VERSION
+        applied = connection.execute("SELECT version FROM schema_migrations ORDER BY version")
+        assert [row[0] for row in applied] == [
+            migration.version for migration in migrations.load_migrations()
+        ]
     finally:
         connection.close()
 
