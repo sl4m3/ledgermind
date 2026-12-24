@@ -59,14 +59,14 @@ Production rollout
 
 ## MemROI Benchmark
 
-Evaluated on the public MemROI benchmark, snapshot [v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-17; mnemocore added 2026-12-22 as a simple addition to the same revision): benchmark 1.2.0 (new MemROI Index; snapshot data as reissued in 1.0.1), protocol v9, rubric v3, corpus v5. The snapshot covers 14 memory systems plus raw-history and no-memory anchors on 110 judged fields, with five repeats per arm.
+Evaluated on the public MemROI benchmark, snapshot [v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) (2026-12-17 season; kyb_journal added 2026-12-23 and mnemocore updated to v8.0.0 on 2026-12-24, both as updates to the same revision): benchmark 1.2.0 (new MemROI Index; snapshot data as reissued in 1.0.1), protocol v9, rubric v3, corpus v5. The snapshot covers 15 memory systems plus raw-history and no-memory anchors on 110 judged fields, with five repeats per arm.
 
 <p align="center">
   <a href="https://huggingface.co/spaces/memroi/memroi-leaderboard">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/memroi-histogram-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="assets/memroi-histogram-light.png">
-      <img src="assets/memroi-histogram-light.png" alt="MemROI Index histogram across 14 memory systems with 5-repeat min-max whiskers, raw-history and no-memory reference lines, capped at -10 (default λ = 10, k = 10)">
+      <img src="assets/memroi-histogram-light.png" alt="MemROI Index histogram across 15 memory systems with 5-repeat min-max whiskers, raw-history and no-memory reference lines, capped at -10 (default λ = 10, k = 10)">
     </picture>
   </a>
 </p>
@@ -77,20 +77,21 @@ Evaluated on the public MemROI benchmark, snapshot [v9-season1](https://huggingf
 | **2** | **LedgerMind 5.7.0** | **54.062** | 78.7% | 1.96× | 0.16× | 96.7% (106.4) | 0.2281 | 0.0201 |
 | 3 | claude_mem | 52.957 | 93.1% | 2.79× | 0.30× | 98.0% (107.8) | 0.4143 | 0.0287 |
 | 4 | hindsight | 46.553 | 55.8% | 1.27× | 0.16× | 82.0% (90.2) | 0.2261 | 0.0131 |
-| 5 | honcho | 31.258 | 52.5% | 2.64× | 0.19× | 83.6% (92.0) | 0.2612 | 0.0271 |
-| 6 | mnemocore | 23.563 | 74.5% | 10.01× | 0.00× | 97.5% (107.2) | 0.0000 | 0.1028 |
-| 7 | reme | 14.559 | 21.6% | 2.01× | 0.19× | 74.0% (81.4) | 0.2695 | 0.0207 |
-| 8 | graphiti | 13.938 | 26.7% | 3.32× | 0.36× | 70.9% (78.0) | 0.4946 | 0.0341 |
-| 9 | letta | 10.724 | 17.8% | 2.47× | 0.29× | 52.2% (57.4) | 0.3984 | 0.0254 |
-| 10 | mem0_oss | 10.098 | 12.9% | 1.62× | 0.02× | 62.0% (68.2) | 0.0224 | 0.0166 |
-| 11 | memobase | −1.810 | −1.5% | 1.51× | 0.04× | 21.5% (23.6) | 0.0526 | 0.0155 |
-| 12 | sqlite_fts5 | −6.133 | −4.4% | 1.98× | 0.00× | 69.3% (76.2) | 0.0000 | 0.0203 |
-| 13 | cognee | −41.067 | −23.8% | 2.60× | 0.38× | 59.6% (65.6) | 0.5218 | 0.0267 |
-| 14 | supermemory | −462.390 | −184.9% | 5.53× | 0.73× | 52.4% (57.6) | 1.0032 | 0.0568 |
+| 5 | mnemocore | 40.270 | 78.2% | 3.77× | 0.00× | 97.8% (107.6) | 0.0000 | 0.0387 |
+| 6 | kyb_journal | 39.951 | 85.5% | 4.58× | 0.00× | 98.5% (108.4) | 0.0000 | 0.0470 |
+| 7 | honcho | 31.258 | 52.5% | 2.64× | 0.19× | 83.6% (92.0) | 0.2612 | 0.0271 |
+| 8 | reme | 14.559 | 21.6% | 2.01× | 0.19× | 74.0% (81.4) | 0.2695 | 0.0207 |
+| 9 | graphiti | 13.938 | 26.7% | 3.32× | 0.36× | 70.9% (78.0) | 0.4946 | 0.0341 |
+| 10 | letta | 10.724 | 17.8% | 2.47× | 0.29× | 52.2% (57.4) | 0.3984 | 0.0254 |
+| 11 | mem0_oss | 10.098 | 12.9% | 1.62× | 0.02× | 62.0% (68.2) | 0.0224 | 0.0166 |
+| 12 | memobase | −1.810 | −1.5% | 1.51× | 0.04× | 21.5% (23.6) | 0.0526 | 0.0155 |
+| 13 | sqlite_fts5 | −6.133 | −4.4% | 1.98× | 0.00× | 69.3% (76.2) | 0.0000 | 0.0203 |
+| 14 | cognee | −41.067 | −23.8% | 2.60× | 0.38× | 59.6% (65.6) | 0.5218 | 0.0267 |
+| 15 | supermemory | −462.390 | −184.9% | 5.53× | 0.73× | 52.4% (57.6) | 1.0032 | 0.0568 |
 
-LedgerMind ranks **second of 14 memory systems** on the MemROI Index at the headline defaults (λ = 10, k = 10): 54.062, 5-repeat range 47.31–59.96. langmem ranks first (57.696) at this price ratio, claude_mem third (52.957), and the top three overlap within their repeat ranges. claude_mem has the highest field accuracy (98.0%), but its agent turn costs 2.79× the no-memory agent and its build 0.30× per turn, against LedgerMind's 1.96× and 0.16×. The newly added mnemocore arm is accurate (97.5%, Q 74.5%) with a $0 build, but its agent turn costs 10.01× the no-memory agent, so it lands sixth (23.563) — above the raw-history reference line (20.513) despite the expensive agent leg. Against the raw-history baseline (MemROI Index 20.513, 100% accuracy, $0.2441 agent spend, 23.77× the no-memory agent), LedgerMind's agent-side spend is about 12× cheaper ($0.0201). At k = 10 LedgerMind's biggest lever is agent cost: at no-memory-level agent cost it would score 72.9.
+LedgerMind ranks **second of 15 memory systems** on the MemROI Index at the headline defaults (λ = 10, k = 10): 54.062, 5-repeat range 47.31–59.96. langmem ranks first (57.696) at this price ratio, claude_mem third (52.957), and the top three overlap within their repeat ranges. claude_mem has the highest field accuracy (98.0%), but its agent turn costs 2.79× the no-memory agent and its build 0.30× per turn, against LedgerMind's 1.96× and 0.16×. The mnemocore arm (v8.0.0 since 2026-12-24) is accurate (97.8%, Q 78.2%) with a $0 build; its compact responses cut the agent turn to 3.77× the no-memory agent (from 10.01× on v7.5.0), so it lands fifth (40.270) — above the raw-history reference line (20.513). Against the raw-history baseline (MemROI Index 20.513, 100% accuracy, $0.2441 agent spend, 23.77× the no-memory agent), LedgerMind's agent-side spend is about 12× cheaper ($0.0201). At k = 10 LedgerMind's biggest lever is agent cost: at no-memory-level agent cost it would score 72.9.
 
-The MemROI Index measures the distance to an ideal memory that scores 100: the accuracy of raw history, a free build and the agent cost of no memory. Q is the accuracy score net of penalties (a wrong field costs ten times an unknown one); Agent × is the agent cost as a multiple of the no-memory agent; Build × spreads the memory build cost over the corpus's 323 agent turns and expresses it in the same multiple. For positive Q the index is 100·Q / √(Agent × + Build ×). The table uses the headline defaults λ = 10 and price ratio k = 10 (agent model priced at 10× the memory model); at the measured ratio k = 1 (agent and memory on the same model) the order flips at the top — LedgerMind would rank first and langmem second. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 694 judged field rows (480 upgrades, 214 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash, 2026-12-15/17; mnemocore repeats reviewed 2026-12-22); this is not a human audit.
+The MemROI Index measures the distance to an ideal memory that scores 100: the accuracy of raw history, a free build and the agent cost of no memory. Q is the accuracy score net of penalties (a wrong field costs ten times an unknown one); Agent × is the agent cost as a multiple of the no-memory agent; Build × spreads the memory build cost over the corpus's 323 agent turns and expresses it in the same multiple. For positive Q the index is 100·Q / √(Agent × + Build ×). The table uses the headline defaults λ = 10 and price ratio k = 10 (agent model priced at 10× the memory model); at the measured ratio k = 1 (agent and memory on the same model) the order flips at the top — LedgerMind would rank first and langmem second. Costs are simulated empty-cache prices excluding judging; whiskers are the 5-repeat min–max range, not confidence intervals. The 754 judged field rows (537 upgrades, 217 refusals) were scored by an independent LLM review (opencode/deepseek-v4.1-flash, 2026-12-15/17; kyb_journal repeats reviewed 2026-12-23; mnemocore v8.0.0 repeats reviewed 2026-12-24); this is not a human audit.
 
 Sources: [MemROI leaderboard](https://huggingface.co/spaces/memroi/memroi-leaderboard) · [dataset v9-season1](https://huggingface.co/datasets/memroi/memroi-benchmark/tree/v9-season1) · [memroi code](https://github.com/sl4m3/memroi).
 
