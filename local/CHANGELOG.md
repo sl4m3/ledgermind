@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.10.0 - 2026-12-24
+
+### Added
+
+- When a question is about one item, related facts saved under other items are now also shown if the current change may have made them outdated, so the agent can end or correct the old fact instead of leaving the old and new values side by side.
+
+### Changed
+
+- In a request with several questions, each question now receives its own recalled facts, so the answer to one part is no longer crowded out by facts that match the request as a whole.
+- Recalled context for a single question is leaner: fewer facts are delivered, and only those that match the question closely.
+
+### Removed
+
+- Several former recall tuning settings have been removed from the configuration and are no longer accepted; a configuration that still sets one of them is reported as invalid.
+
 ## 5.9.1 - 2026-12-24
 
 ### Fixed
