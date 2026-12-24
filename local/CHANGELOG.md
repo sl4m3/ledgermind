@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.9.1 - 2026-12-24
+
+### Fixed
+
+- Facts are now recalled in the same order regardless of which storage the core is working with, so the same knowledge and the same question give the same answer in the local and the cloud version.
+
 ## 5.9.0 - 2026-12-24
 
 ### Changed
